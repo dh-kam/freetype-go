@@ -296,3 +296,69 @@ func TestSmoothRasterizerOutsideNegativeBoundsLeavesBitmapEmpty(t *testing.T) {
 		}
 	}
 }
+
+func TestSmoothRasterizerOverlapRenderToggle(t *testing.T) {
+	var nilRasterizer *SmoothRasterizer
+	if nilRasterizer.OverlapRender() {
+		t.Fatal("nil SmoothRasterizer.OverlapRender() = true, want false")
+	}
+	nilRasterizer.SetOverlapRender(true) // must not panic
+
+	rasterizer := NewSmoothRasterizer()
+	rasterizer.SetFreeTypeFillRule(true)
+	if !rasterizer.OverlapRender() {
+		t.Fatal("NewSmoothRasterizer().OverlapRender() = false, want true by default")
+	}
+
+	// Two identical overlapping rectangles covering the left half [2.0, 2.5] of column x=2.
+	// With overlap rendering enabled (4x oversampling), coverage stays near half (~128).
+	// With overlap rendering disabled, non-zero winding doubles the half-pixel coverage (~255).
+	outline := &core.Outline{
+		Points: []api.Vector{
+			// First contour
+			{X: 2 << 6, Y: 2 << 6},
+			{X: (2 << 6) + 32, Y: 2 << 6},
+			{X: (2 << 6) + 32, Y: 6 << 6},
+			{X: 2 << 6, Y: 6 << 6},
+			// Identical overlapping second contour with same winding
+			{X: 2 << 6, Y: 2 << 6},
+			{X: (2 << 6) + 32, Y: 2 << 6},
+			{X: (2 << 6) + 32, Y: 6 << 6},
+			{X: 2 << 6, Y: 6 << 6},
+		},
+		Tags:     []byte{1, 1, 1, 1, 1, 1, 1, 1},
+		Contours: []int{3, 7},
+		Flags:    core.OutlineOverlap,
+	}
+
+	renderAt := func() byte {
+		bmp := core.NewBitmap(8, 8)
+		if err := rasterizer.Render(outline, bmp); err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		return bmp.Buffer[4*bmp.Pitch+2]
+	}
+
+	defaultCov := renderAt()
+	if defaultCov < 120 || defaultCov > 136 {
+		t.Fatalf("default overlap-enabled coverage = %d, want ~128", defaultCov)
+	}
+
+	rasterizer.SetOverlapRender(false)
+	if rasterizer.OverlapRender() {
+		t.Fatal("OverlapRender() = true after SetOverlapRender(false), want false")
+	}
+	disabledCov := renderAt()
+	if disabledCov < 245 {
+		t.Fatalf("overlap-disabled coverage = %d, want ~255 from direct non-zero winding", disabledCov)
+	}
+
+	rasterizer.SetOverlapRender(true)
+	if !rasterizer.OverlapRender() {
+		t.Fatal("OverlapRender() = false after SetOverlapRender(true), want true")
+	}
+	reenabledCov := renderAt()
+	if reenabledCov != defaultCov {
+		t.Fatalf("overlap-reenabled coverage = %d, want %d", reenabledCov, defaultCov)
+	}
+}

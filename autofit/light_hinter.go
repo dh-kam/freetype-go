@@ -672,7 +672,8 @@ func adjustLightMetricsForFreeType(metrics *LightFontMetrics) ([]LightBlueZone, 
 	}
 
 	bzX := zones[xIdx]
-	// Recover the unadjusted x-height overshoot before YScaleNum/YScaleDen was applied.
+	// Recover the unadjusted flat x-height and overshoot before YScaleNum/YScaleDen.
+	xRefOrig := mulDivRound26(bzX.Ref, scaleDen, scaleNum)
 	xShootOrig := mulDivRound26(bzX.Shoot, scaleDen, scaleNum)
 	if xShootOrig <= 0 {
 		return zones, scaleNum, scaleDen
@@ -683,7 +684,10 @@ func adjustLightMetricsForFreeType(metrics *LightFontMetrics) ([]LightBlueZone, 
 	}
 
 	// Rescale all blue zones from the caller's YScaleNum/YScaleDen space into
-	// FreeType's fittedFT/xShootOrig space.
+	// FreeType's fittedFT/xShootOrig space. When x-height overshoot is >= 32
+	// (0.5px, e.g. 48px), overshoot suppression is off, so the flat x-height
+	// reference rounds independently while round edges get the +32 overshoot.
+	allowXOvershoot := xShootOrig-xRefOrig >= 32
 	for i := range zones {
 		z := &zones[i]
 		z.Ref = mulDivRound26(z.Ref, fittedFT, bzX.Shoot)
@@ -691,7 +695,7 @@ func adjustLightMetricsForFreeType(metrics *LightFontMetrics) ([]LightBlueZone, 
 		switch {
 		case !z.IsTop && z.Ref == 0:
 			z.Fitted = 0
-		case i == xIdx:
+		case i == xIdx && !allowXOvershoot:
 			z.Fitted = fittedFT
 		default:
 			z.Fitted = round26Dot6(z.Ref)
@@ -1246,12 +1250,15 @@ func estimateAFEdgeDistThreshold(segs []afLightSeg, size int32) int32 {
 		// Thin serif hairlines present: pull threshold toward hairline scale.
 		estStdW = (widths[0] + estStdW) / 2
 	}
+	// FreeType aflatin.c caps edge_distance_threshold at 64/4 = 16 (0.25px)
+	// so flat leg tops and curved arch overshoots (e.g. 'm', 'n', 'h') remain
+	// distinct edges rather than merging onto the flat segment's fpos.
 	thresh := estStdW / 5
 	if thresh < 5 {
 		thresh = 5
 	}
-	if thresh > 24 {
-		thresh = 24
+	if thresh > 16 {
+		thresh = 16
 	}
 	return thresh
 }
@@ -1421,9 +1428,18 @@ func matchAFBlueZones(edges []afLightEdge, blueZones []LightBlueZone, size int32
 		}
 		if bestIdx >= 0 {
 			bz := blueZones[bestIdx]
-			overshootDiff := abs(bz.Shoot - bz.Ref)
-			if e.isRound && overshootDiff >= 48 {
-				e.pos = round26Dot6(bz.Shoot)
+			overshoot := bz.Shoot - bz.Ref
+			overshootDiff := abs(overshoot)
+			if e.isRound && overshootDiff >= 32 {
+				// FreeType aflatin.c suppresses round overshoots below 0.5px (32 units)
+				// and snaps larger overshoots to half-pixel (32-unit) offsets from Fitted.
+				var halfDelta int32
+				if overshoot >= 0 {
+					halfDelta = (overshoot + 16) &^ 31
+				} else {
+					halfDelta = -((-overshoot + 16) &^ 31)
+				}
+				e.pos = bz.Fitted + halfDelta
 			} else {
 				e.pos = bz.Fitted
 			}
@@ -1550,11 +1566,19 @@ func hintAFEdgesLight(edges []afLightEdge, hasBlueZones bool) {
 				}
 				t.pos = b.pos + curLen
 			}
+			// Enforce 1-pixel white-space separation above a previous done top edge
+			// (e.g. upper bowl of 'g' sitting above lower loop) just like FreeType's
+			// aflatin.c af_latin_hint_edges.
+			if hasPrevTop && b.fpos-prevTopFpos >= 32 && b.pos < prevTopPos+64 {
+				shift := (prevTopPos + 64) - b.pos
+				b.pos += shift
+				t.pos += shift
+			}
 			b.isDone = true
 			t.isDone = true
 		}
 
-		if !b.isBlue && !t.isBlue {
+		if hasBlueZones && !b.isBlue && !t.isBlue {
 			anchorIdx = i
 		}
 	}

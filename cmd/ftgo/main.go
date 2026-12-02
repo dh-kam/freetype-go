@@ -8,11 +8,9 @@ import (
 	"os"
 	"strings"
 
+	freetype "github.com/dh-kam/freetype-go"
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
-	"github.com/dh-kam/freetype-go/helper"
-	"github.com/dh-kam/freetype-go/raster"
-	"github.com/dh-kam/freetype-go/sfnt"
 )
 
 func main() {
@@ -28,6 +26,7 @@ func run(args []string, out io.Writer) error {
 	charToRender := fs.String("char", "G", "Character to render")
 	size := fs.Int("size", 24, "Font size in pixels")
 	faceIndex := fs.Int("face-index", 0, "Face index for TTC/OTC collections")
+	profile := fs.String("profile", string(api.RenderProfileFreeType), "Render profile (freetype or canvas2d)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -37,35 +36,33 @@ func run(args []string, out io.Writer) error {
 	}
 	r := []rune(*charToRender)[0]
 
+	cfg, err := configForProfile(*profile)
+	if err != nil {
+		return err
+	}
+	engine, err := freetype.New(cfg)
+	if err != nil {
+		return fmt.Errorf("failed to initialize freetype engine: %w", err)
+	}
+
 	fmt.Fprintf(out, "Loading font: %s\n", *fontPath)
-	f, err := os.Open(*fontPath)
-	if err != nil {
-		return fmt.Errorf("failed to open font file: %w", err)
-	}
-	defer f.Close()
-
-	fileStream, err := core.NewFileStream(f)
-	if err != nil {
-		return fmt.Errorf("failed to create font stream: %w", err)
-	}
-	var stream api.Stream = fileStream
-	stream, err = helper.DecodeWOFFIfNeeded(stream)
-	if err != nil {
-		return fmt.Errorf("failed to decode WOFF container: %w", err)
-	}
-	sys := core.NewSystem()
-	lib := core.NewLibrary()
-	lib.AddDriver(sfnt.NewLoader(sys))
-
 	var face api.Face
 	if *faceIndex == 0 {
-		face, err = lib.LoadFace(stream)
+		face, err = engine.LoadFaceFromFile(*fontPath)
+		if err != nil {
+			return fmt.Errorf("failed to load face: %w", err)
+		}
 	} else {
-		face, err = sfnt.LoadFaceIndex(sys, stream, *faceIndex)
+		data, readErr := os.ReadFile(*fontPath)
+		if readErr != nil {
+			return fmt.Errorf("failed to open font file: %w", readErr)
+		}
+		face, err = engine.LoadFaceIndex(core.NewMemoryStream(data), *faceIndex)
+		if err != nil {
+			return fmt.Errorf("failed to load face: %w", err)
+		}
 	}
-	if err != nil {
-		return fmt.Errorf("failed to load face: %w", err)
-	}
+
 	if err := face.SetPixelSizes(*size, *size); err != nil {
 		return fmt.Errorf("invalid pixel size: %w", err)
 	}
@@ -77,7 +74,7 @@ func run(args []string, out io.Writer) error {
 	}
 
 	fmt.Fprintf(out, "Loading glyph index: %d\n", glyphIndex)
-	slot, err := face.LoadGlyph(glyphIndex, api.LoadDefault)
+	slot, err := face.LoadGlyph(glyphIndex, api.LoadDefault|api.LoadRender)
 	if err != nil {
 		return fmt.Errorf("failed to load glyph: %w", err)
 	}
@@ -87,35 +84,44 @@ func run(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "Metrics: Advance=%d, LSB=%d\n", advance, lsb)
 	}
 
-	outline := slot.GetOutline()
-	if outline == nil {
-		return fmt.Errorf("outline is empty")
+	bmp := slot.GetBitmap()
+	if bmp == nil || bmp.GetWidth() == 0 || bmp.GetRows() == 0 {
+		outline := slot.GetOutline()
+		if outline == nil {
+			return fmt.Errorf("outline is empty")
+		}
+
+		// Fallback rasterization for drivers that do not populate slot bitmaps.
+		minX, minY, maxX, maxY := getBBox(outline)
+		points := outline.GetPoints()
+		for i := range points {
+			points[i].X = points[i].X - minX
+			points[i].Y = maxY - points[i].Y
+		}
+
+		bitmapWidth := int((maxX-minX)>>6) + 1
+		bitmapRows := int((maxY-minY)>>6) + 1
+		fallbackBitmap := core.NewBitmap(bitmapWidth, bitmapRows)
+		if err := engine.System().Rasterizer().Render(outline, fallbackBitmap); err != nil {
+			return fmt.Errorf("rasterizer failed: %w", err)
+		}
+		bmp = fallbackBitmap
 	}
 
-	// Calculate bounding box after scaling
-	minX, minY, maxX, maxY := getBBox(outline)
-
-	// Flip and translate to positive coordinates
-	// Standard fonts use Y-up, but bitmaps use Y-down.
-	// We'll transform y to maxY - y to flip it and keep it non-negative.
-	points := outline.GetPoints()
-	for i := range points {
-		points[i].X = points[i].X - minX
-		points[i].Y = maxY - points[i].Y
-	}
-
-	bitmapWidth := int((maxX-minX)>>6) + 1
-	bitmapRows := int((maxY-minY)>>6) + 1
-	bitmap := core.NewBitmap(bitmapWidth, bitmapRows)
-
-	rast := raster.NewSmoothRasterizer()
-	if err := rast.Render(outline, bitmap); err != nil {
-		return fmt.Errorf("rasterizer failed: %w", err)
-	}
-
-	fmt.Fprintf(out, "\n--- Rendering of '%c' (Size: %d) ---\n\n", r, *size)
-	printASCII(out, bitmap)
+	fmt.Fprintf(out, "\n--- Rendering of '%c' (Size: %d, Profile: %s) ---\n\n", r, *size, cfg.Profile)
+	printASCII(out, bmp)
 	return nil
+}
+
+func configForProfile(profile string) (api.Config, error) {
+	switch api.RenderProfile(strings.ToLower(strings.TrimSpace(profile))) {
+	case "", api.RenderProfileFreeType:
+		return api.FreeTypeConfig(), nil
+	case api.RenderProfileCanvas2D:
+		return api.Canvas2DConfig(), nil
+	default:
+		return api.Config{}, fmt.Errorf("unsupported render profile %q (expected %q or %q)", profile, api.RenderProfileFreeType, api.RenderProfileCanvas2D)
+	}
 }
 
 func getBBox(outline api.Outline) (minX, minY, maxX, maxY int32) {
@@ -155,7 +161,7 @@ func getBBox(outline api.Outline) (minX, minY, maxX, maxY int32) {
 	return
 }
 
-func printASCII(w io.Writer, b *core.Bitmap) {
+func printASCII(w io.Writer, b api.Bitmap) {
 	if b == nil {
 		return
 	}

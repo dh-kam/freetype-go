@@ -1,7 +1,6 @@
 package raster
 
 import (
-	"os"
 	"sync"
 	"sync/atomic"
 
@@ -175,8 +174,9 @@ type Span struct {
 type SmoothRasterizer struct {
 	GraySpans func(y int, spans []Span)
 
-	lcdFilter        atomic.Int32
-	freeTypeFillRule atomic.Bool
+	lcdFilter             atomic.Int32
+	freeTypeFillRule      atomic.Bool
+	overlapRenderDisabled atomic.Bool
 }
 
 // NewSmoothRasterizer creates a new instance of the smooth rasterizer.
@@ -192,6 +192,24 @@ func (r *SmoothRasterizer) SetLCDFilter(filterType int) {
 // SetFreeTypeFillRule enables FreeType's non-zero fill coverage rule.
 func (r *SmoothRasterizer) SetFreeTypeFillRule(enabled bool) {
 	r.freeTypeFillRule.Store(enabled)
+}
+
+// SetOverlapRender controls whether outlines flagged with core.OutlineOverlap
+// use oversampled overlap rendering. Defaults to true.
+func (r *SmoothRasterizer) SetOverlapRender(enabled bool) {
+	if r == nil {
+		return
+	}
+	r.overlapRenderDisabled.Store(!enabled)
+}
+
+// OverlapRender reports whether oversampled overlap rendering is enabled for
+// outlines flagged with core.OutlineOverlap.
+func (r *SmoothRasterizer) OverlapRender() bool {
+	if r == nil {
+		return false
+	}
+	return !r.overlapRenderDisabled.Load()
 }
 
 // Render implements the api.Rasterizer interface.
@@ -215,7 +233,7 @@ func (r *SmoothRasterizer) Render(outline api.Outline, bitmap api.Bitmap) error 
 	if pixelMode == api.MODE_GRAY && r.GraySpans == nil &&
 		core.OutlineFlags(outline)&core.OutlineOverlap != 0 &&
 		width*overlapScale <= 0x7fff &&
-		os.Getenv("FTGO_DEBUG_DISABLE_OVERLAP_RENDER") == "" {
+		!r.overlapRenderDisabled.Load() {
 		return r.renderOverlap(outline, bitmap)
 	}
 

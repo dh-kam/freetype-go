@@ -12,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf16"
 
+	freetype "github.com/dh-kam/freetype-go"
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
 	"github.com/dh-kam/freetype-go/helper"
@@ -245,12 +246,35 @@ func hasTable(face *sfnt.Face, tag string) bool {
 	return err == nil
 }
 
+func configForProfile(profile api.RenderProfile, subpixelLayout bool) api.Config {
+	if profile == api.RenderProfileCanvas2D {
+		return api.Canvas2DConfig().With(api.WithSubpixelPositioning(subpixelLayout, api.DefaultSubpixelPhases))
+	}
+	return api.FreeTypeConfig()
+}
+
 func newConfiguredSystem(profile api.RenderProfile) api.FreetypeSystem {
+	sys, err := freetype.DefaultFactory().NewSystem(configForProfile(profile, false))
+	if err == nil && sys != nil {
+		return sys
+	}
 	r := raster.NewSmoothRasterizer()
 	r.SetFreeTypeFillRule(true)
-	sys := core.NewSystemWithServices(nil, r, nil)
-	sys.SetGlyphRenderer(raster.NewGlyphRenderer(profile))
-	return sys
+	fallback := core.NewSystemWithServices(nil, r, nil)
+	fallback.SetGlyphRenderer(raster.NewGlyphRenderer(profile))
+	return fallback
+}
+
+func newConfiguredRenderer(profile api.RenderProfile, subpixelLayout bool) api.GlyphRenderer {
+	renderer, err := freetype.DefaultFactory().NewRenderer(configForProfile(profile, subpixelLayout))
+	if err == nil && renderer != nil {
+		return renderer
+	}
+	r := raster.NewGlyphRenderer(profile)
+	if c2d, ok := r.(*raster.Canvas2DRenderer); ok {
+		c2d.SetSubpixelPositioning(subpixelLayout)
+	}
+	return r
 }
 
 func parseRenderProfile(raw string) api.RenderProfile {
@@ -594,21 +618,13 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 
 	face := entry.face
 	if entry.renderProfile != profile || entry.subpixelLayout != subpixelLayout || face.GlyphRenderer() == nil {
-		r := raster.NewGlyphRenderer(profile)
-		if c2d, ok := r.(*raster.Canvas2DRenderer); ok {
-			c2d.SetSubpixelPositioning(subpixelLayout)
-		}
-		face.SetGlyphRenderer(r)
+		face.SetGlyphRenderer(newConfiguredRenderer(profile, subpixelLayout))
 		entry.renderProfile = profile
 		entry.subpixelLayout = subpixelLayout
 	}
 	renderer := face.GlyphRenderer()
 	if renderer == nil {
-		r := raster.NewGlyphRenderer(profile)
-		if c2d, ok := r.(*raster.Canvas2DRenderer); ok {
-			c2d.SetSubpixelPositioning(subpixelLayout)
-		}
-		renderer = r
+		renderer = newConfiguredRenderer(profile, subpixelLayout)
 		face.SetGlyphRenderer(renderer)
 		entry.renderProfile = profile
 		entry.subpixelLayout = subpixelLayout
@@ -706,6 +722,11 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 	}
 	glyphCache := make(map[glyphCacheKey]*cachedGlyphBitmap, 96)
 	uniqueGlyphIDs := make(map[int]struct{}, 96)
+	loadFlags := api.LoadDefault | api.LoadRender
+	if profile == api.RenderProfileCanvas2D {
+		// Linux Chromium Skia uses SkFontHinting::kSlight -> FT_LOAD_TARGET_LIGHT.
+		loadFlags = api.LoadTargetLight | api.LoadRender
+	}
 	loadRasterGlyph := func(gid int, subX26 int32) *cachedGlyphBitmap {
 		key := glyphCacheKey{gid: gid, subX26: subX26}
 		if cached, ok := glyphCache[key]; ok {
@@ -713,7 +734,7 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		}
 		uniqueGlyphIDs[gid] = struct{}{}
 		res := &cachedGlyphBitmap{}
-		slot, err := face.LoadGlyphWithSubpixel(gid, api.LoadDefault|api.LoadRender, subX26, 0)
+		slot, err := face.LoadGlyphWithSubpixel(gid, loadFlags, subX26, 0)
 		if err != nil || slot == nil {
 			glyphCache[key] = res
 			return res
@@ -797,6 +818,8 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		}
 
 		var penX266, penY266 int32
+		var penXPx float64
+		fuScale := float64(size) / upm
 		placeSegment := func(seg string) {
 			if seg == "" {
 				return
@@ -808,7 +831,19 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 					pos = positions[i]
 				}
 
-				drawXPx, subX26 := renderer.QuantizeSubpixelOffset(penX266 + pos.XPlacement)
+				var drawXPx int
+				var subX26 int32
+				if useSubpixelAdvances {
+					// Accumulate advances in exact floating-point font units (matching
+					// Blink/HarfBuzz) and quantize the resulting pen position to Skia's
+					// 1/4-pixel subpixel phases without per-glyph 26.6 rounding drift.
+					xPx := penXPx + float64(pos.XPlacementFU)*fuScale
+					q4 := int(math.Floor((xPx+0.125)*4.0))
+					drawXPx = q4 >> 2
+					subX26 = int32((q4 & 3) << 4)
+				} else {
+					drawXPx, subX26 = renderer.QuantizeSubpixelOffset(penX266 + pos.XPlacement)
+				}
 				drawYPx := baselineY - int((penY266+pos.YPlacement+32)>>6)
 
 				gb := loadRasterGlyph(gid, subX26)
@@ -816,15 +851,20 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 
 				var advX266 int32
 				if useSubpixelAdvances {
-					advX266 = gb.advance + pos.GPOSXAdvance
-					if gb.advance == 0 && pos.XAdvance != 0 {
-						advX266 = pos.XAdvance
+					if pos.XAdvanceFU != 0 {
+						penXPx += float64(pos.XAdvanceFU) * fuScale
+					} else if gb.advance != 0 {
+						penXPx += float64(gb.advance+pos.GPOSXAdvance) / 64.0
+					} else if pos.XAdvance != 0 {
+						penXPx += float64(pos.XAdvance) / 64.0
 					}
+					penX266 = int32(math.Round(penXPx * 64.0))
 				} else {
 					advX266 = gb.advance + roundToPixel26Dot6(pos.GPOSXAdvance)
 					if gb.advance == 0 && pos.XAdvance != 0 {
 						advX266 = roundToPixel26Dot6(pos.XAdvance)
 					}
+					penX266 += advX266
 				}
 
 				if gb.width > 0 && gb.height > 0 {
@@ -855,7 +895,6 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 					}
 				}
 
-				penX266 += advX266
 				penY266 += pos.YAdvance
 			}
 		}
@@ -868,6 +907,7 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 						placeSegment(line[segStart:idx])
 					}
 					penX266 += fallbackSpaceAdv266
+					penXPx += float64(fallbackSpaceAdv266) / 64.0
 					segStart = idx + len(string(r))
 				}
 			}
@@ -945,6 +985,8 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 					outPixels[dstIdx] = srcA
 				} else if srcA == 255 {
 					outPixels[dstIdx] = 255
+				} else if profile == api.RenderProfileCanvas2D {
+					outPixels[dstIdx] = raster.SkiaSrcOverAlpha(srcA, dstA)
 				} else {
 					// Porter-Duff source-over alpha composition
 					blended := int(srcA) + int(dstA) - (int(srcA)*int(dstA)+127)/255

@@ -8,7 +8,8 @@ A work-in-progress, pure Go port inspired by the **FreeType 2.13.2** font engine
 ## Status
 
 - **CGO-free by design**: Implemented in pure Go with zero C FreeType build dependency by default.
-- **Experimental API**: Import the subpackages you need. The root package currently provides documentation only so `go list .` and pkg.go.dev can discover the module.
+- **SDK Config + Factory**: The root package (`github.com/dh-kam/freetype-go`) provides a `Config`-driven `Factory` SDK (`freetype.New(cfg)`, `freetype.NewFreeType()`, `freetype.NewCanvas2D()`, `freetype.DefaultFactory()`) with zero runtime environment-variable switches in the font engine.
+- **Linux Chromium/Skia Canvas2D profile**: `api.Canvas2DConfig()` wires Skia's `SkMaskGamma` LUT (`gamma=1.2`, `contrast=0.2`), 1/4-px `SnapY` `SkiaSuperScanRasterizer`, `FT_LOAD_TARGET_LIGHT` vertical auto-hinting, and Skia SrcOver blending, verified live against headless Chrome via `scripts/verify-canvas2d-parity.mjs`.
 - **Broad format & renderer coverage**: Includes TrueType (SFNT/VM), OpenType CFF/CFF2 (with Adobe `cf2` hinting and Private DICT `blend`/`vsindex`), Type 1 (including `cf2` hinting and Multiple Masters), WOFF/WOFF2, smooth/LCD/LCD-V and two-pass `ftraster.c`-compatible 1-bit monochrome rasterizers, a pure-Go COLR v0/v1 pixel renderer, bounded LRU glyph caching, and OpenType layout helpers.
 - **Verified conformance progress**: Tested against C FreeType 2.14.2 using `tools/conformance` (including multi-font `corpus-compare`), reaching 0 diffs on measured TrueType (`default`/`target-lcd`/`target-mono`), CFF/CID-CFF, Type 1, smooth/LCD/LCD-V, and Liberation 1-bit mono benchmarks. Remaining gaps (such as `target-light` autohinting and broader corpus sweeps) are tracked transparently; this is not yet a universal drop-in replacement for FreeType.
 - **Porting status is tracked by area**: See [Porting Status and Remaining Gaps](docs/porting-status.md) for verified benchmarks, parity criteria, and remaining gaps.
@@ -21,39 +22,27 @@ A work-in-progress, pure Go port inspired by the **FreeType 2.13.2** font engine
 go get github.com/dh-kam/freetype-go
 ```
 
-### Basic Usage
+### Basic Usage (SDK + Config + Factory)
 ```go
 package main
 
 import (
+	freetype "github.com/dh-kam/freetype-go"
 	"github.com/dh-kam/freetype-go/api"
-	"github.com/dh-kam/freetype-go/core"
-	"github.com/dh-kam/freetype-go/helper"
-	"github.com/dh-kam/freetype-go/raster"
-	"github.com/dh-kam/freetype-go/sfnt"
-	"os"
 )
 
 func main() {
-	f, _ := os.Open("font.ttf") // TTF, OTF, TTC/OTC, WOFF, or WOFF2
-	defer f.Close()
+	// 1. Resolve an Engine from the SDK Factory (FreeType or Linux Chrome Canvas2D profile)
+	engine, _ := freetype.New(api.FreeTypeConfig()) // or freetype.NewCanvas2D()
 
-	// 1. Load Font
-	fileStream, _ := core.NewFileStream(f)
-	var stream api.Stream = fileStream
-	stream, _ = helper.DecodeWOFFIfNeeded(stream)
-	face, _ := sfnt.LoadFaceIndex(core.NewSystem(), stream, 0)
+	// 2. Load Font (auto-decodes WOFF/WOFF2 and dispatches SFNT/Type 1)
+	face, _ := engine.LoadFaceFromFile("font.ttf")
 
-	// 2. Set Size and Load Glyph
+	// 3. Set Size and Render Glyph
 	face.SetPixelSizes(64, 64)
 	glyphIndex, _ := face.GetGlyphIndex('A')
-	slot, _ := face.LoadGlyph(glyphIndex, api.LoadDefault)
-
-	// 3. Render to Bitmap
-	outline := slot.GetOutline()
-	bitmap := core.NewBitmap(64, 64)
-	rasterizer := raster.NewSmoothRasterizer()
-	rasterizer.Render(outline, bitmap)
+	slot, _ := face.LoadGlyph(glyphIndex, api.LoadDefault|api.LoadRender)
+	_ = slot.GetBitmap()
 }
 ```
 

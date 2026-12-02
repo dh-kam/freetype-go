@@ -1,10 +1,22 @@
-// Package freetype documents the freetype-go module.
+// Package freetype provides the top-level Go SDK facade for freetype-go.
 //
-// The implementation currently lives in subpackages such as core, sfnt, raster,
-// layout, cff, truetype, and bitmap. This root package is intentionally small:
-// it exists so tools can discover the module with "go list ." and pkg.go.dev
-// without implying a stable top-level facade API.
+// Callers configure the engine with a strongly-typed api.Config and instantiate
+// a profile-bound Engine via the thread-safe Factory or top-level convenience
+// constructors:
 //
-// Public APIs in this repository should be treated as experimental until the
-// project documents compatibility guarantees.
+//	engine, err := freetype.NewFreeType()
+//	if err != nil {
+//	    return err
+//	}
+//	face, err := engine.LoadFaceFromFile("DejaVuSans.ttf")
+//
+// Built-in profiles include api.RenderProfileFreeType (classic FreeType
+// compatibility) and api.RenderProfileCanvas2D (Canvas2D/Skia-style vertical
+// light hinting and optional subpixel positioning). Custom render profiles can
+// be wired into a dedicated Factory via NewFactory / NewEmptyFactory, or
+// registered globally with Register.
+//
+// Lower-level building blocks remain available in subpackages including api,
+// core, sfnt, type1, cff, truetype, raster, autofit, bitmap, color, helper,
+// layout, and math.
 package freetype

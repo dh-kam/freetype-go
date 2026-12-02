@@ -1667,6 +1667,10 @@ type ShapedPosition struct {
 	YPlacement   int32
 	GPOSXAdvance int32
 	GPOSYAdvance int32
+	XAdvanceFU   int32
+	YAdvanceFU   int32
+	XPlacementFU int32
+	YPlacementFU int32
 }
 
 func (f *Face) Shape(text string) ([]int, []api.Vector) {
@@ -1704,6 +1708,9 @@ func (f *Face) ShapeDetailed(text string) ([]int, []ShapedPosition) {
 	for i, gid := range glyphs {
 		advance, _, _ := f.getGlyphMetricsLocked(gid)
 		positions[i].XAdvance = advance
+		if advFU, _, err := f.getGlyphMetricsFUnits(gid); err == nil {
+			positions[i].XAdvanceFU = advFU
+		}
 	}
 
 	if f.gpos != nil {
@@ -1720,6 +1727,10 @@ func (f *Face) ShapeDetailed(text string) ([]int, []ShapedPosition) {
 			positions[i].YAdvance += gposYAdv
 			positions[i].XPlacement += f.scaleFUnitsX(adjustments[i].XPlacement)
 			positions[i].YPlacement += f.scaleFUnitsY(adjustments[i].YPlacement)
+			positions[i].XAdvanceFU += adjustments[i].XAdvance
+			positions[i].YAdvanceFU += adjustments[i].YAdvance
+			positions[i].XPlacementFU += adjustments[i].XPlacement
+			positions[i].YPlacementFU += adjustments[i].YPlacement
 		}
 	}
 
@@ -1732,6 +1743,7 @@ func (f *Face) ShapeDetailed(text string) ([]int, []ShapedPosition) {
 				kern26 := f.scaleFUnitsX(kernFU)
 				positions[i].GPOSXAdvance += kern26
 				positions[i].XAdvance += kern26
+				positions[i].XAdvanceFU += kernFU
 			}
 		}
 	}
@@ -2158,7 +2170,7 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 			result.hasMetrics = true
 		}
 	}
-	hasNativeTTHints := !bypassNativeTTHints && (result.hasBytecodeHints || len(f.fpgm) > 0 || len(f.prep) > 0)
+	hasNativeTTHints := !bypassNativeTTHints && (result.hasBytecodeHints || len(f.fpgm) > 0)
 	useCanvas2DLight := renderer != nil && renderer.Profile() == api.RenderProfileCanvas2D && shouldHintGlyph(loadFlags) && !hasNativeTTHints
 
 	slotMetrics, hasSlotMetrics := glyphSlotMetricsFromOutline(result.outline, result.realPointCount, result.metrics, result.hasMetrics, 0)
@@ -2206,12 +2218,32 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 		IsCFF:        false,
 		HasFontHints: hasNativeTTHints,
 	}
+	var canvas2DAdjYScale int32
 	if renderer != nil && loadFlags&api.LoadNoScale == 0 {
-		if err := renderer.HintOutline(outline, req); err != nil {
+		if useCanvas2DLight {
+			lightMetrics, adjYScale := f.lightFontMetricsLocked(glyphIndex)
+			canvas2DAdjYScale = adjYScale
+			if lightMetrics == nil && f.GetNumGlyphs() > 4 {
+				// Non-Latin / icon font: pass an explicit empty LightFontMetrics
+				// so HintOutlineWithMetrics runs FreeType's AF_STYLE_NONE_DFLT
+				// stem-only light hinting without bogus Latin blue zones.
+				lightMetrics = &autofit.LightFontMetrics{}
+			}
+			if c2d, ok := renderer.(*raster.Canvas2DRenderer); ok {
+				if err := c2d.HintOutlineWithMetrics(outline, req, lightMetrics); err != nil {
+					return nil, err
+				}
+			} else if err := renderer.HintOutline(outline, req); err != nil {
+				return nil, err
+			}
+		} else if err := renderer.HintOutline(outline, req); err != nil {
 			return nil, err
 		}
 	}
 	if useCanvas2DLight {
+		if !f.hasExplicitVerticalMetrics() && canvas2DAdjYScale != 0 {
+			f.applySyntheticVerticalSlotMetricsWithYScale(loadFlags, &slotMetrics, canvas2DAdjYScale)
+		}
 		if minX, minY, maxX, maxY, ok := outlineBounds(outline, realPointCount(outline)); ok {
 			slotMetrics.Width = maxX - minX
 			slotMetrics.Height = maxY - minY
@@ -2559,6 +2591,14 @@ func (f *Face) ensureLatinBluesLocked() []latinBlueZoneFU {
 		return medianInt32(vals)
 	}
 
+	// Icon / symbol fonts either lack an ASCII space glyph or map Latin letters
+	// to uniform-height icon boxes (x-height >= cap-height). Do not fabricate
+	// Latin blue zones or x-height Y scaling for them (matches FreeType's
+	// AF_STYLE_NONE_DFLT behavior on PUA / icon fonts such as FontAwesome).
+	if spaceGID, err := f.GetGlyphIndex(' '); err != nil || spaceGID == 0 {
+		return nil
+	}
+
 	var blues []latinBlueZoneFU
 
 	// Baseline zone (flat = 0, shoot from round bottoms).
@@ -2588,6 +2628,9 @@ func (f *Face) ensureLatinBluesLocked() []latinBlueZoneFU {
 		capFlat = int32(f.os2.SCapHeight)
 		hasCap = true
 	}
+	if hasX && hasCap && xFlat >= capFlat {
+		return nil
+	}
 	if hasCap && capFlat > 0 {
 		capShoot, ok := sampleY("OCGQS", true)
 		if !ok || capShoot < capFlat {
@@ -2596,13 +2639,16 @@ func (f *Face) ensureLatinBluesLocked() []latinBlueZoneFU {
 		blues = append(blues, latinBlueZoneFU{ref: capFlat, shoot: capShoot, isTop: true, isCap: true})
 	}
 
-	// Ascender zone (b, d, h, k, l).
-	if ascFlat, ok := sampleY("bdhkl", true); ok && ascFlat > 0 {
-		blues = append(blues, latinBlueZoneFU{ref: ascFlat, shoot: ascFlat, isTop: true, isAsc: true})
-	}
-
-	// Descender zone (p, q, g, j, y).
-	if descFlat, ok := sampleY("pgjqy", false); ok && descFlat < 0 {
+	// Descender zone: FreeType afblue.dat separates flat descenders ("pq")
+	// from round descender overshoots ("gjy") so round bowls like 'g' do not
+	// pull the flat descender reference down by a pixel.
+	if descFlat, ok := sampleY("pq", false); ok && descFlat < 0 {
+		descShoot, ok := sampleY("gjy", false)
+		if !ok || descShoot > descFlat {
+			descShoot = descFlat
+		}
+		blues = append(blues, latinBlueZoneFU{ref: descFlat, shoot: descShoot, isTop: false})
+	} else if descFlat, ok := sampleY("pgjqy", false); ok && descFlat < 0 {
 		blues = append(blues, latinBlueZoneFU{ref: descFlat, shoot: descFlat, isTop: false})
 	}
 

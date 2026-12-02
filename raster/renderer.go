@@ -91,28 +91,30 @@ func (r *FreeTypeRenderer) QuantizeSubpixelOffset(pos26Dot6 int32) (wholePx int,
 	return -int((-pos26Dot6 + 32) >> 6), 0
 }
 
-// Canvas2DRenderer implements api.GlyphRenderer with a Canvas2D/Skia-compatible
-// rendering pipeline: Adobe CFF vertical hinting (BlueValues + hstem/hintmask)
-// for OpenType CFF outlines, vertical-only light hinting (FT_LOAD_TARGET_LIGHT)
-// for TrueType outlines, configurable 1/4-pixel horizontal subpixel phases,
-// and non-zero analytic anti-aliased rasterization.
+// Canvas2DRenderer implements api.GlyphRenderer with a Linux Chromium/Skia
+// Canvas2D-compatible rendering pipeline: Adobe CFF vertical hinting
+// (BlueValues + hstem/hintmask) for OpenType CFF outlines, vertical-only
+// light auto-hinting (FT_LOAD_TARGET_LIGHT) for TrueType outlines, configurable
+// 1/4-pixel horizontal subpixel phases, Skia 4-subrow vertical supersampled
+// coverage rasterization, and Skia SkMaskGamma LUT correction.
 type Canvas2DRenderer struct {
 	rasterizer          api.Rasterizer
 	lightHinter         *autofit.LightHinter
 	customHint          api.Hinter
+	gammaLUT            *[256]byte
 	subpixelPositioning bool
 }
 
 // NewCanvas2DRenderer constructs a Canvas2D-compatible polymorphic glyph renderer.
-// Subpixel horizontal positioning defaults to false to match Chromium/Skia Linux
-// Canvas2D integer glyph placement; call SetSubpixelPositioning(true) to enable
-// 4-phase (1/4-pixel) horizontal subpixel quantization.
+// Subpixel horizontal positioning defaults to false to match integer glyph
+// placement callers; call SetSubpixelPositioning(true) to enable 4-phase
+// (1/4-pixel) horizontal subpixel quantization.
 func NewCanvas2DRenderer() *Canvas2DRenderer {
-	r := NewSmoothRasterizer()
-	r.SetFreeTypeFillRule(true)
+	lut := SkiaLinuxBlackMaskLUT()
 	return &Canvas2DRenderer{
-		rasterizer:  r,
+		rasterizer:  NewSkiaSuperScanRasterizer(),
 		lightHinter: autofit.NewLightHinter(),
+		gammaLUT:    &lut,
 	}
 }
 
@@ -120,15 +122,38 @@ func NewCanvas2DRenderer() *Canvas2DRenderer {
 // rasterizer and/or hinter overrides.
 func NewCanvas2DRendererWithServices(rasterizer api.Rasterizer, hinter api.Hinter) *Canvas2DRenderer {
 	if rasterizer == nil {
-		r := NewSmoothRasterizer()
-		r.SetFreeTypeFillRule(true)
-		rasterizer = r
+		rasterizer = NewSkiaSuperScanRasterizer()
 	}
+	lut := SkiaLinuxBlackMaskLUT()
 	return &Canvas2DRenderer{
 		rasterizer:  rasterizer,
 		lightHinter: autofit.NewLightHinter(),
 		customHint:  hinter,
+		gammaLUT:    &lut,
 	}
+}
+
+// SetGammaLUT configures the 256-byte SkMaskGamma pre-blend lookup table applied
+// to grayscale glyph bitmaps. Pass nil to disable gamma LUT adjustment.
+func (r *Canvas2DRenderer) SetGammaLUT(lut *[256]byte) {
+	if r == nil {
+		return
+	}
+	if lut == nil {
+		r.gammaLUT = nil
+		return
+	}
+	cp := *lut
+	r.gammaLUT = &cp
+}
+
+// GammaLUT returns a copy of the active SkMaskGamma lookup table, or nil when disabled.
+func (r *Canvas2DRenderer) GammaLUT() *[256]byte {
+	if r == nil || r.gammaLUT == nil {
+		return nil
+	}
+	cp := *r.gammaLUT
+	return &cp
 }
 
 // SetSubpixelPositioning toggles 4-phase (1/4-pixel) horizontal subpixel glyph
@@ -146,6 +171,13 @@ func (r *Canvas2DRenderer) Profile() api.RenderProfile {
 }
 
 func (r *Canvas2DRenderer) HintOutline(outline api.Outline, req api.RenderRequest) error {
+	return r.HintOutlineWithMetrics(outline, req, nil)
+}
+
+// HintOutlineWithMetrics hints a glyph outline using font-level Latin blue zones
+// and x-height Y-scale metrics when available, matching FreeType/Skia
+// FT_LOAD_TARGET_LIGHT vertical-only auto-hinting.
+func (r *Canvas2DRenderer) HintOutlineWithMetrics(outline api.Outline, req api.RenderRequest, metrics *autofit.LightFontMetrics) error {
 	if outline == nil {
 		return nil
 	}
@@ -173,6 +205,9 @@ func (r *Canvas2DRenderer) HintOutline(outline api.Outline, req api.RenderReques
 	if r.lightHinter == nil {
 		r.lightHinter = autofit.NewLightHinter()
 	}
+	if metrics != nil {
+		return r.lightHinter.HintWithMetrics(outline, req.PPEM, metrics)
+	}
 	return r.lightHinter.HintWithStdHW(outline, req.PPEM, req.StdHW26)
 }
 
@@ -199,12 +234,13 @@ func (r *Canvas2DRenderer) RenderOutline(outline api.Outline, req api.RenderRequ
 	}
 	rast := r.rasterizer
 	if rast == nil {
-		sr := NewSmoothRasterizer()
-		sr.SetFreeTypeFillRule(true)
-		rast = sr
+		rast = NewSkiaSuperScanRasterizer()
 	}
 	if err := rast.Render(renderOutline, bitmap); err != nil {
 		return nil, err
+	}
+	if bitmap.GetPixelMode() == api.MODE_GRAY && r.gammaLUT != nil {
+		ApplySkiaMaskLUT(bitmap.GetBuffer(), r.gammaLUT)
 	}
 	return bitmap, nil
 }
