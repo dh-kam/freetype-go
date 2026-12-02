@@ -95,7 +95,7 @@ define all_for_arch_variant
 $(foreach os,$(OS_LIST),$(call artifact,$(os),$(1),$(2)))
 endef
 
-.PHONY: all clean help fmt vet bench benchmem test test-race fuzz-smoke coverage test-harness conformance-help conformance-dump conformance-ftdump conformance-corpus conformance-smoke conformance-batch conformance-ftbatch conformance-compare conformance-batch-compare run $(OS_LIST) $(ARCH_LIST) $(BUILD_VARIANTS) $(OS_ARCH_PAIRS) $(OS_VARIANT_PAIRS) $(ARCH_VARIANT_PAIRS) $(FULL_SELECTORS)
+.PHONY: all clean help fmt vet wasm bench benchmem test test-race fuzz-smoke coverage test-harness conformance-help conformance-dump conformance-ftdump conformance-corpus conformance-smoke conformance-batch conformance-ftbatch conformance-compare conformance-batch-compare run $(OS_LIST) $(ARCH_LIST) $(BUILD_VARIANTS) $(OS_ARCH_PAIRS) $(OS_VARIANT_PAIRS) $(ARCH_VARIANT_PAIRS) $(FULL_SELECTORS)
 
 all: $(FULL_TARGETS)
 
@@ -116,6 +116,15 @@ fmt:
 
 vet:
 	$(GO) vet ./...
+
+wasm:
+	@GOROOT="$$($(GO) env GOROOT)"; \
+	if [ -f "$$GOROOT/lib/wasm/wasm_exec.js" ]; then \
+		cp "$$GOROOT/lib/wasm/wasm_exec.js" wasm/wasm_exec.js; \
+	elif [ -f "$$GOROOT/misc/wasm/wasm_exec.js" ]; then \
+		cp "$$GOROOT/misc/wasm/wasm_exec.js" wasm/wasm_exec.js; \
+	fi
+	GOOS=js GOARCH=wasm $(GO) build -trimpath -ldflags="-s -w" -o wasm/freetype.wasm ./wasm
 
 fuzz-smoke:
 	@set -e; \
@@ -267,6 +276,7 @@ help:
 	@echo "make clean: remove $(OUTPUT_DIR)"
 	@echo "make fmt: format Go sources"
 	@echo "make vet: run go vet"
+	@echo "make wasm: build wasm/freetype.wasm and sync wasm/wasm_exec.js"
 	@echo "make bench: run benchmarks"
 	@echo "make benchmem: run benchmarks with memory stats"
 	@echo "make test: run default Go tests"

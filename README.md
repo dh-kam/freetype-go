@@ -63,7 +63,7 @@ func main() {
 - [Architecture Guide](docs/architecture.md)
 - [Conformance Workflow](docs/conformance.md)
 - [CLI ASCII Renderer](cmd/ftgo)
-- [Web Demo (WASM)](https://dh-kam.github.com/freetype-go/)
+- [Web Demo (WASM)](https://dh-kam.github.io/freetype-go/)
 
 ## Licensing
 This project is released under the **FreeType License (FTL)** to maintain compatibility and respect for the original project. See [LICENSE](LICENSE) for details.
