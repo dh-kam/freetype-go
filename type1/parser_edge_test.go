@@ -125,9 +125,11 @@ func TestParserEdgeParseFontGlyphNamesPreserveCharStringOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseFont failed: %v", err)
 	}
-	want := []string{"B", ".notdef", "A", "space"}
+	// FreeType T1_Open_Face swaps ".notdef" with index 0 while preserving
+	// CharStrings declaration order for all remaining glyphs.
+	want := []string{".notdef", "B", "A", "space"}
 	if !parserEdgeStringSlicesEqual(font.GlyphNames, want) {
-		t.Fatalf("GlyphNames = %v, want CharStrings declaration order %v", font.GlyphNames, want)
+		t.Fatalf("GlyphNames = %v, want FreeType CharStrings order %v", font.GlyphNames, want)
 	}
 }
 

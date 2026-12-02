@@ -3,6 +3,7 @@ package type1
 import (
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -281,4 +282,216 @@ end
 		t.Fatalf("ParseFont failed: %v", err)
 	}
 	return font
+}
+
+func TestAGLGlyphNameAndAliases(t *testing.T) {
+	tests := []struct {
+		r    rune
+		want string
+	}{
+		// Extended Latin
+		{'Ā', "Amacron"},
+		{'Œ', "OE"},
+		{'œ', "oe"},
+		{'Š', "Scaron"},
+		{'š', "scaron"},
+		{'Ÿ', "Ydieresis"},
+		{'Ž', "Zcaron"},
+		{'ž', "zcaron"},
+		{'Ł', "Lslash"},
+		{'ł', "lslash"},
+		{'ı', "dotlessi"},
+		{'ƒ', "florin"},
+		// Typography punctuation
+		{'–', "endash"},
+		{'—', "emdash"},
+		{'‘', "quoteleft"},
+		{'’', "quoteright"},
+		{'“', "quotedblleft"},
+		{'”', "quotedblright"},
+		{'…', "ellipsis"},
+		{'•', "bullet"},
+		{'†', "dagger"},
+		{'‡', "daggerdbl"},
+		{'‰', "perthousand"},
+		{'‹', "guilsinglleft"},
+		{'›', "guilsinglright"},
+		// Currency & symbols
+		{'€', "Euro"},
+		{'™', "trademark"},
+		{'©', "copyright"},
+		{'®', "registered"},
+		{'°', "degree"},
+		{'±', "plusminus"},
+		{'×', "multiply"},
+		{'÷', "divide"},
+		{'≠', "notequal"},
+		{'≤', "lessequal"},
+		{'≥', "greaterequal"},
+		{'∞', "infinity"},
+		{'µ', "mu"},
+		{'π', "pi"},
+		// Ligatures & fractions
+		{'ﬁ', "fi"},
+		{'ﬂ', "fl"},
+		{'⅓', "onethird"},
+		{'⅔', "twothirds"},
+		{'⅛', "oneeighth"},
+	}
+
+	for _, tt := range tests {
+		if got := AGLGlyphName(tt.r); got != tt.want {
+			t.Fatalf("AGLGlyphName(%U %q) = %q, want %q", tt.r, tt.r, got, tt.want)
+		}
+		names := AGLGlyphNames(tt.r)
+		if len(names) == 0 || names[0] != tt.want {
+			t.Fatalf("AGLGlyphNames(%U) = %v, want first element %q", tt.r, names, tt.want)
+		}
+	}
+
+	// Verify uniXXXX / uXXXX fallbacks are generated for BMP and non-BMP scalars.
+	bmp := AGLGlyphNames(0x4E00)
+	if len(bmp) != 2 || bmp[0] != "uni4E00" || bmp[1] != "u4E00" {
+		t.Fatalf("AGLGlyphNames(U+4E00) = %v, want [uni4E00 u4E00]", bmp)
+	}
+	smp := AGLGlyphNames(0x1F600)
+	if len(smp) != 1 || smp[0] != "u1F600" {
+		t.Fatalf("AGLGlyphNames(U+1F600) = %v, want [u1F600]", smp)
+	}
+	if names := AGLGlyphNames(-1); names != nil {
+		t.Fatalf("AGLGlyphNames(-1) = %v, want nil", names)
+	}
+	if names := AGLGlyphNames(0xD800); names != nil {
+		t.Fatalf("AGLGlyphNames(U+D800) = %v, want nil", names)
+	}
+}
+
+func TestAGLRuneForGlyphName(t *testing.T) {
+	tests := []struct {
+		name string
+		want rune
+		ok   bool
+	}{
+		{"Euro", '€', true},
+		{"euro", '€', true},
+		{"emdash", '—', true},
+		{"endash", '–', true},
+		{"ellipsis", '…', true},
+		{"trademark", '™', true},
+		{"notequal", '≠', true},
+		{"lessequal", '≤', true},
+		{"greaterequal", '≥', true},
+		{"infinity", '∞', true},
+		{"pi", 'π', true},
+		{"fi", 'ﬁ', true},
+		{"fl", 'ﬂ', true},
+		{"fi.liga", 'ﬁ', true},
+		{"Euro.oldstyle", '€', true},
+		{"uni20AC", '€', true},
+		{"uni4E00", '一', true},
+		{"u0100", 'Ā', true},
+		{"u1F600", 0x1F600, true},
+		{"uni4E00.vert", '一', true},
+		{"", 0, false},
+		{"not_a_glyph", 0, false},
+		{"uniD800", 0, false},
+		{"uniGGGG", 0, false},
+		{"u110000", 0, false},
+	}
+
+	for _, tt := range tests {
+		got, ok := AGLRuneForGlyphName(tt.name)
+		if ok != tt.ok || got != tt.want {
+			t.Fatalf("AGLRuneForGlyphName(%q) = (%U, %v), want (%U, %v)", tt.name, got, ok, tt.want, tt.ok)
+		}
+	}
+}
+
+func TestFaceGetGlyphIndexAGLFallbackAndEncodingPrecedence(t *testing.T) {
+	// Build a minimal Type 1 font whose encoding maps code 65 -> /CustomA,
+	// while also defining AGL-named and uniXXXX/uXXXX glyphs outside 0..255.
+	glyph := []byte{14} // endchar
+	glyphNames := []string{
+		".notdef",
+		"CustomA",
+		"A",
+		"Euro",
+		"emdash",
+		"ellipsis",
+		"trademark",
+		"notequal",
+		"fi",
+		"uni4E00",
+		"u1F600",
+	}
+	var cs strings.Builder
+	fmt.Fprintf(&cs, "\n/Private 8 dict dup begin\n/lenIV -1 def\n/CharStrings %d dict dup begin\n", len(glyphNames))
+	for _, name := range glyphNames {
+		fmt.Fprintf(&cs, "/%s %d RD ", name, len(glyph))
+		cs.Write(glyph)
+		cs.WriteString(" ND\n")
+	}
+	cs.WriteString("end\nend\n")
+
+	pfa := []byte(`%!PS-AdobeFont-1.0: AGLTest 1.0
+/FontName /AGLTest def
+/Encoding 256 array
+dup 65 /CustomA put
+readonly def
+currentfile eexec
+`)
+	pfa = append(pfa, []byte(hex.EncodeToString(encryptedEexecForTest([]byte(cs.String()))))...)
+	pfa = append(pfa, []byte("\n0000000000000000\n")...)
+
+	font, err := ParseFont(pfa)
+	if err != nil {
+		t.Fatalf("ParseFont failed: %v", err)
+	}
+	face := newFace(font, nil)
+
+	// Direct encoding vector MUST take precedence over AGL for code 65 ('A').
+	gidA, err := face.GetGlyphIndex('A')
+	if err != nil {
+		t.Fatalf("GetGlyphIndex('A') failed: %v", err)
+	}
+	wantCustomA, _ := face.GetGlyphIndexByName("CustomA")
+	if gidA != wantCustomA {
+		t.Fatalf("GetGlyphIndex('A') = %d, want CustomA (%d) from Encoding vector", gidA, wantCustomA)
+	}
+
+	// Runes beyond 0..255 resolve via AGL table and uniXXXX / uXXXXX fallback.
+	fallbackTests := []struct {
+		r        rune
+		wantName string
+	}{
+		{'€', "Euro"},
+		{'—', "emdash"},
+		{'…', "ellipsis"},
+		{'™', "trademark"},
+		{'≠', "notequal"},
+		{'ﬁ', "fi"},
+		{'一', "uni4E00"},
+		{0x1F600, "u1F600"},
+	}
+	for _, tt := range fallbackTests {
+		gid, err := face.GetGlyphIndex(tt.r)
+		if err != nil {
+			t.Fatalf("GetGlyphIndex(%U) failed: %v", tt.r, err)
+		}
+		wantGID, ok := face.GetGlyphIndexByName(tt.wantName)
+		if !ok || gid != wantGID || gid == 0 {
+			t.Fatalf("GetGlyphIndex(%U) = %d, want %s (%d)", tt.r, gid, tt.wantName, wantGID)
+		}
+	}
+
+	// Unmapped runes cleanly return 0.
+	for _, r := range []rune{-1, 0xD800, '∞', 'Ω', 0x1F601} {
+		gid, err := face.GetGlyphIndex(r)
+		if err != nil {
+			t.Fatalf("GetGlyphIndex(%U) error: %v", r, err)
+		}
+		if gid != 0 {
+			t.Fatalf("GetGlyphIndex(%U) = %d, want 0", r, gid)
+		}
+	}
 }

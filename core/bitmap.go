@@ -304,10 +304,34 @@ func (b *Bitmap) MonoPixel(x, y int) bool {
 // OutlineBitmapMetrics returns FreeType-style bitmap placement and surface
 // metrics for an outline in 26.6 coordinates. pointCount limits bounds
 // calculation so callers can exclude phantom points; pass -1 to use all points.
+// For a non-nil empty outline (0 points), FreeType's FT_Outline_Get_CBox
+// yields {0,0,0,0}: smooth render modes produce a 0x0 empty bitmap while
+// RenderModeMono collapses to a 1x1 blank bitmap at left=0, top=1.
 func OutlineBitmapMetrics(outline api.Outline, pointCount int, mode api.RenderMode) (BitmapMetrics, bool) {
+	if outline == nil {
+		return BitmapMetrics{}, false
+	}
 	minX, minY, maxX, maxY, ok := outlineBounds26Dot6(outline, pointCount)
 	if !ok {
-		return BitmapMetrics{}, false
+		if mode == api.RenderModeMono {
+			box := presetBitmapBox26Dot6(0, 0, 0, 0, mode)
+			width := int(box.xMax - box.xMin)
+			rows := int(box.yMax - box.yMin)
+			surfaceWidth, surfaceRows, pixelMode := BitmapSurfaceForRenderMode(width, rows, mode)
+			return BitmapMetrics{
+				Left:         int(box.xMin),
+				Top:          int(box.yMax),
+				Width:        width,
+				Rows:         rows,
+				SurfaceWidth: surfaceWidth,
+				SurfaceRows:  surfaceRows,
+				Pitch:        BitmapPitch(surfaceWidth, pixelMode),
+				PixelMode:    pixelMode,
+			}, true
+		}
+		return BitmapMetrics{
+			PixelMode: PixelModeForRenderMode(mode),
+		}, true
 	}
 	box := presetBitmapBox26Dot6(minX, minY, maxX, maxY, mode)
 	width := int(box.xMax - box.xMin)
@@ -343,7 +367,7 @@ func PrepareBitmapForOutline(outline api.Outline, pointCount int, mode api.Rende
 	bitmap.Left = metrics.Left
 	bitmap.Top = metrics.Top
 	bitmap.placed = true
-	if metrics.Width == 0 || metrics.Rows == 0 {
+	if metrics.Width == 0 || metrics.Rows == 0 || effectiveOutlinePointCount(outline, pointCount) == 0 {
 		return nil, bitmap, metrics, true
 	}
 	renderOutline := translatedBitmapOutline(outline, int32(metrics.Left)<<6, int32(metrics.Top)<<6)
@@ -367,9 +391,9 @@ func translatedBitmapOutline(outline api.Outline, minX26Dot6, maxY26Dot6 int32) 
 	return renderOutline
 }
 
-func outlineBounds26Dot6(outline api.Outline, pointCount int) (minX, minY, maxX, maxY int32, ok bool) {
+func effectiveOutlinePointCount(outline api.Outline, pointCount int) int {
 	if outline == nil {
-		return 0, 0, 0, 0, false
+		return 0
 	}
 	points := outline.GetPoints()
 	tags := outline.GetTags()
@@ -382,9 +406,18 @@ func outlineBounds26Dot6(outline api.Outline, pointCount int) (minX, minY, maxX,
 	if pointCount > len(tags) {
 		pointCount = len(tags)
 	}
+	if pointCount < 0 {
+		return 0
+	}
+	return pointCount
+}
+
+func outlineBounds26Dot6(outline api.Outline, pointCount int) (minX, minY, maxX, maxY int32, ok bool) {
+	pointCount = effectiveOutlinePointCount(outline, pointCount)
 	if pointCount <= 0 {
 		return 0, 0, 0, 0, false
 	}
+	points := outline.GetPoints()
 	minX = points[0].X
 	minY = points[0].Y
 	maxX = minX

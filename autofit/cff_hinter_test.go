@@ -118,3 +118,120 @@ func TestHintCFFOutline_HintMaskSpansApplySelectively(t *testing.T) {
 		t.Fatalf("span 1 mismatch: got (%d, %d), want (128, 192)", outline.Points[2].Y, outline.Points[3].Y)
 	}
 }
+
+func TestScaleAndHintCFFOutline_CJKEmBoxVirtualEnvelopeAndWideStemCentering(t *testing.T) {
+	// 1. Single-bar CJK '一' (349..431) at 12ppem in LanguageGroup=1 with OS/2
+	// em-box [-120..880]: virtual em-box edges (-120 -> -96, 880 -> 736) shift
+	// the bar upward so bottom snaps to 320 (5px) and top lands at 382.
+	one := &core.Outline{
+		Points: []api.Vector{
+			{X: 0, Y: 349 << 6},
+			{X: 1000 << 6, Y: 431 << 6},
+		},
+		Tags:     []byte{1, 1},
+		Contours: []int{1},
+	}
+	pOne := &CFFHintParams{
+		UnitsPerEm:    1000,
+		XPPEM:         12,
+		YPPEM:         12,
+		YScale266:     50332,
+		BlueValues:    []float64{-250, 0, 1350, 0},
+		BlueScale:     0.039625,
+		BlueShift:     7,
+		BlueFuzz:      1,
+		LanguageGroup: 1,
+		HasEmBox:      true,
+		EmBoxBottomFU: -120,
+		EmBoxTopFU:    880,
+		HStems:        []CFFHStemFU{{Y: 349, DY: 82}},
+		ApplyHints:    true,
+	}
+	if err := ScaleAndHintCFFOutline(one, pOne); err != nil {
+		t.Fatalf("ScaleAndHintCFFOutline(一) failed: %v", err)
+	}
+	if one.Points[0].Y != 320 || one.Points[1].Y != 382 {
+		t.Fatalf("CJK 一 at 12px = (%d, %d), want (320, 382)", one.Points[0].Y, one.Points[1].Y)
+	}
+
+	// 2. Wide CJK stem '人' (-71..809, width 880) at 12ppem: midpoint mapping
+	// through the virtual em-box envelope snaps top to 640 (10px) rather than
+	// locking bottom to -64.
+	ren := &core.Outline{
+		Points: []api.Vector{
+			{X: 0, Y: -71 << 6},
+			{X: 0, Y: 809 << 6},
+		},
+		Tags:     []byte{1, 1},
+		Contours: []int{1},
+	}
+	pRen := *pOne
+	pRen.HStems = []CFFHStemFU{{Y: -71, DY: 880}}
+	if err := ScaleAndHintCFFOutline(ren, &pRen); err != nil {
+		t.Fatalf("ScaleAndHintCFFOutline(人) failed: %v", err)
+	}
+	if ren.Points[1].Y != 640 {
+		t.Fatalf("CJK wide stem top = %d, want 640 (10px)", ren.Points[1].Y)
+	}
+}
+
+func TestScaleAndHintCFFOutline_OriginAnchorAndAdjacentStemSeparation(t *testing.T) {
+	// 1. Bracket '[' with descender stem [-212..-140] and cap-locked stem [657..729]
+	// at 12ppem: origin (0 -> 0) anchor prevents cap blue-zone boost from dragging
+	// the descender stem upward; descender stays at [-184..-128].
+	br := &core.Outline{
+		Points: []api.Vector{
+			{X: 0, Y: -212 << 6},
+			{X: 0, Y: -140 << 6},
+			{X: 0, Y: 657 << 6},
+			{X: 0, Y: 729 << 6},
+		},
+		Tags:     []byte{1, 1, 1, 1},
+		Contours: []int{3},
+	}
+	pBr := &CFFHintParams{
+		UnitsPerEm: 1000,
+		XPPEM:      12,
+		YPPEM:      12,
+		BlueValues: []float64{-23, 23, 524, 15, 190, 12, -32, 15},
+		BlueScale:  0.039625,
+		BlueShift:  7,
+		BlueFuzz:   1,
+		HStems: []CFFHStemFU{
+			{Y: -212, DY: 72},
+			{Y: 657, DY: 72},
+		},
+		ApplyHints: true,
+	}
+	if err := ScaleAndHintCFFOutline(br, pBr); err != nil {
+		t.Fatalf("ScaleAndHintCFFOutline('[') failed: %v", err)
+	}
+	if br.Points[0].Y != -184 || br.Points[1].Y != -128 {
+		t.Fatalf("'[' descender = (%d, %d), want (-184, -128)", br.Points[0].Y, br.Points[1].Y)
+	}
+
+	// 2. Adjacent stems in '~' ([268..336] and [371..438]) at 12ppem: Stem 0
+	// snaps to [204..256]; Stem 1's unadjusted bottom (268) is < 0.5px above 256,
+	// so counter separation pushes Stem 1 up to [320..371].
+	tilde := &core.Outline{
+		Points: []api.Vector{
+			{X: 0, Y: 268 << 6},
+			{X: 0, Y: 336 << 6},
+			{X: 0, Y: 371 << 6},
+			{X: 0, Y: 438 << 6},
+		},
+		Tags:     []byte{1, 1, 1, 1},
+		Contours: []int{3},
+	}
+	pTilde := *pBr
+	pTilde.HStems = []CFFHStemFU{
+		{Y: 268, DY: 68},
+		{Y: 371, DY: 67},
+	}
+	if err := ScaleAndHintCFFOutline(tilde, &pTilde); err != nil {
+		t.Fatalf("ScaleAndHintCFFOutline('~') failed: %v", err)
+	}
+	if tilde.Points[1].Y != 256 || tilde.Points[2].Y != 320 {
+		t.Fatalf("'~' stems = (s0.top=%d, s1.bot=%d), want (256, 320)", tilde.Points[1].Y, tilde.Points[2].Y)
+	}
+}

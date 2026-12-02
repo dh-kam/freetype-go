@@ -94,17 +94,23 @@ type ExecutionEnv struct {
 
 	System api.FreetypeSystem
 
-	PPEM       int
-	PointSize  int32
-	UnitsPerEm uint16
-	XScale     int32
-	YScale     int32
+	PPEM           int
+	XPPEM          int
+	YPPEM          int
+	PointSize      int32
+	UnitsPerEm     uint16
+	XScale         int32
+	YScale         int32
+	XRatio         int32
+	YRatio         int32
+	TTMetricsScale int32
 
 	InterpreterVersion int32
 	Rotated            bool
 	Stretched          bool
 	Variation          bool
 	Grayscale          bool
+	IsComposite        bool
 	RenderMode         api.RenderMode
 
 	InstructionBudget int
@@ -229,13 +235,19 @@ func (e *ExecutionEnv) Reset(sys api.FreetypeSystem) {
 	e.MaxCallDepth = defaultMaxCallDepth
 	e.MaxLoopCallRepeat = defaultLoopCallRepeat
 	e.UnitsPerEm = 0
+	e.XPPEM = 0
+	e.YPPEM = 0
 	e.XScale = 1 << 16
 	e.YScale = 1 << 16
+	e.XRatio = 1 << 16
+	e.YRatio = 1 << 16
+	e.TTMetricsScale = 0
 	e.InterpreterVersion = 35
 	e.Rotated = false
 	e.Stretched = false
 	e.Variation = false
 	e.Grayscale = false
+	e.IsComposite = false
 	e.RenderMode = api.RenderModeNone
 	e.steps = 0
 	e.pendingErr = nil

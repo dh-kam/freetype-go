@@ -279,6 +279,9 @@ func ExtractEexec(data []byte) ([]byte, error) {
 				zeroCount++
 				if zeroCount == 16 {
 					hexBytes = hexBytes[:len(hexBytes)-15]
+					if len(hexBytes)%2 != 0 {
+						hexBytes = append(hexBytes, '0')
+					}
 					break
 				}
 			} else {

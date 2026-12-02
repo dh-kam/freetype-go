@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/dh-kam/freetype-go/api"
+	"github.com/dh-kam/freetype-go/autofit"
 	"github.com/dh-kam/freetype-go/core"
 	ftvar "github.com/dh-kam/freetype-go/var"
 )
@@ -621,6 +622,7 @@ func TestLoadGlyphPreservesCompositeOverlapFlag(t *testing.T) {
 
 func TestLoadedFaceSetPixelSizesRerunsPrepBeforeHinting(t *testing.T) {
 	glyph := simpleOnePointGlyphData(50, 20, []byte{
+		0x00,    // SVTCA[y] (vectors reset to X at glyph start per TrueType spec / FreeType)
 		0xB0, 0, // PUSHB point 0
 		0xB0, 0, // PUSHB CVT index 0
 		0x3E, // MIAP[0]
@@ -1955,14 +1957,16 @@ func TestCFFSlotMetricsUseVORGVerticalOrigin(t *testing.T) {
 	if !ok {
 		t.Fatal("glyph slot metrics unavailable")
 	}
-	if metrics.HoriBearingX != 20<<6 || metrics.HoriAdvance != 300<<6 {
+	// For CFF/CFF2 faces, FreeType sets HoriBearingX from the outline cbox.xMin
+	// (10<<6 for buildCFF2VariationTestTable glyph 1) rather than hmtx.lsb.
+	if metrics.HoriBearingX != 10<<6 || metrics.HoriAdvance != 300<<6 {
 		t.Fatalf("horizontal CFF slot metrics mismatch: %+v", metrics)
 	}
 	if metrics.VertAdvance != 700<<6 {
 		t.Fatalf("CFF vertical advance = %d, want %d", metrics.VertAdvance, 700<<6)
 	}
-	if metrics.VertBearingX != (20<<6)-(300<<6)/2 {
-		t.Fatalf("CFF vertical bearing X = %d, want %d", metrics.VertBearingX, (20<<6)-(300<<6)/2)
+	if metrics.VertBearingX != (10<<6)-(300<<6)/2 {
+		t.Fatalf("CFF vertical bearing X = %d, want %d", metrics.VertBearingX, (10<<6)-(300<<6)/2)
 	}
 	if metrics.VertBearingY != (900<<6)-metrics.HoriBearingY {
 		t.Fatalf("CFF VORG vertical bearing Y = %d, want %d", metrics.VertBearingY, (900<<6)-metrics.HoriBearingY)
@@ -2153,14 +2157,29 @@ func TestLoadGlyphPassesRenderTargetToVM(t *testing.T) {
 }
 
 func TestLoadGlyphUsesPrepGraphicsState(t *testing.T) {
+	// Per TrueType spec & FreeType TT_Run_Context:
+	// - Persistent GS fields (like RoundState via RTHG) ARE inherited from prep.
+	// - Projection/freedom/dual vectors are ALWAYS reset to default X at glyph start.
 	glyph := simpleOnePointGlyphData(50, 20, []byte{
+		0x00,    // SVTCA[y]
 		0xB0, 0, // PUSHB point 0
 		0xB0, 0, // PUSHB CVT index 0
-		0x3E, // MIAP[0], using the projection vector inherited from prep
+		0x3F, // MIAP[1] (rounds using prep's RTHG -> half-grid 64*100+32 = 6432)
 	})
 	cvt := make([]byte, 2)
 	binary.BigEndian.PutUint16(cvt, 100)
-	face := loadSingleGlyphProgramFaceWithPrograms(t, glyph, []byte{0x00}, cvt) // prep: SVTCA[y]
+	// prep sets RTHG (0x19) and SVTCA[y] (0x00); RTHG persists, SVTCA[y] resets.
+	face := loadSingleGlyphProgramFaceWithPrograms(t, glyph, []byte{0x19, 0x00}, cvt)
+	// Use SCVTCI large enough that MIAP[1] accepts CVT[0] (100px vs original 20px).
+	face.prep = []byte{
+		0xB8, 0x40, 0x00, // PUSHW 16384 (256px cut-in)
+		0x1D, // SCVTCI
+		0x19, // RTHG (round to half-grid)
+		0x00, // SVTCA[y] (must NOT leak to glyph programs)
+	}
+	if err := face.SetPixelSizes(1000, 1000); err != nil {
+		t.Fatalf("SetPixelSizes failed: %v", err)
+	}
 
 	slot, err := face.LoadGlyph(0, api.LoadTargetMono)
 	if err != nil {
@@ -2171,10 +2190,29 @@ func TestLoadGlyphUsesPrepGraphicsState(t *testing.T) {
 		t.Fatalf("outline point count = %d, want 1", len(points))
 	}
 	if got, want := points[0].X, int32(20<<6); got != want {
-		t.Fatalf("prep-inherited X = %d, want %d", got, want)
+		t.Fatalf("X = %d, want %d", got, want)
 	}
-	if got, want := points[0].Y, int32(100<<6); got != want {
-		t.Fatalf("prep-inherited Y = %d, want %d", got, want)
+	if got, want := points[0].Y, int32(100<<6+32); got != want {
+		t.Fatalf("prep-inherited RTHG Y = %d, want %d", got, want)
+	}
+
+	// Verify prep's trailing SVTCA[y] does NOT leak into a glyph that relies on default X freedom vector.
+	glyphDefaultX := simpleOnePointGlyphData(50, 20, []byte{
+		0xB0, 0, // point 0
+		0xB0, 64, // +1px along default X freedom vector
+		0x38, // SHPIX
+	})
+	faceDefaultX := loadSingleGlyphProgramFaceWithPrograms(t, glyphDefaultX, []byte{0x00}, nil)
+	slotX, err := faceDefaultX.LoadGlyph(0, api.LoadTargetMono)
+	if err != nil {
+		t.Fatalf("LoadGlyph (default X) failed: %v", err)
+	}
+	ptsX := slotX.GetOutline().GetPoints()
+	if got, want := ptsX[0].X, int32(20<<6+64); got != want {
+		t.Fatalf("default X after prep SVTCA[y] = %d, want %d", got, want)
+	}
+	if got, want := ptsX[0].Y, int32(20<<6); got != want {
+		t.Fatalf("Y after prep SVTCA[y] = %d, want %d", got, want)
 	}
 }
 
@@ -2658,4 +2696,490 @@ func TestPrepPersistsStorageAndTwilightAndHonorsInstructControl(t *testing.T) {
 			t.Fatalf("point 0 Y = %d, want %d (INSTCTRL bit 1 should not inherit prep Y vector)", got, want)
 		}
 	})
+}
+
+func TestPrepRerunsWhenLoadTargetSwitchesBetweenDefaultAndMono(t *testing.T) {
+	// prep queries GETINFO(grayscale=0x20) and writes 128 to Storage[0] if grayscale,
+	// else 256 if monochrome.
+	prep := []byte{
+		0xB0, 0x20, // selector = 0x20 (grayscale)
+		0x88, // GETINFO
+		0x58, // IF (grayscale)
+		0xB1, 0x00, 0x80, 0x42, // Storage[0] = 128
+		0x1B, // ELSE (mono)
+		0xB0, 0x00, 0xB8, 0x01, 0x00, 0x42, // Storage[0] = 256
+		0x59, // EIF
+	}
+	glyph := simpleOnePointGlyphData(50, 20, []byte{
+		0x00,       // SVTCA[y]
+		0xB0, 0x00, // point 0
+		0x2E,       // MDAP[0] (touch Y so BackwardCompatibility allows SHPIX in default mode)
+		0xB0, 0x00, // point 0
+		0xB0, 0x00, // Storage[0]
+		0x43, // RS
+		0x38, // SHPIX along Y
+	})
+	face := loadSingleGlyphProgramFaceWithPrograms(t, glyph, prep, nil)
+
+	slotDefault, err := face.LoadGlyph(0, api.LoadDefault)
+	if err != nil {
+		t.Fatalf("LoadGlyph(default) failed: %v", err)
+	}
+	if got, want := slotDefault.GetOutline().GetPoints()[0].Y, int32(20<<6+128); got != want {
+		t.Fatalf("default Y = %d, want %d", got, want)
+	}
+
+	slotMono, err := face.LoadGlyph(0, api.LoadTargetMono)
+	if err != nil {
+		t.Fatalf("LoadGlyph(target-mono) failed: %v", err)
+	}
+	if got, want := slotMono.GetOutline().GetPoints()[0].Y, int32(20<<6+256); got != want {
+		t.Fatalf("target-mono Y = %d, want %d (prep did not rerun for mono mode)", got, want)
+	}
+
+	// Switching back to default must rerun prep again with grayscale enabled.
+	slotDefaultAgain, err := face.LoadGlyph(0, api.LoadDefault)
+	if err != nil {
+		t.Fatalf("LoadGlyph(default again) failed: %v", err)
+	}
+	if got, want := slotDefaultAgain.GetOutline().GetPoints()[0].Y, int32(20<<6+128); got != want {
+		t.Fatalf("default again Y = %d, want %d", got, want)
+	}
+}
+
+func TestCompositeClearsSubglyphTouchFlagsAndHonorsRoundXYToGrid(t *testing.T) {
+	// Subglyph 0: simple 1-point glyph with bytecode that touches point 0 in X and Y
+	// and sets scan mode tag (SCANTYPE=5, SCANCTRL=0xFF -> 0x04 | 0xA0 = 0xA4).
+	subGlyph := simpleOnePointGlyphData(50, 20, []byte{
+		0xB0, 0x05, 0x8D, // SCANTYPE 5
+		0xB0, 0xFF, 0x85, // SCANCTRL 0xFF
+		0x01, 0xB0, 0x00, 0x2E, // SVTCA[x]; MDAP[0] -> TOUCH_X
+		0x00, 0xB0, 0x00, 0x2E, // SVTCA[y]; MDAP[0] -> TOUCH_Y
+	})
+
+	// Composite glyph 1: places subglyph 0 at (arg1=10, arg2=10) with ROUND_XY_TO_GRID,
+	// plus composite instruction that only touches point 0 in Y (not X).
+	compInstr := []byte{
+		0x00,             // SVTCA[y]
+		0xB0, 0x00, 0x2E, // MDAP[0] -> TOUCH_Y only
+	}
+	var comp []byte
+	comp = binary.BigEndian.AppendUint16(comp, 0xFFFF) // numberOfContours = -1
+	comp = binary.BigEndian.AppendUint16(comp, 50)     // xMin
+	comp = binary.BigEndian.AppendUint16(comp, 20)     // yMin
+	comp = binary.BigEndian.AppendUint16(comp, 50)     // xMax
+	comp = binary.BigEndian.AppendUint16(comp, 20)     // yMax
+	flags := uint16(ARGS_ARE_XY_VALUES | ROUND_XY_TO_GRID | WE_HAVE_INSTRUCTIONS)
+	comp = binary.BigEndian.AppendUint16(comp, flags)
+	comp = binary.BigEndian.AppendUint16(comp, 0) // subglyph index 0
+	comp = append(comp, 10, 10)                   // dx=10, dy=10 FUnits
+	comp = binary.BigEndian.AppendUint16(comp, uint16(len(compInstr)))
+	comp = append(comp, compInstr...)
+
+	// Build a 2-glyph face with unitsPerEm=1000 at 20x20 (10 FU -> 13 in 26.6 -> rounds to 0).
+	loca := make([]byte, 12)
+	binary.BigEndian.PutUint32(loca[0:4], 0)
+	binary.BigEndian.PutUint32(loca[4:8], uint32(len(subGlyph)))
+	binary.BigEndian.PutUint32(loca[8:12], uint32(len(subGlyph)+len(comp)))
+	glyf := append(append([]byte{}, subGlyph...), comp...)
+
+	face := &Face{
+		stream: &mockStream{data: append(append([]byte{}, loca...), glyf...)},
+		tables: map[uint32]Table{
+			tagLoca: {Tag: tagLoca, Offset: 0, Length: uint32(len(loca))},
+			tagGlyf: {Tag: tagGlyf, Offset: uint32(len(loca)), Length: uint32(len(glyf))},
+		},
+		head: HeadTable{UnitsPerEm: 1000, IndexToLocFormat: 1},
+		maxp: MaxpTable{NumGlyphs: 2, MaxTwilightPoints: 16, MaxStorage: 64, MaxStackElements: 64},
+		hhea: HheaTable{NumberOfHMetrics: 2},
+		hmtx: HmtxTable{HMetrics: []HMetric{
+			{AdvanceWidth: 500, LeftSideBearing: 50},
+			{AdvanceWidth: 500, LeftSideBearing: 50},
+		}},
+		sys:       core.NewSystem(),
+		glyphSlot: &GlyphSlot{},
+	}
+	if err := face.SetPixelSizes(20, 20); err != nil {
+		t.Fatalf("SetPixelSizes failed: %v", err)
+	}
+
+	// In default mode: subglyph TOUCH_X must be cleared before composite instructions,
+	// leaving only ON (0x01) | HAS_SCANMODE|5<<5 (0xA4) | TOUCH_Y (0x10) = 0xB5 (181).
+	// And ROUND_XY_TO_GRID keeps fractional X offset (+13) in subpixel mode while rounding Y (+13 -> 0).
+	slotDef, err := face.LoadGlyph(1, api.LoadDefault)
+	if err != nil {
+		t.Fatalf("LoadGlyph(default) failed: %v", err)
+	}
+	if got, want := slotDef.GetOutline().GetTags()[0], byte(0x01|outlineTagHasScanMode|(5<<5)|outlineTagTouchY); got != want {
+		t.Fatalf("composite default tag[0] = %#x, want %#x (TOUCH_X should be cleared)", got, want)
+	}
+	if got, want := slotDef.GetOutline().GetPoints()[0].X, int32(64+13); got != want {
+		t.Fatalf("composite default X = %d, want %d (subpixel ROUND_XY_TO_GRID preserves X)", got, want)
+	}
+	if got, want := slotDef.GetOutline().GetPoints()[0].Y, int32(26); got != want {
+		t.Fatalf("composite default Y = %d, want %d (ROUND_XY_TO_GRID rounds Y offset 13->0)", got, want)
+	}
+
+	// In target-mono mode: ROUND_XY_TO_GRID rounds BOTH X (+13 -> 0) and Y (+13 -> 0).
+	slotMono, err := face.LoadGlyph(1, api.LoadTargetMono)
+	if err != nil {
+		t.Fatalf("LoadGlyph(target-mono) failed: %v", err)
+	}
+	if got, want := slotMono.GetOutline().GetPoints()[0].X, int32(64); got != want {
+		t.Fatalf("composite mono X = %d, want %d (mono ROUND_XY_TO_GRID rounds X offset 13->0)", got, want)
+	}
+}
+
+func TestLoadTargetLightBypassesBytecodeAndPreservesCleanTags(t *testing.T) {
+	// Verify LoadTargetLCD (3<<16) does NOT falsely match isLoadTargetLight (1<<16).
+	if isLoadTargetLight(api.LoadTargetLCD) {
+		t.Fatalf("isLoadTargetLight(LoadTargetLCD) = true, want false")
+	}
+	if !isLoadTargetLight(api.LoadTargetLight) {
+		t.Fatalf("isLoadTargetLight(LoadTargetLight) = false, want true")
+	}
+
+	// Glyph with bytecode that sets SCANTYPE/SCANCTRL and touches X+Y and moves point 0 Y by +128.
+	glyph := simpleOnePointGlyphData(50, 20, []byte{
+		0xB0, 0x05, 0x8D, // SCANTYPE 5
+		0xB0, 0xFF, 0x85, // SCANCTRL 0xFF
+		0x00,             // SVTCA[y]
+		0xB0, 0x00, 0x2E, // MDAP[0]
+		0xB0, 0x00, 0xB0, 0x80, 0x38, // SHPIX +128
+	})
+	face := loadSingleGlyphProgramFace(t, glyph)
+
+	slotLight, err := face.LoadGlyph(0, api.LoadTargetLight)
+	if err != nil {
+		t.Fatalf("LoadGlyph(target-light) failed: %v", err)
+	}
+	tags := slotLight.GetOutline().GetTags()
+	if len(tags) != 1 || tags[0] != 0x01 {
+		t.Fatalf("target-light tags = %v, want [1] (no TT touch/scanmode bits)", tags)
+	}
+	pts := slotLight.GetOutline().GetPoints()
+	if pts[0].Y != int32(20<<6) {
+		t.Fatalf("target-light point 0 Y = %d, want %d (bytecode SHPIX must be bypassed)", pts[0].Y, int32(20<<6))
+	}
+}
+
+func TestCFFSlotMetricsWithoutVMTXLeaveVerticalBearingsZero(t *testing.T) {
+	tables := []sfntTestTable{
+		{tag: "head", data: buildMetricsTestHeadTable()},
+		{tag: "maxp", data: buildMetricsTestMaxpTable(2)},
+		{tag: "hhea", data: buildMetricsTestHheaTable(2)},
+		{tag: "hmtx", data: buildMetricsTestHmtxTable([]metricsGlyph{
+			{advance: 500, lsb: 0},
+			{advance: 300, lsb: 99}, // deliberately differs from outline xMin (10)
+		})},
+		{tag: "CFF2", data: buildCFF2VariationTestTable()},
+	}
+	loaded, err := NewLoader(&mockSystem{}).LoadFace(&mockStream{data: buildSFNTTestData(t, tables)})
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	face := loaded.(*Face)
+	if err := face.SetPixelSizes(16, 16); err != nil {
+		t.Fatalf("SetPixelSizes failed: %v", err)
+	}
+
+	slot, err := face.LoadGlyph(1, api.LoadNoHinting)
+	if err != nil {
+		t.Fatalf("LoadGlyph failed: %v", err)
+	}
+	metrics, ok := api.GetGlyphSlotMetrics(slot)
+	if !ok {
+		t.Fatal("CFF slot metrics unavailable")
+	}
+	if metrics.VertAdvance == 0 {
+		t.Fatalf("expected non-zero synthetic VertAdvance for CFF face without vmtx")
+	}
+	if metrics.VertBearingX != 0 || metrics.VertBearingY != 0 {
+		t.Fatalf("expected zero VertBearingX/VertBearingY without vmtx (FreeType cff_slot_load parity), got (%d, %d)",
+			metrics.VertBearingX, metrics.VertBearingY)
+	}
+	wantHoriBearingX := face.scaleFUnitsX(10)
+	if metrics.HoriBearingX != wantHoriBearingX {
+		t.Fatalf("CFF HoriBearingX = %d, want %d (from outline cbox.xMin, not hmtx.lsb)", metrics.HoriBearingX, wantHoriBearingX)
+	}
+}
+
+func TestScaleAndHintCFFOutline_BlueBoostTwoPassAndCJKEmBox(t *testing.T) {
+	t.Run("top_and_descender_blue_boost_and_16_16_x_truncation", func(t *testing.T) {
+		// At 16ppem/1000upm: flat x-height 524 -> 8.384px; with Adobe cf2 blue boost (~0.358px)
+		// rounds to 9px (576), while X=541 scales via FT_DivFix(16,1000)=1049 -> (541*1049)>>10 = 554.
+		outline := &core.Outline{
+			Points: []api.Vector{
+				{X: 541 << 6, Y: -23 << 6},
+				{X: 541 << 6, Y: 539 << 6},
+			},
+			Tags:     []byte{1, 1},
+			Contours: []int{1},
+		}
+		params := &autofit.CFFHintParams{
+			UnitsPerEm: 1000,
+			XPPEM:      16,
+			YPPEM:      16,
+			BlueValues: []float64{-23, 23, 524, 15},
+			BlueScale:  0.039625,
+			BlueShift:  7,
+			BlueFuzz:   1,
+			HStems: []autofit.CFFHStemFU{
+				{Y: -23, DY: 73},
+				{Y: 462, DY: 77},
+			},
+			ApplyHints: true,
+		}
+		if err := autofit.ScaleAndHintCFFOutline(outline, params); err != nil {
+			t.Fatalf("ScaleAndHintCFFOutline failed: %v", err)
+		}
+		if outline.Points[0].X != 554 {
+			t.Fatalf("X = %d, want 554", outline.Points[0].X)
+		}
+		if outline.Points[0].Y != 0 {
+			t.Fatalf("baseline overshoot Y = %d, want 0", outline.Points[0].Y)
+		}
+		if outline.Points[1].Y != 576 {
+			t.Fatalf("boosted x-height Y = %d, want 576 (9px)", outline.Points[1].Y)
+		}
+
+		// Descender OtherBlues [-250, -229] at 24ppem: -229*0.024 = -5.496px; with -boost (-0.237px)
+		// rounds to -6px (-384).
+		descOutline := &core.Outline{
+			Points:   []api.Vector{{X: 0, Y: -229 << 6}},
+			Tags:     []byte{1},
+			Contours: []int{0},
+		}
+		descParams := &autofit.CFFHintParams{
+			UnitsPerEm: 1000,
+			XPPEM:      24,
+			YPPEM:      24,
+			OtherBlues: []float64{-250, 21},
+			BlueScale:  0.039625,
+			BlueShift:  7,
+			BlueFuzz:   1,
+			HStems:     []autofit.CFFHStemFU{{Y: -208, DY: -21}},
+			ApplyHints: true,
+		}
+		if err := autofit.ScaleAndHintCFFOutline(descOutline, descParams); err != nil {
+			t.Fatalf("ScaleAndHintCFFOutline(descender) failed: %v", err)
+		}
+		if descOutline.Points[0].Y != -384 {
+			t.Fatalf("boosted descender Y = %d, want -384 (-6px)", descOutline.Points[0].Y)
+		}
+	})
+
+	t.Run("two_pass_middle_stem_and_unbracketed_descender", func(t *testing.T) {
+		// URWGothic 'E' at 16ppem: baseline [0,20], middle bar [340,407], cap [719,739].
+		// Pass 1 stretches cap 719->768 (+11); Pass 2 maps middle bar upward before snapping,
+		// so top edge 407 snaps to 448 (7px) instead of bottom edge snapping down to 320 (5px).
+		outline := &core.Outline{
+			Points: []api.Vector{
+				{X: 0, Y: 0},
+				{X: 0, Y: 340 << 6},
+				{X: 0, Y: 407 << 6},
+				{X: 0, Y: 739 << 6},
+			},
+			Tags:     []byte{1, 1, 1, 1},
+			Contours: []int{3},
+		}
+		params := &autofit.CFFHintParams{
+			UnitsPerEm: 1000,
+			XPPEM:      16,
+			YPPEM:      16,
+			BlueValues: []float64{-13, 13, 547, 13, 179, 13},
+			BlueScale:  0.039625,
+			BlueShift:  7,
+			BlueFuzz:   1,
+			HStems: []autofit.CFFHStemFU{
+				{Y: 0, DY: 20},
+				{Y: 340, DY: 67},
+				{Y: 719, DY: 20},
+			},
+			ApplyHints: true,
+		}
+		if err := autofit.ScaleAndHintCFFOutline(outline, params); err != nil {
+			t.Fatalf("ScaleAndHintCFFOutline failed: %v", err)
+		}
+		if outline.Points[2].Y != 448 {
+			t.Fatalf("two-pass middle bar top Y = %d, want 448 (7px)", outline.Points[2].Y)
+		}
+	})
+
+	t.Run("cjk_language_group_1_em_box_hints", func(t *testing.T) {
+		// At 12ppem, width 50 FUnits = 0.60px (> 0.45px): outer em-box edges lock to -64 (-1px) and 704 (11px).
+		out12 := &core.Outline{
+			Points: []api.Vector{
+				{X: 0, Y: -120 << 6},
+				{X: 0, Y: -70 << 6},
+				{X: 0, Y: 830 << 6},
+				{X: 0, Y: 880 << 6},
+			},
+			Tags:     []byte{1, 1, 1, 1},
+			Contours: []int{3},
+		}
+		p12 := &autofit.CFFHintParams{
+			UnitsPerEm:    1000,
+			XPPEM:         12,
+			YPPEM:         12,
+			YScale266:     50332,
+			BlueScale:     0.039625,
+			BlueShift:     7,
+			BlueFuzz:      1,
+			LanguageGroup: 1,
+			HasEmBox:      true,
+			EmBoxBottomFU: -120,
+			EmBoxTopFU:    880,
+			HStems: []autofit.CFFHStemFU{
+				{Y: -120, DY: 50},
+				{Y: 830, DY: 50},
+			},
+			ApplyHints: true,
+		}
+		if err := autofit.ScaleAndHintCFFOutline(out12, p12); err != nil {
+			t.Fatalf("ScaleAndHintCFFOutline(12px) failed: %v", err)
+		}
+		if out12.Points[0].Y != -64 || out12.Points[3].Y != 704 {
+			t.Fatalf("12px em-box outer lock got (%d, %d), want (-64, 704)", out12.Points[0].Y, out12.Points[3].Y)
+		}
+
+		// At 24ppem, width 50 FUnits = 1.20px (frac 0.20 <= 0.45): inner edges snap to -128 (-2px) and 1280 (20px).
+		out24 := &core.Outline{
+			Points: []api.Vector{
+				{X: 0, Y: -120 << 6},
+				{X: 0, Y: -70 << 6},
+				{X: 0, Y: 830 << 6},
+				{X: 0, Y: 880 << 6},
+			},
+			Tags:     []byte{1, 1, 1, 1},
+			Contours: []int{3},
+		}
+		p24 := *p12
+		p24.XPPEM = 24
+		p24.YPPEM = 24
+		p24.YScale266 = 100663
+		if err := autofit.ScaleAndHintCFFOutline(out24, &p24); err != nil {
+			t.Fatalf("ScaleAndHintCFFOutline(24px) failed: %v", err)
+		}
+		if out24.Points[1].Y != -128 || out24.Points[2].Y != 1280 {
+			t.Fatalf("24px em-box inner snap got (%d, %d), want (-128, 1280)", out24.Points[1].Y, out24.Points[2].Y)
+		}
+	})
+}
+
+type spyOutlineFlagsRasterizer struct {
+	called bool
+	flags  int
+}
+
+func (r *spyOutlineFlagsRasterizer) Render(outline api.Outline, bitmap api.Bitmap) error {
+	r.called = true
+	r.flags = core.OutlineFlags(outline)
+	return nil
+}
+
+func (r *spyOutlineFlagsRasterizer) SetLCDFilter(int) {}
+
+type spyRasterizerSystem struct {
+	mockSystem
+	rast api.Rasterizer
+}
+
+func (s *spyRasterizerSystem) Rasterizer() api.Rasterizer {
+	return s.rast
+}
+
+func TestDefaultRenderPathSetsOutlineHighPrecisionBelow24PPEM(t *testing.T) {
+	outline := &core.Outline{
+		Points: []api.Vector{
+			{X: 0, Y: 0},
+			{X: 8 << 6, Y: 0},
+			{X: 8 << 6, Y: 8 << 6},
+			{X: 0, Y: 8 << 6},
+		},
+		Tags:     []byte{1, 1, 1, 1},
+		Contours: []int{3},
+	}
+
+	for _, tc := range []struct {
+		name              string
+		yPPEM             int
+		wantHighPrecision bool
+	}{
+		{name: "ppem_16", yPPEM: 16, wantHighPrecision: true},
+		{name: "ppem_23", yPPEM: 23, wantHighPrecision: true},
+		{name: "ppem_24", yPPEM: 24, wantHighPrecision: false},
+		{name: "ppem_32", yPPEM: 32, wantHighPrecision: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spy := &spyOutlineFlagsRasterizer{}
+			face := &Face{
+				sys:   &spyRasterizerSystem{rast: spy},
+				xPPEM: tc.yPPEM,
+				yPPEM: tc.yPPEM,
+			}
+			bmp, err := face.renderGlyphBitmap(outline, api.LoadRender|api.LoadTargetMono)
+			if err != nil {
+				t.Fatalf("renderGlyphBitmap failed: %v", err)
+			}
+			if bmp == nil {
+				t.Fatal("renderGlyphBitmap returned nil bitmap")
+			}
+			if !spy.called {
+				t.Fatal("default render path did not invoke rasterizer")
+			}
+			got := spy.flags&outlineHighPrecision != 0
+			if got != tc.wantHighPrecision {
+				t.Fatalf("FT_OUTLINE_HIGH_PRECISION (0x100) at yPPEM=%d = %v (flags=%#x), want %v", tc.yPPEM, got, spy.flags, tc.wantHighPrecision)
+			}
+			if outline.Flags&outlineHighPrecision != 0 {
+				t.Fatalf("caller outline flags mutated: %#x", outline.Flags)
+			}
+		})
+	}
+}
+
+func TestDefaultRenderPathEmptyGlyphBitmapParity(t *testing.T) {
+	face := &Face{xPPEM: 16, yPPEM: 16}
+
+	// Nil outline must return nil bitmap cleanly.
+	if bmp, err := face.renderGlyphBitmap(nil, api.LoadRender|api.LoadTargetNormal); err != nil || bmp != nil {
+		t.Fatalf("nil outline render = (%v, %v), want (nil, nil)", bmp, err)
+	}
+
+	empty := &core.Outline{}
+	for _, tc := range []struct {
+		name      string
+		loadFlags int
+		wantW     int
+		wantH     int
+		wantPitch int
+		wantLeft  int
+		wantTop   int
+		wantMode  uint8
+	}{
+		{name: "normal", loadFlags: api.LoadRender | api.LoadTargetNormal, wantW: 0, wantH: 0, wantPitch: 0, wantLeft: 0, wantTop: 0, wantMode: api.MODE_GRAY},
+		{name: "light", loadFlags: api.LoadRender | api.LoadTargetLight, wantW: 0, wantH: 0, wantPitch: 0, wantLeft: 0, wantTop: 0, wantMode: api.MODE_GRAY},
+		{name: "lcd", loadFlags: api.LoadRender | api.LoadTargetLCD, wantW: 0, wantH: 0, wantPitch: 0, wantLeft: 0, wantTop: 0, wantMode: api.MODE_LCD},
+		{name: "lcd-v", loadFlags: api.LoadRender | api.LoadTargetLCDV, wantW: 0, wantH: 0, wantPitch: 0, wantLeft: 0, wantTop: 0, wantMode: api.MODE_LCD_V},
+		{name: "mono", loadFlags: api.LoadRender | api.LoadTargetMono, wantW: 1, wantH: 1, wantPitch: 2, wantLeft: 0, wantTop: 1, wantMode: api.MODE_MONO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bmp, err := face.renderGlyphBitmap(empty, tc.loadFlags)
+			if err != nil {
+				t.Fatalf("renderGlyphBitmap(%s) failed: %v", tc.name, err)
+			}
+			if bmp == nil {
+				t.Fatalf("renderGlyphBitmap(%s) returned nil bitmap for empty outline", tc.name)
+			}
+			if bmp.GetWidth() != tc.wantW || bmp.GetRows() != tc.wantH || bmp.GetPitch() != tc.wantPitch || bmp.GetPixelMode() != tc.wantMode {
+				t.Fatalf("geometry = %dx%d pitch=%d mode=%d, want %dx%d pitch=%d mode=%d",
+					bmp.GetWidth(), bmp.GetRows(), bmp.GetPitch(), bmp.GetPixelMode(),
+					tc.wantW, tc.wantH, tc.wantPitch, tc.wantMode)
+			}
+			if left, top, ok := api.GetBitmapPlacement(bmp); !ok || left != tc.wantLeft || top != tc.wantTop {
+				t.Fatalf("placement = (%d,%d) ok=%v, want (%d,%d) ok=true", left, top, ok, tc.wantLeft, tc.wantTop)
+			}
+		})
+	}
 }

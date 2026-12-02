@@ -1859,3 +1859,99 @@ func TestDecodeCharStringRejectsMalformedBounds(t *testing.T) {
 		}
 	})
 }
+
+func TestDecodeCharStringDropsDuplicateClosingPointAndPreservesHintMasks(t *testing.T) {
+	n := csNumber
+	// Two horizontal stems, initial hintmask 0x80, contour 0 (closed rectangle
+	// returning to start via rlineto), hintmask 0x40 between contours, contour 1
+	// (closed cubic loop returning to start via rrcurveto), endchar.
+	cs := []byte{
+		n(0), n(20), n(80), n(20), 18, // hstemhm: [0,20], [100,120]
+		19, 0x80, // hintmask: stem 0 active before contour 0
+		n(10), n(10), 21, // rmoveto (10,10) -> pt 0
+		n(20), n(0), n(0), n(20), n(-20), n(0), n(0), n(-20), 5, // rlineto back to (10,10)
+		19, 0x40, // hintmask: stem 1 active for contour 1 (emitted before rmoveto closes contour 0)
+		n(40), n(40), 21, // rmoveto (50,50) -> pt 4 (after duplicate pt 4 of contour 0 is dropped!)
+		n(10), n(0), n(0), n(10), n(-10), n(0), 8, // rrcurveto to (50,60): pts 5,6,7
+		n(-10), n(0), n(0), n(-10), n(10), n(0), 8, // rrcurveto back to (50,50): pts 8,9, (dup 10 dropped)
+		14, // endchar
+	}
+
+	res, err := decodeCharString(cs, charStringDecodeOptions{})
+	if err != nil {
+		t.Fatalf("decodeCharString failed: %v", err)
+	}
+
+	// Contour 0: 4 points (0..3), duplicate closing point dropped.
+	// Contour 1: 6 points (4..9: start on-curve + 2 cubic off + mid on + 2 cubic off), duplicate closing point dropped.
+	if got := len(res.outline.Points); got != 10 {
+		t.Fatalf("point count = %d, want 10 (points=%+v)", got, res.outline.Points)
+	}
+	wantContours := []int{3, 9}
+	if len(res.outline.Contours) != len(wantContours) || res.outline.Contours[0] != wantContours[0] || res.outline.Contours[1] != wantContours[1] {
+		t.Fatalf("contours = %v, want %v", res.outline.Contours, wantContours)
+	}
+	wantTags := []byte{1, 1, 1, 1, 1, 2, 2, 1, 2, 2}
+	for i, wantTag := range wantTags {
+		if res.outline.Tags[i] != wantTag {
+			t.Fatalf("tag[%d] = %d, want %d (tags=%v)", i, res.outline.Tags[i], wantTag, res.outline.Tags)
+		}
+	}
+	if len(res.hints.HintMasks) != 2 {
+		t.Fatalf("hintmask count = %d, want 2", len(res.hints.HintMasks))
+	}
+	if res.hints.HintMasks[0].PointStart != 0 || res.hints.HintMasks[1].PointStart != 4 {
+		t.Fatalf("hintmask PointStarts = [%d, %d], want [0, 4]",
+			res.hints.HintMasks[0].PointStart, res.hints.HintMasks[1].PointStart)
+	}
+}
+
+func TestParseCFF2PrivateDictBlendOperator(t *testing.T) {
+	// ItemVariationStore with 1 axis, 1 region (peak=1.0), 1 ItemVariationData selecting region 0.
+	vs := &VariationStore{
+		AxisCount:   1,
+		RegionCount: 1,
+		Regions: []VariationRegion{
+			{Axes: []VariationRegionAxis{{Start: 0, Peak: 1, End: 1}}},
+		},
+		ItemVariationData: []ItemVariationData{
+			{RegionIndexes: []uint16{0}},
+		},
+		ItemVariationRegionCounts: []uint16{1},
+	}
+
+	// Private DICT bytes:
+	//   BlueValues (op 6): base [-10, 10], deltas [-4, 6], N=2, blend(23), BlueValues(6)
+	//   StdHW (op 10): base [60], delta [20], N=1, blend(23), StdHW(10)
+	n := csNumber
+	rawPriv := []byte{
+		n(-10), n(10), n(-4), n(6), n(2), 23, 6,
+		n(60), n(20), n(1), 23, 10,
+	}
+
+	defaultDict, err := parseDict(rawPriv, vs, nil)
+	if err != nil {
+		t.Fatalf("parseDict(default) failed: %v", err)
+	}
+	assertStack(t, defaultDict[6], []float64{-10, 10})
+	assertStack(t, defaultDict[10], []float64{60})
+
+	halfDict, err := parseDict(rawPriv, vs, []float64{0.5})
+	if err != nil {
+		t.Fatalf("parseDict(0.5) failed: %v", err)
+	}
+	assertStack(t, halfDict[6], []float64{-12, 13})
+	assertStack(t, halfDict[10], []float64{70})
+
+	// Verify SetVariationCoordinates re-evaluates blended CFF2 Private DICTs live.
+	face := &CFF{
+		Major:          2,
+		VariationStore: vs,
+		FontDicts: []FontDict{
+			{PrivateDict: PrivateDict{Dict: defaultDict, rawData: rawPriv}},
+		},
+	}
+	face.SetVariationCoordinates([]float64{1.0})
+	assertStack(t, face.FontDicts[0].PrivateDict.Dict[6], []float64{-14, 16})
+	assertStack(t, face.FontDicts[0].PrivateDict.Dict[10], []float64{80})
+}

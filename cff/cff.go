@@ -78,6 +78,7 @@ type PrivateDict struct {
 	Dict           map[int][]float64
 	LocalSubrIndex Index
 	VSIndex        int
+	rawData        []byte
 }
 
 // VariationRegionAxis stores one axis coordinate triple for a variation region.
@@ -292,7 +293,7 @@ func ParseCFF(stream api.Stream, offset int64) (*CFF, error) {
 				return nil, err
 			}
 		} else if priv, ok := topDict[opPrivate]; ok && len(priv) >= 2 {
-			privateDict, err := parsePrivateDict(stream, offset, priv, 2)
+			privateDict, err := parsePrivateDict(stream, offset, priv, 2, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -333,7 +334,7 @@ func (c *CFF) parseCFF1FDArrayAndSelect(stream api.Stream, offset int64, topDict
 		}
 		fontDict := FontDict{Dict: fdDict}
 		if priv, ok := fdDict[opPrivate]; ok && len(priv) >= 2 {
-			privateDict, err := parsePrivateDict(stream, offset, priv, 2)
+			privateDict, err := parsePrivateDict(stream, offset, priv, 2, nil)
 			if err != nil {
 				return fmt.Errorf("failed to parse CFF Private DICT %d: %v", i, err)
 			}
@@ -396,6 +397,18 @@ func parseCFF2(stream api.Stream, offset int64, cff *CFF) (*CFF, error) {
 	}
 	cff.CharStringsIndex = *charStrings
 
+	if vstore, ok := topDict[opVariationStore]; ok && len(vstore) > 0 {
+		vstoreOffset, err := dictUint(vstore, 0, "CFF2 VariationStore")
+		if err != nil {
+			return nil, err
+		}
+		variationStore, err := parseVariationStore(stream, offset+vstoreOffset)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse CFF2 VariationStore: %v", err)
+		}
+		cff.VariationStore = variationStore
+	}
+
 	fdArrayOffset, err := requiredDictUint(topDict, opFDArray, "CFF2 FDArray")
 	if err != nil {
 		return nil, err
@@ -423,7 +436,7 @@ func parseCFF2(stream api.Stream, offset int64, cff *CFF) (*CFF, error) {
 		if !ok {
 			return nil, fmt.Errorf("CFF2 Font DICT %d missing Private DICT", i)
 		}
-		privateDict, err := parsePrivateDict(stream, offset, priv, 4)
+		privateDict, err := parsePrivateDict(stream, offset, priv, 4, cff.VariationStore)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse CFF2 Private DICT %d: %v", i, err)
 		}
@@ -431,18 +444,6 @@ func parseCFF2(stream api.Stream, offset int64, cff *CFF) (*CFF, error) {
 			Dict:        fdDict,
 			PrivateDict: privateDict,
 		}
-	}
-
-	if vstore, ok := topDict[opVariationStore]; ok && len(vstore) > 0 {
-		vstoreOffset, err := dictUint(vstore, 0, "CFF2 VariationStore")
-		if err != nil {
-			return nil, err
-		}
-		variationStore, err := parseVariationStore(stream, offset+vstoreOffset)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse CFF2 VariationStore: %v", err)
-		}
-		cff.VariationStore = variationStore
 	}
 
 	if fdSelectOps, ok := topDict[opFDSelect]; ok && len(fdSelectOps) > 0 {
@@ -462,7 +463,7 @@ func parseCFF2(stream api.Stream, offset int64, cff *CFF) (*CFF, error) {
 	return cff, nil
 }
 
-func parsePrivateDict(stream api.Stream, tableOffset int64, operands []float64, indexCountSize int) (PrivateDict, error) {
+func parsePrivateDict(stream api.Stream, tableOffset int64, operands []float64, indexCountSize int, varStore *VariationStore) (PrivateDict, error) {
 	privSize, err := dictUint(operands, 0, "Private DICT size")
 	if err != nil {
 		return PrivateDict{}, err
@@ -481,11 +482,14 @@ func parsePrivateDict(stream api.Stream, tableOffset int64, operands []float64, 
 	if err != nil {
 		return PrivateDict{}, fmt.Errorf("failed to read Private DICT: %v", err)
 	}
-	privDict, err := ParseDict(privData)
+	privDict, err := parseDict(privData, varStore, nil)
 	if err != nil {
 		return PrivateDict{}, fmt.Errorf("failed to parse Private DICT: %v", err)
 	}
 	privateDict.Dict = privDict
+	if varStore != nil {
+		privateDict.rawData = privData
+	}
 
 	if vsIndex, ok := privDict[opPrivateVSIndex]; ok && len(vsIndex) > 0 {
 		v, err := dictUint(vsIndex, 0, "Private DICT vsindex")
@@ -513,6 +517,17 @@ func parsePrivateDict(stream api.Stream, tableOffset int64, operands []float64, 
 // SetVariationCoordinates sets normalized variation coordinates for CFF2 glyph loading.
 func (c *CFF) SetVariationCoordinates(coords []float64) {
 	c.variationCoords = append(c.variationCoords[:0], coords...)
+	if c.Major == 2 && c.VariationStore != nil {
+		for i := range c.FontDicts {
+			raw := c.FontDicts[i].PrivateDict.rawData
+			if len(raw) == 0 {
+				continue
+			}
+			if updated, err := parseDict(raw, c.VariationStore, c.variationCoords); err == nil {
+				c.FontDicts[i].PrivateDict.Dict = updated
+			}
+		}
+	}
 }
 
 // VariationCoordinates returns the normalized variation coordinates used by LoadGlyphOutline.

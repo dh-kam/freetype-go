@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1177,6 +1178,69 @@ func TestDumpGoGlyphReportsLoadAndRenderFailures(t *testing.T) {
 	}
 }
 
+func TestDumpGoGlyphEmptyOutlineParity(t *testing.T) {
+	// Smooth / LCD empty glyph renders to a non-nil 0x0 bitmap:
+	// RenderedFormat must be "bitmap", RenderError empty, and Bitmap.Available false
+	// (matching dumpFreeTypeBitmap on C FreeType's 0x0 bitmap).
+	for _, tc := range []struct {
+		name      string
+		mode      api.RenderMode
+		pixelMode uint8
+	}{
+		{name: "normal", mode: api.RenderModeNormal, pixelMode: api.MODE_GRAY},
+		{name: "light", mode: api.RenderModeLight, pixelMode: api.MODE_GRAY},
+		{name: "lcd", mode: api.RenderModeLCD, pixelMode: api.MODE_LCD},
+		{name: "lcd-v", mode: api.RenderModeLCDV, pixelMode: api.MODE_LCD_V},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			face := &conformanceFakeFace{
+				slot: &conformanceFakeSlot{
+					outline: conformanceFakeOutline{},
+					bitmap:  conformanceFakeBitmap{pixelMode: tc.pixelMode},
+				},
+			}
+			record := dumpGoGlyph(face, glyphSelection{GlyphIndex: 0}, loadFlagSpec{Name: "no-hinting", Value: api.LoadNoHinting}, renderModeSpec{Name: tc.name, Value: tc.mode}, true)
+			if record.RenderError != "" {
+				t.Fatalf("render_error = %q, want empty", record.RenderError)
+			}
+			if record.Format != "outline" || record.RenderedFormat != "bitmap" {
+				t.Fatalf("formats = format %q rendered %q, want outline/bitmap", record.Format, record.RenderedFormat)
+			}
+			if record.Bitmap.Available || record.Bitmap.Error != "bitmap unavailable" {
+				t.Fatalf("bitmap = %+v, want unavailable with 'bitmap unavailable'", record.Bitmap)
+			}
+		})
+	}
+
+	// Mono empty glyph renders to a 1x1 blank packed bitmap at left=0, top=1.
+	t.Run("mono", func(t *testing.T) {
+		face := &conformanceFakeFace{
+			slot: &conformanceFakeSlot{
+				outline: conformanceFakeOutline{},
+				bitmap: conformanceFakeBitmap{
+					rows:      1,
+					width:     1,
+					pitch:     2,
+					pixelMode: api.MODE_MONO,
+					buffer:    []byte{0, 0},
+					left:      0,
+					top:       1,
+				},
+			},
+		}
+		record := dumpGoGlyph(face, glyphSelection{GlyphIndex: 0}, loadFlagSpec{Name: "no-hinting", Value: api.LoadNoHinting}, renderModeSpec{Name: "mono", Value: api.RenderModeMono}, true)
+		if record.RenderError != "" {
+			t.Fatalf("render_error = %q, want empty", record.RenderError)
+		}
+		if record.Format != "outline" || record.RenderedFormat != "bitmap" {
+			t.Fatalf("formats = format %q rendered %q, want outline/bitmap", record.Format, record.RenderedFormat)
+		}
+		if !record.Bitmap.Available || record.Bitmap.Rows != 1 || record.Bitmap.Width != 1 || record.Bitmap.Pitch != 2 || record.Bitmap.Left != 0 || record.Bitmap.Top != 1 || record.Bitmap.BufferHex != "0000" {
+			t.Fatalf("mono empty bitmap = %+v", record.Bitmap)
+		}
+	})
+}
+
 func TestCompareBitmapsTreatsPixelModeNameAsCanonical(t *testing.T) {
 	reference := minimalDumpWithPoint(Point{X: 100, Y: 200})
 	reference.Sizes[0].Glyphs[0].Bitmap = BitmapRecord{
@@ -1486,3 +1550,185 @@ func (b conformanceFakeBitmap) SetPixelMode(mode uint8) {}
 func (b conformanceFakeBitmap) GetLeft() int { return b.left }
 
 func (b conformanceFakeBitmap) GetTop() int { return b.top }
+
+func TestCorpusCompareDiscoverIncludesMultiFormatFonts(t *testing.T) {
+	dir := t.TempDir()
+	files := []string{"a.ttf", "b.otf", "c.ttc", "d.pfb", "e.pfa", "ignore.txt"}
+	for _, name := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("placeholder"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	got, err := discoverCorpusFontFiles([]string{filepath.Join(dir, "d.pfb")}, []string{dir}, 10)
+	if err != nil {
+		t.Fatalf("discoverCorpusFontFiles failed: %v", err)
+	}
+	wantOrder := []string{"d.pfb", "a.ttf", "b.otf", "c.ttc", "e.pfa"}
+	if len(got) != len(wantOrder) {
+		t.Fatalf("discovered %d fonts (%v), want %d (%v)", len(got), got, len(wantOrder), wantOrder)
+	}
+	for i, wantName := range wantOrder {
+		if filepath.Base(got[i]) != wantName {
+			t.Fatalf("font[%d] = %q, want %q", i, filepath.Base(got[i]), wantName)
+		}
+	}
+
+	limited, err := discoverCorpusFontFiles(nil, []string{dir}, 2)
+	if err != nil {
+		t.Fatalf("discoverCorpusFontFiles limit failed: %v", err)
+	}
+	if len(limited) != 2 {
+		t.Fatalf("limited count = %d, want 2", len(limited))
+	}
+}
+
+func TestCorpusCompareSelfCheckMultiFormatAndJSONReport(t *testing.T) {
+	dir := t.TempDir()
+	ttfPath := writeConformanceFixtureFont(t, dir)
+	pfbPath := filepath.Join(dir, "sample.pfb")
+	outDir := filepath.Join(dir, "dumps")
+	reportPath := filepath.Join(dir, "report.json")
+
+	if err := os.WriteFile(pfbPath, type1SmokePFB(type1SmokePFA()), 0o644); err != nil {
+		t.Fatalf("write pfb: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	err := run([]string{
+		"corpus-compare",
+		"-reference-engine", "go",
+		"-font", ttfPath,
+		"-font", pfbPath,
+		"-out-dir", outDir,
+		"-report-json", reportPath,
+		"-ppem", "16",
+		"-glyphs", "0,1",
+		"-chars", "",
+		"-load-flags", "no-hinting",
+		"-render-mode", "none",
+	}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("corpus-compare self-check failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+
+	out := stdout.String()
+	for _, want := range []string{filepath.Base(ttfPath), "TTF", "sample.pfb", "PFB", "PASS", "2 fonts: 2 clean"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+
+	rawReport, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("read report json: %v", err)
+	}
+	var report corpusCompareReport
+	if err := json.Unmarshal(rawReport, &report); err != nil {
+		t.Fatalf("unmarshal report json: %v", err)
+	}
+	if report.TotalFonts != 2 || report.Clean != 2 || report.Failed != 0 || report.Errors != 0 {
+		t.Fatalf("unexpected report summary: %+v", report)
+	}
+}
+
+func TestCorpusCompareSummaryTableExpectedUnexpectedAndStaleGaps(t *testing.T) {
+	dir := t.TempDir()
+	fontClean := filepath.Join(dir, "clean.ttf")
+	fontExpected := filepath.Join(dir, "expected.otf")
+	fontFail := filepath.Join(dir, "fail.pfb")
+	for _, p := range []string{fontClean, fontExpected, fontFail} {
+		if err := os.WriteFile(p, []byte("stub"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	baseDump := func(path string, adv int32, gaps []ExpectedGap) *Dump {
+		return &Dump{
+			Schema: dumpSchema,
+			Engine: EngineInfo{Name: "test"},
+			Source: SourceInfo{Path: path, SHA256: "abc"},
+			Request: RequestInfo{
+				PPEM:         []string{"16"},
+				LoadFlags:    "no-hinting",
+				ExpectedGaps: gaps,
+			},
+			Face: FaceInfo{FaceIndex: 0, NumFaces: 1, NumGlyphs: 2, UnitsPerEm: 1000},
+			Sizes: []SizeDump{{
+				PPEMX:     16,
+				PPEMY:     16,
+				LoadFlags: "no-hinting",
+				Glyphs: []GlyphRecord{{
+					GlyphIndex: 1,
+					Metrics:    MetricsRecord{Available: true, Advance: adv, LSB: 0},
+				}},
+			}},
+		}
+	}
+
+	refBuilder := func(opts dumpOptions) (*Dump, error) {
+		switch filepath.Base(opts.FontPath) {
+		case "clean.ttf":
+			return baseDump(opts.FontPath, 640, []ExpectedGap{{Kind: "glyph metric delta", Path: "sizes[16x16/no-hinting].glyphs[1].metrics.advance"}}), nil
+		case "expected.otf":
+			return baseDump(opts.FontPath, 640, []ExpectedGap{{Kind: "glyph metric delta", Path: "sizes[16x16/no-hinting].glyphs[1].metrics.advance"}}), nil
+		default:
+			return baseDump(opts.FontPath, 640, nil), nil
+		}
+	}
+	candBuilder := func(opts dumpOptions) (*Dump, error) {
+		switch filepath.Base(opts.FontPath) {
+		case "clean.ttf":
+			return baseDump(opts.FontPath, 640, nil), nil
+		case "expected.otf":
+			return baseDump(opts.FontPath, 704, nil), nil
+		default:
+			return baseDump(opts.FontPath, 768, nil), nil
+		}
+	}
+
+	opts := corpusCompareOptions{
+		FontPaths:       []string{fontClean, fontExpected, fontFail},
+		ReferenceEngine: "freetype",
+		Corpus:          "unit-test",
+		PPEMList:        "16",
+		GlyphList:       "1",
+		LoadFlagList:    "no-hinting",
+		RenderModeList:  "none",
+		Limit:           8,
+		Compare: compareOptions{
+			AcceptExpectedGaps: true,
+			MaxDiffs:           5,
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	err := runCorpusCompareWithBuilders(opts, refBuilder, candBuilder, &stdout, &stderr)
+	if !errors.Is(err, errComparisonFailed) {
+		t.Fatalf("expected errComparisonFailed, got %v", err)
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"clean.ttf", "TTF", "PASS",
+		"expected.otf", "OTF", "EXPECTED-GAP",
+		"fail.pfb", "PFB", "FAIL",
+		"3 fonts: 1 clean, 1 expected-gap, 1 failed, 0 stale-gap, 0 errors; diffs=2 expected=1 unexpected=1 stale=1",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+
+	// Verify -fail-stale-expected-gaps turns a clean font with an unused gap into STALE-GAP failure.
+	optsStale := opts
+	optsStale.FontPaths = []string{fontClean}
+	optsStale.Compare.FailStaleExpectedGaps = true
+	stdout.Reset()
+	err = runCorpusCompareWithBuilders(optsStale, refBuilder, candBuilder, &stdout, &stderr)
+	if !errors.Is(err, errComparisonFailed) {
+		t.Fatalf("expected errComparisonFailed for stale gap, got %v", err)
+	}
+	if !strings.Contains(stdout.String(), "STALE-GAP") {
+		t.Fatalf("expected STALE-GAP status in output:\n%s", stdout.String())
+	}
+}

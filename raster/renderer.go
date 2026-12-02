@@ -65,6 +65,9 @@ func (r *FreeTypeRenderer) RenderOutline(outline api.Outline, req api.RenderRequ
 	if renderOutline == nil {
 		return bitmap, nil
 	}
+	if req.PPEM > 0 && req.PPEM < 24 {
+		renderOutline.Flags |= monoOutlineHighPrecision
+	}
 	rast := r.rasterizer
 	if rast == nil {
 		sr := NewSmoothRasterizer()
@@ -190,6 +193,9 @@ func (r *Canvas2DRenderer) RenderOutline(outline api.Outline, req api.RenderRequ
 	}
 	if renderOutline == nil {
 		return bitmap, nil
+	}
+	if req.PPEM > 0 && req.PPEM < 24 {
+		renderOutline.Flags |= monoOutlineHighPrecision
 	}
 	rast := r.rasterizer
 	if rast == nil {

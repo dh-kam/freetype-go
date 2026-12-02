@@ -26,20 +26,28 @@ func NewLoader(sys api.FreetypeSystem) api.Driver {
 	return &loader{sys: sys}
 }
 
+type type1GlyphMetrics26Dot6 struct {
+	advance int32
+	lsb     int32
+}
+
 // Face adapts a parsed Type 1 font to the common api.Face interface.
 type Face struct {
-	mu         sync.Mutex
-	font       *Font
-	sys        api.FreetypeSystem
-	glyphSlot  *GlyphSlot
-	xPPEM      int
-	yPPEM      int
-	xScale     int32
-	yScale     int32
-	unitsPerEm uint16
-	glyphIndex map[string]int
-	afm        *AFM
-	pfm        *PFM
+	mu            sync.Mutex
+	font          *Font
+	activeFont    *Font
+	weightVector  []float64
+	sys           api.FreetypeSystem
+	glyphSlot     *GlyphSlot
+	xPPEM         int
+	yPPEM         int
+	xScale        int32
+	yScale        int32
+	unitsPerEm    uint16
+	glyphIndex    map[string]int
+	loadedMetrics map[int]type1GlyphMetrics26Dot6
+	afm           *AFM
+	pfm           *PFM
 }
 
 // GlyphSlot holds a loaded Type 1 glyph.
@@ -91,14 +99,20 @@ func (l *loader) LoadFace(stream api.Stream) (api.Face, error) {
 
 func newFace(font *Font, sys api.FreetypeSystem) *Face {
 	upem := type1UnitsPerEm(font)
+	var weights []float64
+	if font != nil && font.MultipleMasters != nil && len(font.MultipleMasters.WeightVector) > 0 {
+		weights = append([]float64(nil), font.MultipleMasters.WeightVector...)
+	}
 	f := &Face{
-		font:       font,
-		sys:        sys,
-		glyphSlot:  &GlyphSlot{},
-		xPPEM:      int(upem),
-		yPPEM:      int(upem),
-		unitsPerEm: upem,
-		glyphIndex: make(map[string]int, len(font.GlyphNames)),
+		font:         font,
+		activeFont:   font,
+		weightVector: weights,
+		sys:          sys,
+		glyphSlot:    &GlyphSlot{},
+		xPPEM:        int(upem),
+		yPPEM:        int(upem),
+		unitsPerEm:   upem,
+		glyphIndex:   make(map[string]int, len(font.GlyphNames)),
 	}
 	f.updateScales()
 	for i, name := range font.GlyphNames {
@@ -107,6 +121,90 @@ func newFace(font *Font, sys api.FreetypeSystem) *Face {
 		}
 	}
 	return f
+}
+
+// IsMultipleMasters reports whether the underlying Type 1 font is a Multiple Masters font.
+func (f *Face) IsMultipleMasters() bool {
+	if f == nil || f.font == nil {
+		return false
+	}
+	return f.font.IsMultipleMasters()
+}
+
+// WeightVector returns a copy of the active Multiple Masters weight vector.
+func (f *Face) WeightVector() []float64 {
+	if f == nil {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.weightVector) == 0 {
+		return nil
+	}
+	return append([]float64(nil), f.weightVector...)
+}
+
+// SetWeightVector sets explicit Multiple Masters master weights on the face.
+func (f *Face) SetWeightVector(weights []float64) error {
+	if f == nil || f.font == nil || f.font.MultipleMasters == nil {
+		return errors.New("face is not a Multiple Masters Type 1 font")
+	}
+	if err := f.font.MultipleMasters.ValidateWeights(weights); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.applyWeightVectorLocked(weights)
+	return nil
+}
+
+// SetBlendCoordinates sets normalized [0, 1] Multiple Masters axis coordinates.
+func (f *Face) SetBlendCoordinates(coords []float64) error {
+	if f == nil || f.font == nil || f.font.MultipleMasters == nil {
+		return errors.New("face is not a Multiple Masters Type 1 font")
+	}
+	weights, err := f.font.MultipleMasters.WeightsForNormalizedCoords(coords)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.applyWeightVectorLocked(weights)
+	return nil
+}
+
+// SetDesignCoordinates sets user-space Multiple Masters design coordinates
+// mapped through BlendDesignMap.
+func (f *Face) SetDesignCoordinates(coords []float64) error {
+	if f == nil || f.font == nil || f.font.MultipleMasters == nil {
+		return errors.New("face is not a Multiple Masters Type 1 font")
+	}
+	weights, err := f.font.MultipleMasters.WeightsForDesignCoords(coords)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.applyWeightVectorLocked(weights)
+	return nil
+}
+
+func (f *Face) applyWeightVectorLocked(weights []float64) {
+	f.weightVector = append([]float64(nil), weights...)
+	f.activeFont = f.font.MultipleMasters.BlendFont(f.font, f.weightVector)
+	f.unitsPerEm = type1UnitsPerEm(f.activeFont)
+	f.loadedMetrics = nil
+	f.updateScales()
+}
+
+func (f *Face) effectiveFont() *Font {
+	if f == nil {
+		return nil
+	}
+	if f.activeFont != nil {
+		return f.activeFont
+	}
+	return f.font
 }
 
 func (f *Face) GetNumGlyphs() int {
@@ -124,6 +222,7 @@ func (f *Face) SetAFM(afm *AFM) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.afm = afm
+	f.loadedMetrics = nil
 }
 
 // SetPFM attaches Windows Printer Font Metrics companion data to the face.
@@ -134,6 +233,7 @@ func (f *Face) SetPFM(pfm *PFM) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pfm = pfm
+	f.loadedMetrics = nil
 }
 
 // SetCompanionMetrics attaches parsed optional companion metrics to the face.
@@ -146,6 +246,7 @@ func (f *Face) SetCompanionMetrics(metrics *CompanionMetrics) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.loadedMetrics = nil
 	if metrics == nil {
 		f.afm = nil
 		f.pfm = nil
@@ -175,6 +276,7 @@ func (f *Face) SetPixelSizes(width, height int) error {
 	defer f.mu.Unlock()
 	f.xPPEM = width
 	f.yPPEM = height
+	f.loadedMetrics = nil
 	f.updateScales()
 	return nil
 }
@@ -190,7 +292,8 @@ func (f *Face) LoadGlyph(glyphIndex int, loadFlags int) (api.GlyphSlot, error) {
 	if err != nil {
 		return nil, err
 	}
-	result, err := f.font.DecodeGlyph(name)
+	font := f.effectiveFont()
+	result, err := font.DecodeGlyphWithWeights(name, f.weightVector)
 	if err != nil {
 		return nil, err
 	}
@@ -206,12 +309,11 @@ func (f *Face) LoadGlyph(glyphIndex int, loadFlags int) (api.GlyphSlot, error) {
 		outline = &core.Outline{}
 	}
 	if loadFlags&api.LoadNoScale == 0 {
-		var hintSnaps []type1HintPointSnap
 		if loadFlags&api.LoadNoHinting == 0 {
-			hintSnaps = type1HintPointSnaps(outline, BuildHintContext(f.font, result, f.xScale, f.yScale))
+			hintType1DesignOutline(outline, font, result, f.xScale, f.yScale)
+		} else {
+			scaleType1DesignOutline(outline, f.xScale, f.yScale)
 		}
-		scaleType1DesignOutline(outline, f.xScale, f.yScale)
-		applyType1HintPointSnaps(outline, hintSnaps)
 	}
 
 	metrics := f.slotMetrics(name, outline, result, loadFlags)
@@ -224,6 +326,12 @@ func (f *Face) LoadGlyph(glyphIndex int, loadFlags int) (api.GlyphSlot, error) {
 		bitmap:         bitmap,
 		slotMetrics:    metrics,
 		hasSlotMetrics: true,
+	}
+	if loadFlags&api.LoadNoScale == 0 {
+		f.rememberLoadedMetrics(glyphIndex, type1GlyphMetrics26Dot6{
+			advance: metrics.HoriAdvance,
+			lsb:     metrics.HoriBearingX,
+		})
 	}
 	f.glyphSlot = slot
 	return slot, nil
@@ -249,18 +357,22 @@ func (f *Face) GetGlyphIndex(char rune) (int, error) {
 	if f == nil || f.font == nil {
 		return 0, errors.New("nil Type 1 face")
 	}
-	if char < 0 || char >= 256 {
+	if char < 0 {
 		return 0, nil
 	}
-	name := f.font.GlyphName(int(char))
-	if name == "" {
-		return 0, nil
+	if char < 256 {
+		if name := f.font.GlyphName(int(char)); name != "" {
+			if idx, ok := f.glyphIndex[name]; ok {
+				return idx, nil
+			}
+		}
 	}
-	idx, ok := f.glyphIndex[name]
-	if !ok {
-		return 0, nil
+	for _, name := range AGLGlyphNames(char) {
+		if idx, ok := f.glyphIndex[name]; ok {
+			return idx, nil
+		}
 	}
-	return idx, nil
+	return 0, nil
 }
 
 // GetGlyphIndexByName returns the Type 1 glyph index for a glyph name.
@@ -282,16 +394,26 @@ func (f *Face) GetGlyphMetrics(glyphIndex int) (advance int32, lsb int32, err er
 }
 
 func (f *Face) getGlyphMetricsLocked(glyphIndex int) (advance int32, lsb int32, err error) {
+	if metrics, ok := f.loadedMetrics[glyphIndex]; ok {
+		return metrics.advance, metrics.lsb, nil
+	}
 	name, err := f.glyphName(glyphIndex)
 	if err != nil {
 		return 0, 0, err
 	}
-	sideBearing, width, _, err := f.font.DecodeGlyphMetrics(name)
+	sideBearing, width, _, err := f.effectiveFont().DecodeGlyphMetricsWithWeights(name, f.weightVector)
 	if err != nil {
 		return 0, 0, err
 	}
 	sideBearing, width, _ = f.companionHorizontalMetrics(name, sideBearing, width)
 	return f.scale26Dot6X(width.X), f.scale26Dot6X(sideBearing.X), nil
+}
+
+func (f *Face) rememberLoadedMetrics(glyphIndex int, metrics type1GlyphMetrics26Dot6) {
+	if f.loadedMetrics == nil {
+		f.loadedMetrics = make(map[int]type1GlyphMetrics26Dot6)
+	}
+	f.loadedMetrics[glyphIndex] = metrics
 }
 
 func (f *Face) Shape(text string) ([]int, []api.Vector) {
@@ -402,7 +524,7 @@ func (f *Face) loadGlyphResultByName(name string, active map[string]bool) (*Char
 	active[name] = true
 	defer delete(active, name)
 
-	result, err := f.font.DecodeGlyph(name)
+	result, err := f.effectiveFont().DecodeGlyphWithWeights(name, f.weightVector)
 	if err != nil {
 		return nil, err
 	}
@@ -448,14 +570,83 @@ func (f *Face) loadSEACGlyph(result *CharStringResult, active map[string]bool) (
 		width = base.Width
 	}
 	accentOutline.Translate(sideBearing.X+seac.ADX*64-seac.ASB*64, seac.ADY*64)
+	basePointCount := len(outline.Points)
+	accentPointCount := len(accentOutline.Points)
 	appendType1Outline(outline, accentOutline)
 
+	hintGroups, pointHintGroups := composeType1SEACHints(base, accent, basePointCount, accentPointCount, sideBearing, seac)
+
 	return &CharStringResult{
-		Outline:     outline,
-		SideBearing: sideBearing,
-		Width:       width,
-		SEAC:        seac,
+		Outline:         outline,
+		SideBearing:     sideBearing,
+		Width:           width,
+		SEAC:            seac,
+		HintGroups:      hintGroups,
+		PointHintGroups: pointHintGroups,
 	}, nil
+}
+
+func composeType1SEACHints(base, accent *CharStringResult, basePoints, accentPoints int, sideBearing api.Vector, seac *CharStringSEAC) ([]CharStringHintGroup, []int) {
+	if (base == nil || len(base.HintGroups) == 0) && (accent == nil || len(accent.HintGroups) == 0) {
+		return nil, nil
+	}
+	var groups []CharStringHintGroup
+	var ptGroups []int
+	if basePoints > 0 {
+		if base != nil && len(base.HintGroups) > 0 {
+			groups = append(groups, cloneType1HintGroups(base.HintGroups, 0, 0)...)
+			for i := 0; i < basePoints; i++ {
+				g := 0
+				if i < len(base.PointHintGroups) {
+					g = base.PointHintGroups[i]
+				}
+				ptGroups = append(ptGroups, g)
+			}
+		} else {
+			groups = append(groups, CharStringHintGroup{})
+			for i := 0; i < basePoints; i++ {
+				ptGroups = append(ptGroups, 0)
+			}
+		}
+	}
+	if accentPoints > 0 {
+		dx := float64(sideBearing.X)/64 + float64(seac.ADX-seac.ASB)
+		dy := float64(seac.ADY)
+		offset := len(groups)
+		if accent != nil && len(accent.HintGroups) > 0 {
+			groups = append(groups, cloneType1HintGroups(accent.HintGroups, dx, dy)...)
+			for i := 0; i < accentPoints; i++ {
+				g := 0
+				if i < len(accent.PointHintGroups) {
+					g = accent.PointHintGroups[i]
+				}
+				ptGroups = append(ptGroups, g+offset)
+			}
+		} else {
+			groups = append(groups, CharStringHintGroup{})
+			for i := 0; i < accentPoints; i++ {
+				ptGroups = append(ptGroups, offset)
+			}
+		}
+	}
+	return groups, ptGroups
+}
+
+func cloneType1HintGroups(src []CharStringHintGroup, dx, dy float64) []CharStringHintGroup {
+	out := make([]CharStringHintGroup, len(src))
+	for i, g := range src {
+		stems := make([]CharStringStemHint, len(g.Stems))
+		for j, s := range g.Stems {
+			if s.Orientation == CharStringStemVertical {
+				s.Position += dx
+			} else {
+				s.Position += dy
+			}
+			stems[j] = s
+		}
+		out[i] = CharStringHintGroup{Stems: stems}
+	}
+	return out
 }
 
 func cloneType1Outline(outline *core.Outline) *core.Outline {
@@ -523,20 +714,44 @@ func (f *Face) slotMetrics(name string, outline *core.Outline, result *CharStrin
 		width.Y = f.scale26Dot6Y(width.Y)
 	}
 
+	hintedScaled := loadFlags&api.LoadNoScale == 0 && loadFlags&api.LoadNoHinting == 0
 	metrics := api.GlyphMetrics{
-		HoriBearingX: sideBearing.X,
-		HoriAdvance:  width.X,
+		HoriAdvance: width.X,
+	}
+	if hintedScaled {
+		metrics.HoriAdvance = type1PixRound(metrics.HoriAdvance)
+	}
+	if explicitLSB {
+		metrics.HoriBearingX = sideBearing.X
 	}
 	if len(outline.Points) > 0 {
 		minX, minY, maxX, maxY := outlineBounds(outline)
+		if hintedScaled {
+			minX = type1PixFloor(minX)
+			minY = type1PixFloor(minY)
+			maxX = type1PixCeil(maxX)
+			maxY = type1PixCeil(maxY)
+		}
 		metrics.Width = maxX - minX
 		metrics.Height = maxY - minY
-		if sideBearing.X == 0 && !explicitLSB {
+		if !explicitLSB {
 			metrics.HoriBearingX = minX
 		}
 		metrics.HoriBearingY = maxY
 	}
 	return metrics
+}
+
+func type1PixFloor(v int32) int32 {
+	return v &^ 63
+}
+
+func type1PixRound(v int32) int32 {
+	return (v + 32) &^ 63
+}
+
+func type1PixCeil(v int32) int32 {
+	return (v + 63) &^ 63
 }
 
 func (f *Face) companionHorizontalMetrics(name string, sideBearing, width api.Vector) (api.Vector, api.Vector, bool) {

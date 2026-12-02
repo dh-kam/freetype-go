@@ -208,6 +208,10 @@ func (r *SmoothRasterizer) Render(outline api.Outline, bitmap api.Bitmap) error 
 		return nil
 	}
 
+	if pixelMode == api.MODE_MONO {
+		return r.renderMono(outline, bitmap)
+	}
+
 	if pixelMode == api.MODE_GRAY && r.GraySpans == nil &&
 		core.OutlineFlags(outline)&core.OutlineOverlap != 0 &&
 		width*overlapScale <= 0x7fff &&
@@ -243,7 +247,7 @@ func (r *SmoothRasterizer) Render(outline api.Outline, bitmap api.Bitmap) error 
 		releaseWorkerBuffers(buf, worker.touchedMinY, worker.touchedMaxY)
 	}()
 
-	if _, _, ok := api.GetBitmapPlacement(bitmap); ok && pixelMode != api.MODE_LCD_V {
+	if _, _, ok := api.GetBitmapPlacement(bitmap); ok {
 		worker.FlipY = true
 	}
 	switch pixelMode {
@@ -1319,8 +1323,7 @@ func (w *TWorker) renderGraySurface(width, rows int) []byte {
 		if w.ycells[y] < 0 {
 			continue
 		}
-		outputY := w.outputY(y, rows)
-		line := surface[outputY*width : (outputY+1)*width]
+		line := surface[y*width : (y+1)*width]
 
 		n, overflow := w.collectRowCells(y, &rowBuf)
 		if !overflow {
@@ -1386,24 +1389,24 @@ func (w *TWorker) filterLCDV(surface []byte, width, rows, x, y int) byte {
 	var sum uint32
 	switch w.LCDFilter {
 	case api.LCD_FILTER_LIGHT:
-		sum = w.lcdvSample(surface, width, rows, x, y-1)*85 +
-			w.lcdvSample(surface, width, rows, x, y)*86 +
-			w.lcdvSample(surface, width, rows, x, y+1)*85
+		sum = (w.lcdvSample(surface, width, rows, x, y-1)*85+85)>>8 +
+			(w.lcdvSample(surface, width, rows, x, y)*86+85)>>8 +
+			(w.lcdvSample(surface, width, rows, x, y+1)*85+85)>>8
 	case api.LCD_FILTER_LEGACY:
-		sum = w.lcdvSample(surface, width, rows, x, y) * 255
+		return byte(w.lcdvSample(surface, width, rows, x, y))
 	case api.LCD_FILTER_NONE:
-		sum = w.lcdvSample(surface, width, rows, x, y) * 256
+		return byte(w.lcdvSample(surface, width, rows, x, y))
 	default: // api.LCD_FILTER_DEFAULT
-		sum = w.lcdvSample(surface, width, rows, x, y-2)*8 +
-			w.lcdvSample(surface, width, rows, x, y-1)*77 +
-			w.lcdvSample(surface, width, rows, x, y)*86 +
-			w.lcdvSample(surface, width, rows, x, y+1)*77 +
-			w.lcdvSample(surface, width, rows, x, y+2)*8
+		sum = (w.lcdvSample(surface, width, rows, x, y-2)*8+85)>>8 +
+			(w.lcdvSample(surface, width, rows, x, y-1)*77+85)>>8 +
+			(w.lcdvSample(surface, width, rows, x, y)*86+85)>>8 +
+			(w.lcdvSample(surface, width, rows, x, y+1)*77+85)>>8 +
+			(w.lcdvSample(surface, width, rows, x, y+2)*8+85)>>8
 	}
-	if sum > 0xff00 {
+	if sum > 255 {
 		return 255
 	}
-	return byte(sum >> 8)
+	return byte(sum)
 }
 
 func (w *TWorker) lcdvSample(surface []byte, width, rows, x, y int) uint32 {
@@ -1417,24 +1420,24 @@ func (w *TWorker) filterLCD(i int) byte {
 	var sum uint32
 	switch w.LCDFilter {
 	case api.LCD_FILTER_LIGHT:
-		sum = uint32(w.LCDLine[i+1])*85 +
-			uint32(w.LCDLine[i+2])*86 +
-			uint32(w.LCDLine[i+3])*85
+		sum = (uint32(w.LCDLine[i+1])*85+85)>>8 +
+			(uint32(w.LCDLine[i+2])*86+85)>>8 +
+			(uint32(w.LCDLine[i+3])*85+85)>>8
 	case api.LCD_FILTER_LEGACY:
-		sum = uint32(w.LCDLine[i+2]) * 255
+		return w.LCDLine[i+2]
 	case api.LCD_FILTER_NONE:
-		sum = uint32(w.LCDLine[i+2]) * 256
+		return w.LCDLine[i+2]
 	default: // api.LCD_FILTER_DEFAULT
-		sum = uint32(w.LCDLine[i])*8 +
-			uint32(w.LCDLine[i+1])*77 +
-			uint32(w.LCDLine[i+2])*86 +
-			uint32(w.LCDLine[i+3])*77 +
-			uint32(w.LCDLine[i+4])*8
+		sum = (uint32(w.LCDLine[i])*8+85)>>8 +
+			(uint32(w.LCDLine[i+1])*77+85)>>8 +
+			(uint32(w.LCDLine[i+2])*86+85)>>8 +
+			(uint32(w.LCDLine[i+3])*77+85)>>8 +
+			(uint32(w.LCDLine[i+4])*8+85)>>8
 	}
-	if sum > 0xff00 {
+	if sum > 255 {
 		return 255
 	}
-	return byte(sum >> 8)
+	return byte(sum)
 }
 
 func (w *TWorker) calculateGray(area int) byte {

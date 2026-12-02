@@ -202,12 +202,84 @@ func TestPrepareBitmapForOutlinePlacementAndTranslation(t *testing.T) {
 }
 
 func TestPrepareBitmapForOutlineEmpty(t *testing.T) {
-	if _, _, _, ok := PrepareBitmapForOutline(&Outline{}, -1, api.RenderModeNormal); ok {
-		t.Fatal("empty outline unexpectedly produced bitmap metrics")
+	if _, _, _, ok := PrepareBitmapForOutline(nil, -1, api.RenderModeNormal); ok {
+		t.Fatal("nil outline unexpectedly produced bitmap metrics")
 	}
 	if _, ok := OutlineBitmapMetrics(nil, -1, api.RenderModeNormal); ok {
 		t.Fatal("nil outline unexpectedly produced bitmap metrics")
 	}
+
+	emptyWithPhantoms := &Outline{
+		Points: []api.Vector{{X: 0, Y: 0}, {X: 500 << 6, Y: 0}, {X: 250 << 6, Y: 700 << 6}, {X: 250 << 6, Y: -200 << 6}},
+		Tags:   []byte{0, 0, 0, 0},
+	}
+
+	for _, tc := range []struct {
+		name      string
+		mode      api.RenderMode
+		pixelMode uint8
+	}{
+		{name: "normal", mode: api.RenderModeNormal, pixelMode: api.MODE_GRAY},
+		{name: "light", mode: api.RenderModeLight, pixelMode: api.MODE_GRAY},
+		{name: "lcd", mode: api.RenderModeLCD, pixelMode: api.MODE_LCD},
+		{name: "lcd-v", mode: api.RenderModeLCDV, pixelMode: api.MODE_LCD_V},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, input := range []struct {
+				outline    *Outline
+				pointCount int
+			}{
+				{outline: &Outline{}, pointCount: -1},
+				{outline: emptyWithPhantoms, pointCount: 0},
+			} {
+				renderOutline, bitmap, metrics, ok := PrepareBitmapForOutline(input.outline, input.pointCount, tc.mode)
+				if !ok {
+					t.Fatalf("PrepareBitmapForOutline(%s) returned !ok", tc.name)
+				}
+				if renderOutline != nil {
+					t.Fatalf("PrepareBitmapForOutline(%s) returned non-nil renderOutline for empty outline", tc.name)
+				}
+				if bitmap == nil {
+					t.Fatalf("PrepareBitmapForOutline(%s) returned nil bitmap", tc.name)
+				}
+				if metrics.Left != 0 || metrics.Top != 0 || metrics.Width != 0 || metrics.Rows != 0 || metrics.Pitch != 0 || metrics.PixelMode != tc.pixelMode {
+					t.Fatalf("metrics = %+v, want 0x0 pitch 0 left 0 top 0 pixelMode %d", metrics, tc.pixelMode)
+				}
+				if bitmap.GetWidth() != 0 || bitmap.GetRows() != 0 || bitmap.GetPitch() != 0 || len(bitmap.GetBuffer()) != 0 || bitmap.GetPixelMode() != tc.pixelMode {
+					t.Fatalf("bitmap = %dx%d pitch %d len %d mode %d", bitmap.GetWidth(), bitmap.GetRows(), bitmap.GetPitch(), len(bitmap.GetBuffer()), bitmap.GetPixelMode())
+				}
+				if left, top, placed := api.GetBitmapPlacement(bitmap); !placed || left != 0 || top != 0 {
+					t.Fatalf("placement = (%d,%d) ok=%v, want (0,0) ok=true", left, top, placed)
+				}
+			}
+		})
+	}
+
+	t.Run("mono", func(t *testing.T) {
+		renderOutline, bitmap, metrics, ok := PrepareBitmapForOutline(&Outline{}, -1, api.RenderModeMono)
+		if !ok {
+			t.Fatal("PrepareBitmapForOutline(mono) returned !ok")
+		}
+		if renderOutline != nil {
+			t.Fatal("PrepareBitmapForOutline(mono) returned non-nil renderOutline for empty outline")
+		}
+		if bitmap == nil {
+			t.Fatal("PrepareBitmapForOutline(mono) returned nil bitmap")
+		}
+		if metrics.Left != 0 || metrics.Top != 1 || metrics.Width != 1 || metrics.Rows != 1 || metrics.Pitch != 2 || metrics.PixelMode != api.MODE_MONO {
+			t.Fatalf("mono empty metrics = %+v, want left=0 top=1 1x1 pitch=2 mode=MONO", metrics)
+		}
+		if bitmap.GetWidth() != 1 || bitmap.GetRows() != 1 || bitmap.GetPitch() != 2 || !bitmap.IsPackedMono() {
+			t.Fatalf("mono empty bitmap = %dx%d pitch=%d packed=%v", bitmap.GetWidth(), bitmap.GetRows(), bitmap.GetPitch(), bitmap.IsPackedMono())
+		}
+		if left, top, placed := api.GetBitmapPlacement(bitmap); !placed || left != 0 || top != 1 {
+			t.Fatalf("mono empty placement = (%d,%d) ok=%v, want (0,1) ok=true", left, top, placed)
+		}
+		buf := bitmap.GetBuffer()
+		if len(buf) != 2 || buf[0] != 0 || buf[1] != 0 {
+			t.Fatalf("mono empty buffer = %x, want 0000", buf)
+		}
+	})
 }
 
 func TestOutlineBitmapMetricsPointCountAndEmptyBitmap(t *testing.T) {

@@ -1,9 +1,11 @@
 package cache
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/dh-kam/freetype-go/api"
+	"github.com/dh-kam/freetype-go/core"
 )
 
 func TestCacheEviction(t *testing.T) {
@@ -170,5 +172,45 @@ func TestManagerLookupGlyphOrLoadCachesSlotMetrics(t *testing.T) {
 	}
 	if !first.HasMetrics || first.Metrics.HoriAdvance != 768 || first.Advance.X != 768 {
 		t.Fatalf("cached glyph metrics = %+v advance=%+v has=%v, want HoriAdvance 768", first.Metrics, first.Advance, first.HasMetrics)
+	}
+}
+
+func TestGlyphCloneDeepCopiesMutableFieldsAndCacheClear(t *testing.T) {
+	bmp := core.NewBitmap(2, 2)
+	copy(bmp.Buffer, []byte{1, 2, 3, 4})
+	orig := &Glyph{
+		Outline: &core.Outline{
+			Points:   []api.Vector{{X: 64, Y: 128}},
+			Tags:     []byte{1},
+			Contours: []int{0},
+		},
+		Bitmap:     bmp,
+		Image:      &api.Image{Width: 1, Height: 1, Pixels: []byte{9, 8, 7, 6}},
+		Advance:    api.Vector{X: 640},
+		Metrics:    api.GlyphMetrics{HoriAdvance: 640},
+		HasMetrics: true,
+	}
+
+	cloned := orig.Clone()
+	cloned.Outline.GetPoints()[0].X = 999
+	cloned.Bitmap.GetBuffer()[0] = 99
+	cloned.Image.Pixels[0] = 99
+
+	if orig.Outline.GetPoints()[0].X != 64 {
+		t.Fatalf("orig outline mutated: %+v", orig.Outline.GetPoints())
+	}
+	if !bytes.Equal(orig.Bitmap.GetBuffer(), []byte{1, 2, 3, 4}) {
+		t.Fatalf("orig bitmap mutated: %v", orig.Bitmap.GetBuffer())
+	}
+	if orig.Image.Pixels[0] != 9 {
+		t.Fatalf("orig image mutated: %v", orig.Image.Pixels)
+	}
+
+	c := NewCache(4)
+	c.Add("k1", 1)
+	c.Add("k2", 2)
+	c.Clear()
+	if c.Len() != 0 {
+		t.Fatalf("Len() after Clear = %d, want 0", c.Len())
 	}
 }

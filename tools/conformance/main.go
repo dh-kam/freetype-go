@@ -42,6 +42,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runBatchCommand(args[1:], stdout, stderr)
 	case "batch-compare":
 		return runBatchCompareCommand(args[1:], stdout, stderr)
+	case "corpus-compare":
+		return runCorpusCompareCommand(args[1:], stdout, stderr)
 	case "smoke":
 		return runSmokeCommand(args[1:], stdout, stderr)
 	default:
@@ -60,6 +62,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  go run ./tools/conformance dump -request request.json")
 	fmt.Fprintln(w, "  go run ./tools/conformance batch -requests 'testdata/conformance/*.json' -font font.ttf")
 	fmt.Fprintln(w, "  go run ./tools/conformance batch-compare -requests 'testdata/conformance/*.json'")
+	fmt.Fprintln(w, "  CGO_ENABLED=1 go run -tags freetype_conformance ./tools/conformance corpus-compare -font a.ttf -font b.otf")
 	fmt.Fprintln(w, "  go run ./tools/conformance smoke")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Commands:")
@@ -69,6 +72,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  batch    Run dump or ftdump over multiple request JSON files.")
 	fmt.Fprintln(w, "  batch-compare")
 	fmt.Fprintln(w, "           Compare per-request reference and candidate dump files.")
+	fmt.Fprintln(w, "  corpus-compare")
+	fmt.Fprintln(w, "           Compare Go vs C FreeType across multiple local fonts with a per-font summary table.")
 	fmt.Fprintln(w, "  smoke    Best-effort Go dumps for auto-discovered local system fonts.")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Common dump flags:")

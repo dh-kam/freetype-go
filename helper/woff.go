@@ -25,16 +25,16 @@ var (
 	}
 )
 
-// woff2KnownTags maps index to standard tags
+// woff2KnownTags maps WOFF 2.0 Table 5 known tag indices (0..62) to 4-byte SFNT tags.
 var woff2KnownTags = []uint32{
 	0x636d6170, 0x68656164, 0x68686561, 0x686d7478, 0x6d617870, 0x6e616d65, 0x4f532f32, 0x706f7374,
 	0x63767420, 0x6670676d, 0x676c7966, 0x6c6f6361, 0x70726570, 0x43464620, 0x564f5247, 0x45424454,
 	0x45424c43, 0x67617370, 0x68646d78, 0x6b65726e, 0x4c545348, 0x50434c54, 0x56444d58, 0x76686561,
 	0x766d7478, 0x42415345, 0x47444546, 0x47504f53, 0x47535542, 0x45425343, 0x4a535446, 0x4d415448,
 	0x43424454, 0x43424c43, 0x434f4c52, 0x4350414c, 0x53564720, 0x73626978, 0x61636e74, 0x61766172,
-	0x62646174, 0x626c6f63, 0x62736c6e, 0x63766172, 0x66656174, 0x666d7478, 0x66766172, 0x67766172,
-	0x68737478, 0x6a757374, 0x6c636172, 0x6d6f7274, 0x6d6f7278, 0x6f706264, 0x70726f70, 0x7472616b,
-	0x5a617066, 0x53696c66, 0x476c6174, 0x476c6f63, 0x46656174, 0x53696c6c,
+	0x62646174, 0x626c6f63, 0x62736c6e, 0x63766172, 0x66647363, 0x66656174, 0x666d7478, 0x66766172,
+	0x67766172, 0x68737479, 0x6a757374, 0x6c636172, 0x6d6f7274, 0x6d6f7278, 0x6f706264, 0x70726f70,
+	0x7472616b, 0x5a617066, 0x53696c66, 0x476c6174, 0x476c6f63, 0x46656174, 0x53696c6c,
 }
 
 const (
@@ -259,14 +259,7 @@ func DecodeWOFF(in api.Stream) (api.Stream, error) {
 		}
 	}
 
-	var entrySelector uint16
-	var maxPower2 uint16 = 1
-	for maxPower2*2 <= numTables {
-		maxPower2 *= 2
-		entrySelector++
-	}
-	searchRange := maxPower2 * 16
-	rangeShift := numTables*16 - searchRange
+	searchRange, entrySelector, rangeShift := sfntSearchParams(numTables)
 
 	tables := make([]woffTableEntry, numTables)
 	for i := uint16(0); i < numTables; i++ {
@@ -632,7 +625,7 @@ func DecodeWOFF2(in api.Stream) (api.Stream, error) {
 	tables := make([]woff2TableEntry, numTables)
 	for i := uint16(0); i < numTables; i++ {
 		var flag [1]byte
-		if _, err := r.Read(flag[:]); err != nil {
+		if _, err := io.ReadFull(r, flag[:]); err != nil {
 			return nil, err
 		}
 		tables[i].flags = flag[0]
@@ -640,7 +633,7 @@ func DecodeWOFF2(in api.Stream) (api.Stream, error) {
 		tagIdx := flag[0] & 0x3f
 		if tagIdx == 0x3f {
 			var tagBuf [4]byte
-			if _, err := r.Read(tagBuf[:]); err != nil {
+			if _, err := io.ReadFull(r, tagBuf[:]); err != nil {
 				return nil, err
 			}
 			tables[i].tag = binary.BigEndian.Uint32(tagBuf[:])
@@ -1222,12 +1215,15 @@ func buildTTC(collection *woff2Collection, tables []woff2TableEntry, reconstruct
 }
 
 func sfntSearchParams(numTables uint16) (searchRange, entrySelector, rangeShift uint16) {
-	var maxPower2 uint16 = 1
-	for maxPower2*2 <= numTables {
+	if numTables == 0 {
+		return 0, 0, 0
+	}
+	var maxPower2 uint32 = 1
+	for maxPower2*2 <= uint32(numTables) {
 		maxPower2 *= 2
 		entrySelector++
 	}
-	searchRange = maxPower2 * 16
+	searchRange = uint16(maxPower2 * 16)
 	rangeShift = numTables*16 - searchRange
 	return searchRange, entrySelector, rangeShift
 }

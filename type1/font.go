@@ -36,9 +36,11 @@ type Font struct {
 	HasForceBold     bool
 	LanguageGroup    int
 	HasLanguageGroup bool
-	Subrs            [][]byte
-	GlyphNames       []string
-	CharStrings      map[string][]byte
+	Subrs           [][]byte
+	OtherSubrsCount int
+	GlyphNames      []string
+	CharStrings     map[string][]byte
+	MultipleMasters *MultipleMasters
 }
 
 // ParseFont parses a PFA/PFB Type 1 font far enough to expose dictionaries,
@@ -64,11 +66,21 @@ func ParseFont(data []byte) (*Font, error) {
 	if err := parseType1PrivateDict(private, font); err != nil {
 		return nil, err
 	}
+	if font.MultipleMasters != nil && len(font.MultipleMasters.WeightVector) > 0 {
+		blended := font.MultipleMasters.BlendFont(font, font.MultipleMasters.WeightVector)
+		*font = *blended
+	}
 	return font, nil
 }
 
 // DecodeGlyph decodes a named glyph using the font's decrypted CharStrings and Subrs.
 func (f *Font) DecodeGlyph(name string) (*CharStringResult, error) {
+	return f.DecodeGlyphWithWeights(name, nil)
+}
+
+// DecodeGlyphWithWeights decodes a named glyph using optional Multiple Masters
+// weights (falling back to the font's default WeightVector when weights is nil).
+func (f *Font) DecodeGlyphWithWeights(name string, weights []float64) (*CharStringResult, error) {
 	if f == nil {
 		return nil, errors.New("nil Type 1 font")
 	}
@@ -76,19 +88,33 @@ func (f *Font) DecodeGlyph(name string) (*CharStringResult, error) {
 	if !ok {
 		return nil, fmt.Errorf("Type 1 glyph %q not found", name)
 	}
-	return DecodeCharString(data, f.Subrs)
+	return DecodeCharStringWithOptions(data, f.Subrs, f.decodeOptions(weights))
 }
 
 // DecodeGlyphMetrics decodes side bearing, advance, and SEAC metadata for a named glyph.
 func (f *Font) DecodeGlyphMetrics(name string) (sideBearing, width api.Vector, seac *CharStringSEAC, err error) {
-	if f == nil {
-		return api.Vector{}, api.Vector{}, nil, errors.New("nil Type 1 font")
+	return f.DecodeGlyphMetricsWithWeights(name, nil)
+}
+
+// DecodeGlyphMetricsWithWeights decodes side bearing, advance, and SEAC metadata
+// for a named glyph using optional Multiple Masters weights.
+func (f *Font) DecodeGlyphMetricsWithWeights(name string, weights []float64) (sideBearing, width api.Vector, seac *CharStringSEAC, err error) {
+	result, err := f.DecodeGlyphWithWeights(name, weights)
+	if err != nil {
+		return api.Vector{}, api.Vector{}, nil, err
 	}
-	data, ok := f.CharStrings[name]
-	if !ok {
-		return api.Vector{}, api.Vector{}, nil, fmt.Errorf("Type 1 glyph %q not found", name)
+	return result.SideBearing, result.Width, result.SEAC, nil
+}
+
+func (f *Font) decodeOptions(weights []float64) CharStringDecodeOptions {
+	effectiveWeights := weights
+	if len(effectiveWeights) == 0 && f.MultipleMasters != nil {
+		effectiveWeights = f.MultipleMasters.WeightVector
 	}
-	return DecodeMetrics(data, f.Subrs)
+	return CharStringDecodeOptions{
+		WeightVector:    effectiveWeights,
+		OtherSubrsCount: f.OtherSubrsCount,
+	}
 }
 
 // GlyphName returns the encoded glyph name for a character code.
@@ -127,6 +153,7 @@ func parseType1ClearDict(data []byte, font *Font) {
 		}
 	}
 	parseType1Encoding(tokens, font)
+	parseType1MultipleMastersClear(tokens, font)
 }
 
 func parseType1PrivateDict(data []byte, font *Font) error {
@@ -158,16 +185,21 @@ func tokensAfterName(tokens []Token, name string) ([]Token, bool) {
 			continue
 		}
 		next := tokens[i+1]
-		if next.Type == "Delim" && next.Value == "[" {
+		if next.Type == "Delim" && (next.Value == "[" || next.Value == "{") {
+			openDelim := next.Value
+			closeDelim := "]"
+			if openDelim == "{" {
+				closeDelim = "}"
+			}
 			var out []Token
 			depth := 1
 			for j := i + 2; j < len(tokens); j++ {
 				t := tokens[j]
-				if t.Type == "Delim" && t.Value == "[" {
+				if t.Type == "Delim" && t.Value == openDelim {
 					depth++
 					continue
 				}
-				if t.Type == "Delim" && t.Value == "]" {
+				if t.Type == "Delim" && t.Value == closeDelim {
 					depth--
 					if depth == 0 {
 						return out, true
@@ -374,6 +406,16 @@ func parseType1CharStrings(data []byte, lenIV int) (map[string][]byte, []string,
 	}
 	if len(charStrings) == 0 {
 		return nil, nil, errors.New("Type 1 CharStrings dictionary is empty")
+	}
+	// Match FreeType's T1_Open_Face: keep CharStrings dictionary order while
+	// swapping ".notdef" into glyph index 0 when present.
+	for i, name := range glyphNames {
+		if name == ".notdef" {
+			if i != 0 {
+				glyphNames[0], glyphNames[i] = glyphNames[i], glyphNames[0]
+			}
+			break
+		}
 	}
 	return charStrings, glyphNames, nil
 }

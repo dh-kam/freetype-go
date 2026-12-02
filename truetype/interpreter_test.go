@@ -6,6 +6,7 @@ import (
 
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
+	ftmath "github.com/dh-kam/freetype-go/math"
 )
 
 func TestPointManipulation(t *testing.T) {
@@ -2894,5 +2895,139 @@ func TestMDOpcodeGridFittedAndOriginalDistance(t *testing.T) {
 	}
 	if ctx.Stack[1] != 100 {
 		t.Fatalf("MD[1] (0x4A) original distance = %d, want 100", ctx.Stack[1])
+	}
+}
+
+func TestNonSquareRatiosMPPEMDeltaAndCVT(t *testing.T) {
+	sys := core.NewSystem()
+	ctx := NewContext(sys)
+	ctx.PPEM = 19
+	ctx.XPPEM = 17
+	ctx.YPPEM = 19
+	ctx.XRatio = ftmath.DivFix(17, 19)
+	ctx.YRatio = 1 << 16
+	ctx.CVT = []int32{190}
+	ctx.Zones[1].Points = []api.Vector{{X: 100, Y: 100}}
+	ctx.Zones[1].OriginalPoints = []api.Vector{{X: 100, Y: 100}}
+	ctx.Zones[1].TouchedX = make([]bool, 1)
+	ctx.Zones[1].TouchedY = make([]bool, 1)
+	ctx.Zones[1].Tags = []byte{1}
+
+	// DeltaBase=9, DeltaShift=3 (1 step = 8 in 26.6).
+	// On X (currentPpem=17 -> rel=8 -> high nibble 0x80), arg 0x8F = +8 steps = +64.
+	// On Y (currentPpem=19 -> rel=10 -> high nibble 0xA0), arg 0xAF = +8 steps = +64.
+	ctx.Code = []byte{
+		0x01,             // SVTCA[x]
+		0x4B,             // MPPEM -> 17
+		0xB0, 0x00, 0x45, // RCVT[0] -> 190 * (17/19) = 170
+		0xB2, 0x8F, 0x00, 0x01, // arg=0x8F (ppem 17, +64), pt=0, n=1
+		0x5D,             // DELTAP1 (triggers on X because currentPpem == 17)
+		0x00,             // SVTCA[y]
+		0x4B,             // MPPEM -> 19
+		0xB0, 0x00, 0x45, // RCVT[0] -> 190
+		0xB2, 0xAF, 0x00, 0x01, // arg=0xAF (ppem 19, +64), pt=0, n=1
+		0x5D, // DELTAP1 (triggers on Y because currentPpem == 19)
+	}
+	if err := ctx.Run(); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if ctx.StackTop != 4 {
+		t.Fatalf("stack top = %d, want 4", ctx.StackTop)
+	}
+	if ctx.Stack[0] != 17 || ctx.Stack[1] != 170 || ctx.Stack[2] != 19 || ctx.Stack[3] != 190 {
+		t.Fatalf("stack = %v, want [17 170 19 190]", ctx.Stack[:ctx.StackTop])
+	}
+	if ctx.Zones[1].Points[0].X != 164 || ctx.Zones[1].Points[0].Y != 164 {
+		t.Fatalf("point 0 = %+v, want {164 164}", ctx.Zones[1].Points[0])
+	}
+}
+
+func TestBackwardCompatibilityAllowsCompositeYDeltaAndSHPIXOnUntouchedPoints(t *testing.T) {
+	sys := core.NewSystem()
+
+	for _, tc := range []struct {
+		name        string
+		isComposite bool
+		code        []byte
+		wantY       int32
+	}{
+		{
+			name:        "composite_deltap_y_untouched_applies",
+			isComposite: true,
+			code: []byte{
+				0x00,                   // SVTCA[y]
+				0xB2, 0x7F, 0x00, 0x01, // ppem 16 (base 9 + 7), +8 steps (+64), pt 0, n=1
+				0x5D, // DELTAP1
+			},
+			wantY: 164,
+		},
+		{
+			name:        "simple_deltap_y_untouched_suppressed",
+			isComposite: false,
+			code: []byte{
+				0x00,                   // SVTCA[y]
+				0xB2, 0x7F, 0x00, 0x01, // ppem 16, +64, pt 0, n=1
+				0x5D, // DELTAP1
+			},
+			wantY: 100,
+		},
+		{
+			name:        "composite_shpix_y_untouched_applies",
+			isComposite: true,
+			code: []byte{
+				0x00,             // SVTCA[y]
+				0xB1, 0x00, 0x40, // pt 0, +64
+				0x38, // SHPIX
+			},
+			wantY: 164,
+		},
+		{
+			name:        "simple_shpix_y_untouched_suppressed",
+			isComposite: false,
+			code: []byte{
+				0x00,             // SVTCA[y]
+				0xB1, 0x00, 0x40, // pt 0, +64
+				0x38, // SHPIX
+			},
+			wantY: 100,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := NewContext(sys)
+			ctx.PPEM = 16
+			ctx.InterpreterVersion = 40
+			ctx.RenderMode = api.RenderModeNormal
+			ctx.GS.BackwardCompatibility = true
+			ctx.IsComposite = tc.isComposite
+			ctx.Zones[1].Points = []api.Vector{{X: 100, Y: 100}}
+			ctx.Zones[1].OriginalPoints = []api.Vector{{X: 100, Y: 100}}
+			ctx.Zones[1].TouchedX = make([]bool, 1)
+			ctx.Zones[1].TouchedY = make([]bool, 1)
+			ctx.Zones[1].Tags = []byte{1}
+			ctx.Code = tc.code
+
+			if err := ctx.Run(); err != nil {
+				t.Fatalf("Run failed: %v", err)
+			}
+			if got := ctx.Zones[1].Points[0].Y; got != tc.wantY {
+				t.Fatalf("point 0 Y = %d, want %d", got, tc.wantY)
+			}
+		})
+	}
+}
+
+func TestINSTCTRLDoesNotEnableBackwardCompatibilityInMonoMode(t *testing.T) {
+	sys := core.NewSystem()
+	ctx := NewContext(sys)
+	ctx.InterpreterVersion = 40
+	ctx.RenderMode = api.RenderModeMono
+	ctx.Code = []byte{
+		0xB1, 0x00, 0x03, 0x8E, // INSTCTRL(value=0, selector=3)
+	}
+	if err := ctx.Run(); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if ctx.GS.BackwardCompatibility {
+		t.Fatalf("INSTCTRL selector 3 must not enable BackwardCompatibility in mono render mode")
 	}
 }

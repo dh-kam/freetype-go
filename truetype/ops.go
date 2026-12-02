@@ -210,7 +210,63 @@ func zonePointer(val int32) (int, error) {
 	return int(val), nil
 }
 
+func (e *ExecutionEnv) hasNonSquareRatios() bool {
+	return e.XRatio != 0 && e.YRatio != 0 && e.XRatio != e.YRatio
+}
+
+func (e *ExecutionEnv) currentRatio() int32 {
+	if !e.hasNonSquareRatios() {
+		return 1 << 16
+	}
+	xr := e.XRatio
+	yr := e.YRatio
+	if e.GS.ProjVector.Y == 0 {
+		return xr
+	}
+	if e.GS.ProjVector.X == 0 {
+		return yr
+	}
+	x := float64(e.GS.ProjVector.X) * float64(xr) / 0x4000
+	y := float64(e.GS.ProjVector.Y) * float64(yr) / 0x4000
+	return int32(stdmath.Round(stdmath.Hypot(x, y)))
+}
+
+func (e *ExecutionEnv) currentPpem() int32 {
+	if !e.hasNonSquareRatios() {
+		return int32(e.PPEM)
+	}
+	return ftmath.MulFix(int32(e.PPEM), e.currentRatio())
+}
+
+func (e *ExecutionEnv) readCVT(idx int) int32 {
+	v := e.CVT[idx]
+	if !e.hasNonSquareRatios() {
+		return v
+	}
+	r := e.currentRatio()
+	if r == 1<<16 {
+		return v
+	}
+	return ftmath.MulFix(v, r)
+}
+
+func (e *ExecutionEnv) writeCVT(idx int, val int32) {
+	if !e.hasNonSquareRatios() {
+		e.CVT[idx] = val
+		return
+	}
+	r := e.currentRatio()
+	if r == 1<<16 || r == 0 {
+		e.CVT[idx] = val
+		return
+	}
+	e.CVT[idx] = ftmath.DivFix(val, r)
+}
+
 func (e *ExecutionEnv) scaleFUnits(value int32) int32 {
+	if e.TTMetricsScale != 0 {
+		return ftmath.MulFix(value, e.TTMetricsScale)
+	}
 	if e.UnitsPerEm == 0 || e.PPEM <= 0 {
 		return value
 	}
@@ -387,7 +443,7 @@ func (e *ExecutionEnv) deltaAmount(opcode byte, arg int32) (int32, bool) {
 		ppemBase += 32
 	}
 	targetPPEM := ppemBase + int32((uint32(arg)&0xF0)>>4)
-	if int32(e.PPEM) != targetPPEM {
+	if e.currentPpem() != targetPPEM {
 		return 0, false
 	}
 
@@ -1299,7 +1355,7 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 			if value == 0 || value == flag {
 				e.GS.InstructControl &^= byte(flag)
 				e.GS.InstructControl |= byte(value)
-				if selector == 3 && e.effectiveInterpreterVersion() >= 40 {
+				if selector == 3 && e.effectiveInterpreterVersion() >= 40 && !e.isMonoRenderMode() {
 					e.GS.BackwardCompatibility = value&flag == 0
 				}
 			}
@@ -1356,7 +1412,7 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		e.IP++
 
 	case opcode == 0x4B: // MPPEM
-		e.push(int32(e.PPEM))
+		e.push(e.currentPpem())
 		e.IP++
 
 	case opcode == 0x4C: // MPS
@@ -1493,7 +1549,7 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		if pIdx < 0 || int(pIdx) >= len(zone.Points) {
 			return fmt.Errorf("point index out of bounds: %d", pIdx)
 		}
-		targetDist := e.CVT[cvtIdx]
+		targetDist := e.readCVT(int(cvtIdx))
 		if e.ZP0 == 0 {
 			zone.OriginalPoints[pIdx] = e.pointAlongFreedom(api.Vector{}, targetDist)
 			zone.Points[pIdx] = zone.OriginalPoints[pIdx]
@@ -1590,7 +1646,7 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 
 		var targetDist int32
 		if cvtIdx >= 0 {
-			targetDist = e.CVT[cvtIdx]
+			targetDist = e.readCVT(int(cvtIdx))
 		}
 		targetDist = e.applySingleWidthDistance(targetDist, false)
 		if e.ZP1 == 0 {
@@ -1870,7 +1926,7 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 				if !inTwilight && (e.iupXCalled && e.iupYCalled ||
 					e.GS.FreeVector.Y == 0 ||
 					int(pIdx) >= len(zone.Tags) ||
-					zone.Tags[pIdx]&outlineTagTouchY == 0) {
+					(!e.IsComposite && zone.Tags[pIdx]&outlineTagTouchY == 0)) {
 					continue
 				}
 			}
@@ -1937,7 +1993,7 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 					e.GS.FreeVector.Y == 0 ||
 					pIdx < 0 ||
 					int(pIdx) >= len(zone.Tags) ||
-					zone.Tags[pIdx]&outlineTagTouchY == 0 {
+					(!e.IsComposite && zone.Tags[pIdx]&outlineTagTouchY == 0) {
 					continue
 				}
 			}
@@ -2589,7 +2645,7 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		if idx < 0 || int(idx) >= len(e.CVT) {
 			return fmt.Errorf("CVT index out of bounds: %d", idx)
 		}
-		e.CVT[idx] = val
+		e.writeCVT(int(idx), val)
 		e.IP++
 
 	case opcode == 0x70: // WCVTF
@@ -2615,7 +2671,7 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		if idx < 0 || int(idx) >= len(e.CVT) {
 			return fmt.Errorf("CVT index out of bounds: %d", idx)
 		}
-		if err := e.push(e.CVT[idx]); err != nil {
+		if err := e.push(e.readCVT(int(idx))); err != nil {
 			return err
 		}
 		e.IP++

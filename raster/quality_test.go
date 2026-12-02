@@ -277,25 +277,25 @@ func TestLCDFilters(t *testing.T) {
 	}
 }
 
-func TestLCDFilterUsesFreeTypeFloorQuantization(t *testing.T) {
+func TestLCDFilterUsesFreeTypeFIRQuantization(t *testing.T) {
 	worker := TWorker{
 		LCDFilter: api.LCD_FILTER_DEFAULT,
 		LCDLine:   []byte{0, 0, 0, 255, 0},
 	}
-	if got := worker.filterLCD(0); got != 76 {
-		t.Fatalf("default LCD filter rounded to %d, want floor value 76", got)
+	if got := worker.filterLCD(0); got != 77 {
+		t.Fatalf("default LCD filter produced %d, want FreeType FIR value 77", got)
 	}
 
 	worker.LCDFilter = api.LCD_FILTER_LIGHT
 	worker.LCDLine = []byte{0, 0, 0, 255, 0}
-	if got := worker.filterLCD(0); got != 84 {
-		t.Fatalf("light LCD filter rounded to %d, want floor value 84", got)
+	if got := worker.filterLCD(0); got != 85 {
+		t.Fatalf("light LCD filter produced %d, want FreeType FIR value 85", got)
 	}
 
 	worker.LCDFilter = api.LCD_FILTER_DEFAULT
 	surface := []byte{0, 0, 0, 255, 0}
-	if got := worker.filterLCDV(surface, 1, 5, 0, 2); got != 76 {
-		t.Fatalf("default LCDV filter rounded to %d, want floor value 76", got)
+	if got := worker.filterLCDV(surface, 1, 5, 0, 2); got != 77 {
+		t.Fatalf("default LCDV filter produced %d, want FreeType FIR value 77", got)
 	}
 }
 

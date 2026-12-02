@@ -37,13 +37,10 @@ func TestParityMulFix(t *testing.T) {
 }
 
 func TestParityDivFix(t *testing.T) {
-	// Test edge cases
-	edgeCases := []int32{0, 1, -1, 0x10000, -0x10000, 0x7FFFFFFF, -0x7FFFFFFF, 0x7FFF, -0x7FFF}
+	// Test edge cases including division by zero, MinInt32, and overflow boundaries.
+	edgeCases := []int32{0, 1, -1, 2, -2, 3, -3, 0x7FFF, -0x7FFF, 0x8000, -0x8000, 0x10000, -0x10000, 0x7FFFFFFF, -0x7FFFFFFF, -2147483648}
 	for _, a := range edgeCases {
 		for _, b := range edgeCases {
-			if b == 0 {
-				continue // Skip division by zero for now or handle it if C version handles it
-			}
 			goRes, cRes, equal := CompareDivFix(a, b)
 			if !equal {
 				t.Errorf("DivFix(%d, %d) mismatch: Go=%d, C=%d", a, b, goRes, cRes)

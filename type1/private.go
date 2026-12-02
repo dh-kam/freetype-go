@@ -8,51 +8,105 @@ import (
 
 func parseType1PrivateHints(data []byte, font *Font) {
 	tokens := type1PrivateTokens(data)
+	if count := parseType1OtherSubrsCount(tokens); count > 0 {
+		font.OtherSubrsCount = count
+	}
+	parseType1MultipleMastersPrivate(tokens, font)
+	topTokens := stripPSBlendDictTokens(tokens)
 
-	if values, ok := type1PrivateFloatArray(tokens, "BlueValues"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "BlueValues"); ok {
 		font.BlueValues = values
 	}
-	if values, ok := type1PrivateFloatArray(tokens, "OtherBlues"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "OtherBlues"); ok {
 		font.OtherBlues = values
 	}
-	if values, ok := type1PrivateFloatArray(tokens, "FamilyBlues"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "FamilyBlues"); ok {
 		font.FamilyBlues = values
 	}
-	if values, ok := type1PrivateFloatArray(tokens, "FamilyOtherBlues"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "FamilyOtherBlues"); ok {
 		font.FamilyOtherBlues = values
 	}
-	if values, ok := type1PrivateFloatArray(tokens, "StdHW"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "StdHW"); ok {
 		font.StdHW = values
 	}
-	if values, ok := type1PrivateFloatArray(tokens, "StdVW"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "StdVW"); ok {
 		font.StdVW = values
 	}
-	if values, ok := type1PrivateFloatArray(tokens, "StemSnapH"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "StemSnapH"); ok {
 		font.StemSnapH = values
 	}
-	if values, ok := type1PrivateFloatArray(tokens, "StemSnapV"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "StemSnapV"); ok {
 		font.StemSnapV = values
 	}
-	if value, ok := type1PrivateFloatScalar(tokens, "BlueScale"); ok {
+	if value, ok := type1PrivateFloatScalar(topTokens, "BlueScale"); ok {
 		font.BlueScale = value
 		font.HasBlueScale = true
 	}
-	if value, ok := type1PrivateIntScalar(tokens, "BlueShift"); ok {
+	if value, ok := type1PrivateIntScalar(topTokens, "BlueShift"); ok {
 		font.BlueShift = value
 		font.HasBlueShift = true
 	}
-	if value, ok := type1PrivateIntScalar(tokens, "BlueFuzz"); ok {
+	if value, ok := type1PrivateIntScalar(topTokens, "BlueFuzz"); ok {
 		font.BlueFuzz = value
 		font.HasBlueFuzz = true
 	}
-	if value, ok := type1PrivateBoolScalar(tokens, "ForceBold"); ok {
+	if value, ok := type1PrivateBoolScalar(topTokens, "ForceBold"); ok {
 		font.ForceBold = value
 		font.HasForceBold = true
 	}
-	if value, ok := type1PrivateIntScalar(tokens, "LanguageGroup"); ok {
+	if value, ok := type1PrivateIntScalar(topTokens, "LanguageGroup"); ok {
 		font.LanguageGroup = value
 		font.HasLanguageGroup = true
 	}
+}
+
+func stripPSBlendDictTokens(tokens []Token) []Token {
+	for i := 0; i+1 < len(tokens); i++ {
+		if tokens[i].Type != "Name" || tokens[i].Value != "Blend" {
+			continue
+		}
+		if tokens[i+1].Type == "DictStart" {
+			depth := 1
+			end := len(tokens)
+			for j := i + 2; j < len(tokens); j++ {
+				if tokens[j].Type == "DictStart" {
+					depth++
+				} else if tokens[j].Type == "DictEnd" {
+					depth--
+					if depth == 0 {
+						end = j + 1
+						break
+					}
+				}
+			}
+			out := make([]Token, 0, len(tokens)-(end-i))
+			out = append(out, tokens[:i]...)
+			out = append(out, tokens[end:]...)
+			return out
+		}
+		for j := i + 1; j < len(tokens) && j < i+8; j++ {
+			if tokens[j].Type == "Operator" && tokens[j].Value == "begin" {
+				depth := 1
+				end := len(tokens)
+				for k := j + 1; k < len(tokens); k++ {
+					if tokens[k].Type == "Operator" && tokens[k].Value == "begin" {
+						depth++
+					} else if tokens[k].Type == "Operator" && tokens[k].Value == "end" {
+						depth--
+						if depth == 0 {
+							end = k + 1
+							break
+						}
+					}
+				}
+				out := make([]Token, 0, len(tokens)-(end-i))
+				out = append(out, tokens[:i]...)
+				out = append(out, tokens[end:]...)
+				return out
+			}
+		}
+	}
+	return tokens
 }
 
 func type1PrivateTokens(data []byte) []Token {
@@ -62,6 +116,16 @@ func type1PrivateTokens(data []byte) []Token {
 		raw, _, end, ok := readPSToken(data, pos)
 		if !ok {
 			break
+		}
+		if (raw == "<" || raw == ">") && end < len(data) && data[end] == raw[0] {
+			if raw == "<" {
+				tokens = append(tokens, Token{Type: "DictStart", Value: "<<"})
+			} else {
+				tokens = append(tokens, Token{Type: "DictEnd", Value: ">>"})
+			}
+			pos = end + 1
+			previousRaw = ""
+			continue
 		}
 		pos = end
 		tokens = append(tokens, type1PrivateToken(raw))

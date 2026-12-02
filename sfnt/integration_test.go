@@ -245,7 +245,21 @@ func TestCFFLoading(t *testing.T) {
 	if len(points) != 1 {
 		t.Fatalf("expected 1 point, got %d", len(points))
 	}
-	if points[0].X != 15 || points[0].Y != 31 {
-		t.Errorf("expected (15, 31), got (%d, %d)", points[0].X, points[0].Y)
+	// Under LoadDefault, FreeType's Adobe CFF (cf2) scales via 16.16 fixed point
+	// (FT_DivFix(24, 1000) = 1573) and converts to 26.6 via >> 10:
+	// (10*1573)>>10 = 15, (20*1573)>>10 = 30.
+	if points[0].X != 15 || points[0].Y != 30 {
+		t.Errorf("default hinted expected (15, 30), got (%d, %d)", points[0].X, points[0].Y)
+	}
+
+	// Under LoadNoHinting, FreeType rounds via FT_MulFix with y_scale266:
+	// FT_MulFix(10, 100663) = 15, FT_MulFix(20, 100663) = 31.
+	slotNH, err := f.LoadGlyph(0, api.LoadNoHinting)
+	if err != nil {
+		t.Fatalf("LoadGlyph(LoadNoHinting) failed: %v", err)
+	}
+	ptsNH := slotNH.GetOutline().GetPoints()
+	if len(ptsNH) != 1 || ptsNH[0].X != 15 || ptsNH[0].Y != 31 {
+		t.Errorf("no-hinting expected (15, 31), got %+v", ptsNH)
 	}
 }

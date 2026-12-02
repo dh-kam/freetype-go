@@ -59,6 +59,22 @@ type Glyph struct {
 	HasMetrics bool
 }
 
+// Clone returns a deep copy of the cached glyph so callers can mutate the
+// returned outline, bitmap, or image slices without affecting cached entries.
+func (g *Glyph) Clone() *Glyph {
+	if g == nil {
+		return nil
+	}
+	return &Glyph{
+		Outline:    cloneOutline(g.Outline),
+		Bitmap:     cloneBitmap(g.Bitmap),
+		Image:      cloneImage(g.Image),
+		Advance:    g.Advance,
+		Metrics:    g.Metrics,
+		HasMetrics: g.HasMetrics,
+	}
+}
+
 // FaceRequester lazily resolves a face for a cache manager.
 type FaceRequester func(id FaceID) (api.Face, error)
 
@@ -156,6 +172,14 @@ func (c *Cache) Len() int {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	return c.list.Len()
+}
+
+// Clear removes all entries from the cache.
+func (c *Cache) Clear() {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.list.Init()
+	clear(c.items)
 }
 
 // Manager manages multiple caches for faces, sizes, and glyphs.

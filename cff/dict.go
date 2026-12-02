@@ -8,8 +8,13 @@ import (
 
 // ParseDict parses a CFF DICT structure.
 func ParseDict(data []byte) (map[int][]float64, error) {
+	return parseDict(data, nil, nil)
+}
+
+func parseDict(data []byte, varStore *VariationStore, varCoords []float64) (map[int][]float64, error) {
 	dict := make(map[int][]float64)
 	var stack []float64
+	vsIndex := 0
 
 	i := 0
 	for i < len(data) {
@@ -28,6 +33,49 @@ func ParseDict(data []byte) (map[int][]float64, error) {
 				op = 12<<8 | int(b1)
 			} else {
 				op = int(b0)
+			}
+			if varStore != nil && op == 23 {
+				// CFF2 Private DICT blend operator: consumes N and N*K deltas,
+				// leaving N blended values on the operand stack.
+				if len(stack) < 1 {
+					return nil, fmt.Errorf("stack underflow in DICT blend")
+				}
+				nFloat := stack[len(stack)-1]
+				n := int(nFloat)
+				if float64(n) != nFloat || n < 0 {
+					return nil, fmt.Errorf("invalid operand count in DICT blend")
+				}
+				stack = stack[:len(stack)-1]
+				blendVector, ok := varStore.BlendVector(vsIndex, varCoords)
+				if !ok {
+					k, ok := varStore.ActiveRegionCount(vsIndex)
+					if !ok {
+						return nil, fmt.Errorf("variation store index %d out of range in DICT blend", vsIndex)
+					}
+					blendVector = make([]float64, k)
+				}
+				k := len(blendVector)
+				if len(stack) < n+n*k {
+					return nil, fmt.Errorf("stack underflow in DICT blend")
+				}
+				baseIdx := len(stack) - n - n*k
+				deltasIdx := len(stack) - n*k
+				for bi := 0; bi < n; bi++ {
+					val := stack[baseIdx+bi]
+					for bj := 0; bj < k; bj++ {
+						val += stack[deltasIdx+bi*k+bj] * blendVector[bj]
+					}
+					stack[baseIdx+bi] = val
+				}
+				stack = stack[:baseIdx+n]
+				continue
+			}
+			if varStore != nil && op == opPrivateVSIndex && len(stack) > 0 {
+				v, err := dictUint(stack, 0, "Private DICT vsindex")
+				if err != nil {
+					return nil, err
+				}
+				vsIndex = int(v)
 			}
 			dict[op] = append([]float64(nil), stack...)
 			stack = stack[:0]

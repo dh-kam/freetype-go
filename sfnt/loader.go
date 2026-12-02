@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/dh-kam/freetype-go/api"
+	"github.com/dh-kam/freetype-go/autofit"
 	"github.com/dh-kam/freetype-go/cff"
 	"github.com/dh-kam/freetype-go/color"
 	"github.com/dh-kam/freetype-go/core"
@@ -29,7 +30,14 @@ const (
 
 const (
 	outlineTagHasScanMode = 0x04
+	outlineTagTouchX      = 0x08
+	outlineTagTouchY      = 0x10
+	outlineTagTouchBoth   = outlineTagTouchX | outlineTagTouchY
 	outlineTagScanMode    = 0xE0
+
+	// outlineHighPrecision matches FreeType's FT_OUTLINE_HIGH_PRECISION flag
+	// (set by ttgload.c / cffgload.c when y_ppem < 24).
+	outlineHighPrecision = 0x100
 )
 
 // loader implements api.Driver for SFNT formats.
@@ -69,18 +77,47 @@ func (f *Face) getVM() *truetype.ExecutionEnv {
 		maxStk = 64
 	}
 
-	vm.Prepare(maxT, maxS, maxStk, f.yPPEM, f.pointSize)
+	vm.Prepare(maxT, maxS, maxStk, f.ttMetricsPPEM(), f.pointSize)
 	f.configureVM(vm, api.LoadDefault)
 	return vm
+}
+
+func (f *Face) ttMetricsPPEM() int {
+	if f.xPPEM > f.yPPEM {
+		return f.xPPEM
+	}
+	return f.yPPEM
+}
+
+func (f *Face) ttMetricsScale266() int32 {
+	if f.xPPEM > f.yPPEM {
+		return f.xScale266
+	}
+	return f.yScale266
+}
+
+func (f *Face) ttMetricsRatios() (xRatio, yRatio int32) {
+	if f.xPPEM <= 0 || f.yPPEM <= 0 || f.xPPEM == f.yPPEM {
+		return 1 << 16, 1 << 16
+	}
+	if f.xPPEM > f.yPPEM {
+		return 1 << 16, ftmath.DivFix(int32(f.yPPEM), int32(f.xPPEM))
+	}
+	return ftmath.DivFix(int32(f.xPPEM), int32(f.yPPEM)), 1 << 16
 }
 
 func (f *Face) configureVM(vm *truetype.ExecutionEnv, loadFlags int) {
 	if vm == nil {
 		return
 	}
+	vm.PPEM = f.ttMetricsPPEM()
+	vm.XPPEM = f.xPPEM
+	vm.YPPEM = f.yPPEM
 	vm.UnitsPerEm = f.GetUnitsPerEm()
 	vm.XScale = f.xScale
 	vm.YScale = f.yScale
+	vm.XRatio, vm.YRatio = f.ttMetricsRatios()
+	vm.TTMetricsScale = f.ttMetricsScale266()
 	vm.InterpreterVersion = 40
 	vm.Variation = f.varEngine != nil
 	vm.RenderMode = renderModeForLoadFlags(loadFlags)
@@ -240,6 +277,7 @@ func (l *loader) LoadFaceIndex(stream api.Stream, faceIndex int) (api.Face, erro
 	}
 
 	f.glyphSlot = &GlyphSlot{}
+	f.initGlyphCache()
 
 	// Parse 'hhea' and 'hmtx' tables
 	if hheaStream, err := f.GetTable("hhea"); err == nil {
@@ -502,6 +540,8 @@ type Face struct {
 	prepGS          truetype.GraphicsState
 	prepStorage     []int32
 	prepTwilight    truetype.Zone
+	prepRenderMode  api.RenderMode
+	prepReady       bool
 	hasPrepGS       bool
 	fpgmErr         error
 	prepErr         error
@@ -521,10 +561,13 @@ type Face struct {
 	cblc            *CBLCTable
 	cbdt            *CBDTTable
 	loadedMetrics   map[int]glyphMetrics26Dot6
+	latinBluesReady bool
+	latinBlues      []latinBlueZoneFU
 	locaBuf         [8]byte
 	hdrBuf          [10]byte
 	simpleBuf       []byte
 	flagBuf         []byte
+	glyphCacheState
 }
 
 // UsesCFFOutlines reports whether this SFNT face renders glyph outlines from CFF/CFF2 data.
@@ -543,6 +586,7 @@ func (f *Face) SetGlyphRenderer(r api.GlyphRenderer) {
 	defer f.mu.Unlock()
 	f.glyphRenderer = r
 	f.loadedMetrics = nil
+	f.bumpSizeGenLocked()
 }
 
 // GlyphRenderer returns the active polymorphic api.GlyphRenderer for this face
@@ -565,6 +609,7 @@ func (f *Face) activeGlyphRendererLocked() api.GlyphRenderer {
 
 type GlyphSlot struct {
 	outline        *core.Outline
+	inlineOutline  core.Outline
 	bitmap         api.Bitmap
 	image          *api.Image
 	metrics        glyphMetrics26Dot6
@@ -739,9 +784,10 @@ func (f *Face) scaleCVT() error {
 		}
 	}
 	f.scaledCVT = make([]int32, len(f.cvt))
-	cvtScale := f.yScale266 >> 6
+	cvtScale266 := f.ttMetricsScale266()
+	cvtScale := cvtScale266 >> 6
 	for i, v := range cvt {
-		if f.yScale266 != 0 {
+		if cvtScale266 != 0 {
 			f.scaledCVT[i] = ftmath.MulFix(v<<6, cvtScale)
 		} else {
 			f.scaledCVT[i] = f.scaleFUnitsY(v)
@@ -801,10 +847,16 @@ func copyIntoTwilightZone(dst *truetype.Zone, src truetype.Zone) {
 }
 
 func (f *Face) runPrep() error {
+	return f.runPrepForLoadFlags(api.LoadDefault)
+}
+
+func (f *Face) runPrepForLoadFlags(loadFlags int) error {
 	f.hasPrepGS = false
 	f.prepStorage = nil
 	f.prepTwilight = truetype.Zone{}
 	f.prepErr = nil
+	f.prepRenderMode = renderModeForLoadFlags(loadFlags)
+	f.prepReady = true
 	if len(f.prep) == 0 {
 		return nil
 	}
@@ -817,6 +869,7 @@ func (f *Face) runPrep() error {
 
 	vm := f.getVM()
 	defer vm.Free()
+	f.configureVM(vm, loadFlags)
 
 	vm.Code = f.prep
 	vm.IP = 0
@@ -829,12 +882,31 @@ func (f *Face) runPrep() error {
 	}
 	copy(f.scaledCVT, vm.CVT[:len(f.scaledCVT)])
 	f.prepGS = *vm.GS
+	// Vectors and loop count are never inherited from prep into glyph programs.
+	f.prepGS.ProjVector = api.Vector{X: 0x4000, Y: 0}
+	f.prepGS.FreeVector = f.prepGS.ProjVector
+	f.prepGS.DualVector = f.prepGS.ProjVector
+	f.prepGS.Loop = 1
 	if len(vm.Storage) > 0 {
 		f.prepStorage = append([]int32(nil), vm.Storage...)
 	}
 	f.prepTwilight = cloneTwilightZone(vm.Zones[0])
 	f.hasPrepGS = true
 	return nil
+}
+
+func (f *Face) ensurePrepForLoadFlags(loadFlags int) error {
+	if len(f.prep) == 0 && len(f.cvt) == 0 {
+		return nil
+	}
+	mode := renderModeForLoadFlags(loadFlags)
+	if f.prepReady && f.prepRenderMode == mode {
+		return f.prepErr
+	}
+	if err := f.scaleCVT(); err != nil {
+		return err
+	}
+	return f.runPrepForLoadFlags(loadFlags)
 }
 
 func (f *Face) scaleFUnitsX(v int32) int32 {
@@ -1028,7 +1100,7 @@ func cloneVectors(points []api.Vector) []api.Vector {
 	return append([]api.Vector(nil), points...)
 }
 
-func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadFlags int, unscaledOriginalPoints []api.Vector) error {
+func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadFlags int, unscaledOriginalPoints []api.Vector, isComposite bool) error {
 	if outline == nil || len(instructions) == 0 {
 		return nil
 	}
@@ -1038,6 +1110,24 @@ func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadF
 
 	points := make([]api.Vector, len(outline.Points))
 	copy(points, outline.Points)
+	originalPoints := make([]api.Vector, len(outline.Points))
+	if len(points) >= 4 && !useMinimalSubpixelHinting(loadFlags) {
+		pp1 := len(points) - 4
+		pp2 := len(points) - 3
+		pp3 := len(points) - 2
+		pp4 := len(points) - 1
+		if origin := roundToPixel26Dot6(points[pp1].X) - points[pp1].X; origin != 0 {
+			for i := range points {
+				points[i].X += origin
+			}
+		}
+		copy(originalPoints, points)
+		points[pp2].X = roundToPixel26Dot6(points[pp2].X)
+		points[pp3].Y = roundToPixel26Dot6(points[pp3].Y)
+		points[pp4].Y = roundToPixel26Dot6(points[pp4].Y)
+	} else {
+		copy(originalPoints, points)
+	}
 
 	vm := f.getVM()
 	defer vm.Free()
@@ -1049,12 +1139,13 @@ func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadF
 		}
 	}
 	f.configureVM(vm, loadFlags)
+	vm.IsComposite = isComposite
 	vm.GS.BackwardCompatibility = vm.InterpreterVersion >= 40 && useMinimalSubpixelHinting(loadFlags) && (vm.GS.InstructControl&0x04 == 0)
-	if vm.GS.BackwardCompatibility {
-		vm.GS.ProjVector = api.Vector{X: 0x4000, Y: 0}
-		vm.GS.FreeVector = vm.GS.ProjVector
-		vm.GS.DualVector = vm.GS.ProjVector
-	}
+	// Per TrueType spec and FreeType TT_Run_Context, vectors and loop count always reset at glyph start.
+	vm.GS.ProjVector = api.Vector{X: 0x4000, Y: 0}
+	vm.GS.FreeVector = vm.GS.ProjVector
+	vm.GS.DualVector = vm.GS.ProjVector
+	vm.GS.Loop = 1
 
 	vm.Functions = f.funcs
 	vm.Instructions = f.instrs
@@ -1063,16 +1154,21 @@ func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadF
 		copy(vm.Storage, f.prepStorage)
 	}
 	copyIntoTwilightZone(&vm.Zones[0], f.prepTwilight)
+	tags := append([]byte{}, outline.Tags...)
+	if isComposite {
+		for i := range tags {
+			tags[i] &^= outlineTagTouchBoth
+		}
+	}
 	vm.Zones[1] = truetype.Zone{
 		Points:                 points,
-		OriginalPoints:         make([]api.Vector, len(outline.Points)),
+		OriginalPoints:         originalPoints,
 		UnscaledOriginalPoints: nil,
 		TouchedX:               make([]bool, len(outline.Points)),
 		TouchedY:               make([]bool, len(outline.Points)),
 		Contours:               outline.Contours,
-		Tags:                   append([]byte{}, outline.Tags...),
+		Tags:                   tags,
 	}
-	copy(vm.Zones[1].OriginalPoints, outline.Points)
 	if len(unscaledOriginalPoints) == len(outline.Points) {
 		vm.Zones[1].UnscaledOriginalPoints = cloneVectors(unscaledOriginalPoints)
 	}
@@ -1099,6 +1195,25 @@ func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadF
 	return nil
 }
 
+func roundOutlinePhantomPoints(points []api.Vector) {
+	n := len(points)
+	if n < 4 {
+		return
+	}
+	pp1 := n - 4
+	pp2 := n - 3
+	pp3 := n - 2
+	pp4 := n - 1
+	if origin := roundToPixel26Dot6(points[pp1].X) - points[pp1].X; origin != 0 {
+		for i := range points {
+			points[i].X += origin
+		}
+	}
+	points[pp2].X = roundToPixel26Dot6(points[pp2].X)
+	points[pp3].Y = roundToPixel26Dot6(points[pp3].Y)
+	points[pp4].Y = roundToPixel26Dot6(points[pp4].Y)
+}
+
 func applyScanModeTag(tags []byte, scanControl bool, scanType int32) {
 	if len(tags) == 0 || !scanControl {
 		return
@@ -1116,6 +1231,7 @@ func (f *Face) SetVariationNormalizedCoordinates(coords []float32) error {
 	}
 	f.varEngine.SetNormalizedCoordinates(coords)
 	f.loadedMetrics = nil
+	f.bumpSizeGenLocked()
 	return f.refreshVariationDependentState()
 }
 
@@ -1128,11 +1244,13 @@ func (f *Face) SetVariationDesignCoordinates(coords []ftvar.Fixed) error {
 	}
 	f.varEngine.SetDesignCoordinates(coords)
 	f.loadedMetrics = nil
+	f.bumpSizeGenLocked()
 	return f.refreshVariationDependentState()
 }
 
 func (f *Face) refreshVariationDependentState() error {
 	f.syncCFFVariationCoordinates()
+	f.prepReady = false
 	if err := f.scaleCVT(); err != nil {
 		return fmt.Errorf("failed to apply CVT variations: %w", err)
 	}
@@ -1262,7 +1380,9 @@ func (f *Face) SetPixelSizes(width, height int) error {
 	f.yPPEM = height
 	f.recomputeSizeMetrics()
 	f.loadedMetrics = nil
+	f.bumpSizeGenLocked()
 	f.syncCFFVariationCoordinates()
+	f.prepReady = false
 	if err := f.scaleCVT(); err != nil {
 		return fmt.Errorf("failed to apply CVT variations: %w", err)
 	}
@@ -1808,7 +1928,78 @@ func (f *Face) cffHintDataLocked(glyphIndex int, glyphHints cff.GlyphHints) (std
 	return stdHW26, hasHints, hintData
 }
 
+func (f *Face) cffHintParamsLocked(glyphIndex int, glyphHints cff.GlyphHints, applyHints bool) *autofit.CFFHintParams {
+	upm := int32(f.head.UnitsPerEm)
+	if upm <= 0 {
+		upm = 1000
+	}
+	params := &autofit.CFFHintParams{
+		UnitsPerEm: upm,
+		XPPEM:      int32(f.xPPEM),
+		YPPEM:      int32(f.yPPEM),
+		XScale266:  f.computeCFFSizeScale(f.xPPEM),
+		YScale266:  f.computeCFFSizeScale(f.yPPEM),
+		BlueScale:  0.039625,
+		BlueShift:  7,
+		BlueFuzz:   1,
+		ApplyHints: applyHints,
+	}
+	if f.hasBaseOS2 {
+		params.HasEmBox = true
+		params.EmBoxBottomFU = int32(f.os2.STypoDescender)
+		params.EmBoxTopFU = int32(f.os2.STypoAscender)
+	}
+	if f.cff != nil && len(f.cff.FontDicts) > 0 {
+		fdIdx := 0
+		if f.cff.FDSelect != nil {
+			if idx, err := f.cff.FDSelect.FDIndex(glyphIndex); err == nil && idx >= 0 && idx < len(f.cff.FontDicts) {
+				fdIdx = idx
+			}
+		}
+		if priv := f.cff.FontDicts[fdIdx].PrivateDict.Dict; priv != nil {
+			params.BlueValues = priv[6]
+			params.OtherBlues = priv[7]
+			if vals := priv[3081]; len(vals) > 0 && vals[0] > 0 {
+				params.BlueScale = vals[0]
+			}
+			if vals := priv[3082]; len(vals) > 0 && vals[0] >= 0 {
+				params.BlueShift = vals[0]
+			}
+			if vals := priv[3083]; len(vals) > 0 && vals[0] >= 0 {
+				params.BlueFuzz = vals[0]
+			}
+			if vals := priv[12<<8|17]; len(vals) > 0 {
+				params.LanguageGroup = int(vals[0])
+			}
+		}
+	}
+	if len(glyphHints.HStems) > 0 {
+		params.HStems = make([]autofit.CFFHStemFU, len(glyphHints.HStems))
+		for i, hs := range glyphHints.HStems {
+			params.HStems[i] = autofit.CFFHStemFU{Y: hs.Y, DY: hs.DY}
+		}
+	}
+	if len(glyphHints.HintMasks) > 0 {
+		params.HintMasks = make([]api.CFFHintMaskSpan, len(glyphHints.HintMasks))
+		for i, m := range glyphHints.HintMasks {
+			params.HintMasks[i] = api.CFFHintMaskSpan{
+				PointStart: m.PointStart,
+				Mask:       m.Mask,
+			}
+		}
+	}
+	return params
+}
+
 func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpixelY26 int32) (api.GlyphSlot, error) {
+	renderer := f.activeGlyphRendererLocked()
+	cacheKey, useCache := f.glyphCacheKeyLocked(glyphIndex, loadFlags, subpixelX26, subpixelY26, renderer)
+	if useCache {
+		if slot, ok := f.lookupCachedGlyphLocked(cacheKey, glyphIndex, loadFlags); ok {
+			return slot, nil
+		}
+	}
+
 	var imagePayload []byte
 
 	if loadFlags&(api.LoadNoBitmap|api.LoadNoScale) == 0 {
@@ -1837,23 +2028,33 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 		}
 	}
 
-	renderer := f.activeGlyphRendererLocked()
-
 	if f.cff != nil {
 		f.syncCFFVariationCoordinates()
 		outline, glyphHints, err := f.cff.LoadGlyphOutlineWithHintsAt(glyphIndex, f.normalizedVariationCoordinates64())
 		if err != nil {
 			if decodedImage != nil {
 				slot := &GlyphSlot{image: decodedImage}
-				f.glyphSlot = slot
-				return slot, nil
+				return f.finishLoadGlyphLocked(cacheKey, useCache, glyphIndex, loadFlags, slot), nil
 			}
 			return nil, err
 		}
-		if loadFlags&api.LoadNoScale == 0 {
-			f.scaleCFFOutline(outline)
+		unscaledMaxY := int32(0)
+		if _, _, _, maxY, ok := outlineBounds(outline, realPointCount(outline)); ok {
+			unscaledMaxY = cffDesignUnit(maxY)
 		}
+		isCanvas2D := renderer != nil && renderer.Profile() == api.RenderProfileCanvas2D
 		stdHW26, hasCFFHints, cffHintData := f.cffHintDataLocked(glyphIndex, glyphHints)
+		useCF2Hinting := !isCanvas2D && shouldHintGlyph(loadFlags) && loadFlags&api.LoadForceAutohint == 0 && f.xPPEM > 0 && f.yPPEM > 0
+		if loadFlags&api.LoadNoScale == 0 {
+			if useCF2Hinting {
+				params := f.cffHintParamsLocked(glyphIndex, glyphHints, hasCFFHints || len(glyphHints.HStems) > 0)
+				if err := autofit.ScaleAndHintCFFOutline(outline, params); err != nil {
+					return nil, err
+				}
+			} else {
+				f.scaleCFFOutline(outline)
+			}
+		}
 		req := api.RenderRequest{
 			PointCount:   realPointCount(outline),
 			Mode:         renderModeForLoadFlags(loadFlags),
@@ -1881,16 +2082,30 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 			syntheticVertAdvance = f.syntheticVerticalAdvance(loadFlags)
 		}
 		slotMetrics, hasSlotMetrics := glyphSlotMetricsFromOutline(outline, realPointCount(outline), metrics, hasMetrics, syntheticVertAdvance)
+		if minX, _, _, _, ok := outlineBounds(outline, realPointCount(outline)); ok {
+			slotMetrics.HoriBearingX = minX
+		} else {
+			slotMetrics.HoriBearingX = 0
+		}
+		if hasMetrics {
+			metrics.lsb = slotMetrics.HoriBearingX
+		}
 		if syntheticVertAdvance == 0 {
-			f.applyCFFVerticalSlotMetrics(glyphIndex, loadFlags, &slotMetrics)
+			f.applyCFFVerticalSlotMetrics(glyphIndex, loadFlags, unscaledMaxY, &slotMetrics)
 		}
 		if shouldGridFitSlotMetrics(loadFlags) {
+			if !isCanvas2D {
+				gridFitSlotMetricsFromOutline(outline, realPointCount(outline), &slotMetrics)
+			}
 			if renderer == nil || !renderer.SupportsSubpixelPositioning() {
 				slotMetrics.HoriAdvance = roundToPixel26Dot6(slotMetrics.HoriAdvance)
+			} else if hasMetrics {
+				slotMetrics.HoriAdvance = metrics.advance
 			}
 			slotMetrics.VertAdvance = roundToPixel26Dot6(slotMetrics.VertAdvance)
 			if hasMetrics {
 				metrics.advance = slotMetrics.HoriAdvance
+				metrics.lsb = slotMetrics.HoriBearingX
 			}
 		}
 		slot := &GlyphSlot{
@@ -1902,17 +2117,19 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 			slotMetrics:    slotMetrics,
 			hasSlotMetrics: hasSlotMetrics,
 		}
-		if hasMetrics && loadFlags&api.LoadNoScale == 0 {
-			f.rememberLoadedMetrics(glyphIndex, metrics)
-		}
-		f.glyphSlot = slot
-		return slot, nil
+		return f.finishLoadGlyphLocked(cacheKey, useCache, glyphIndex, loadFlags, slot), nil
 	}
 
+	isLightTarget := shouldHintGlyph(loadFlags) && isLoadTargetLight(loadFlags)
 	forceCanvas2DLight := renderer != nil && renderer.Profile() == api.RenderProfileCanvas2D &&
-		shouldHintGlyph(loadFlags) && loadFlags&(api.LoadForceAutohint|api.LoadTargetLight) != 0
+		shouldHintGlyph(loadFlags) && (loadFlags&api.LoadForceAutohint != 0 || isLightTarget)
+	forceDefaultLight := renderer == nil && isLightTarget
+	bypassNativeTTHints := forceCanvas2DLight || forceDefaultLight
 
-	if !forceCanvas2DLight && loadFlags&api.LoadPedantic != 0 && shouldHintGlyph(loadFlags) {
+	if !bypassNativeTTHints && shouldHintGlyph(loadFlags) {
+		_ = f.ensurePrepForLoadFlags(loadFlags)
+	}
+	if !bypassNativeTTHints && loadFlags&api.LoadPedantic != 0 && shouldHintGlyph(loadFlags) {
 		if f.fpgmErr != nil {
 			return nil, fmt.Errorf("pedantic fpgm execution failed: %w", f.fpgmErr)
 		}
@@ -1922,8 +2139,8 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 	}
 
 	internalLoadFlags := loadFlags
-	if forceCanvas2DLight {
-		// Bypass native TrueType bytecode when light/auto hinting is explicitly requested.
+	if bypassNativeTTHints {
+		// Bypass native TrueType bytecode when light/auto hinting is requested.
 		internalLoadFlags |= api.LoadNoHinting
 	}
 
@@ -1931,8 +2148,7 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 	if err != nil {
 		if decodedImage != nil {
 			slot := &GlyphSlot{image: decodedImage}
-			f.glyphSlot = slot
-			return slot, nil
+			return f.finishLoadGlyphLocked(cacheKey, useCache, glyphIndex, loadFlags, slot), nil
 		}
 		return nil, err
 	}
@@ -1942,14 +2158,14 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 			result.hasMetrics = true
 		}
 	}
-	hasNativeTTHints := !forceCanvas2DLight && (result.hasBytecodeHints || len(f.fpgm) > 0 || len(f.prep) > 0)
+	hasNativeTTHints := !bypassNativeTTHints && (result.hasBytecodeHints || len(f.fpgm) > 0 || len(f.prep) > 0)
 	useCanvas2DLight := renderer != nil && renderer.Profile() == api.RenderProfileCanvas2D && shouldHintGlyph(loadFlags) && !hasNativeTTHints
 
 	slotMetrics, hasSlotMetrics := glyphSlotMetricsFromOutline(result.outline, result.realPointCount, result.metrics, result.hasMetrics, 0)
 	if !f.hasExplicitVerticalMetrics() {
 		f.applySyntheticVerticalSlotMetrics(loadFlags, &slotMetrics)
 	}
-	if !useCanvas2DLight && shouldGridFitSlotMetrics(loadFlags) {
+	if !useCanvas2DLight && !forceDefaultLight && shouldGridFitSlotMetrics(loadFlags) {
 		gridFitSlotMetricsFromOutline(result.outline, result.realPointCount, &slotMetrics)
 		if renderer != nil && renderer.SupportsSubpixelPositioning() {
 			if linearMetrics, ok := f.glyphMetricsForLoadFlags(glyphIndex, loadFlags); ok {
@@ -1964,6 +2180,22 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 		}
 	}
 	outline := stripGlyphPhantomsAndApplyOrigin(result.outline, result.realPointCount)
+	if forceDefaultLight {
+		lightMetrics, adjYScale := f.lightFontMetricsLocked(glyphIndex)
+		if err := autofit.NewLightHinter().HintWithMetrics(outline, int32(f.yPPEM), lightMetrics); err != nil {
+			return nil, err
+		}
+		slotMetrics, hasSlotMetrics = glyphSlotMetricsFromOutline(outline, realPointCount(outline), result.metrics, result.hasMetrics, 0)
+		if !f.hasExplicitVerticalMetrics() {
+			f.applySyntheticVerticalSlotMetricsWithYScale(loadFlags, &slotMetrics, adjYScale)
+		}
+		gridFitSlotMetricsFromOutline(outline, realPointCount(outline), &slotMetrics)
+		slotMetrics.HoriAdvance = roundToPixel26Dot6(slotMetrics.HoriAdvance)
+		if result.hasMetrics {
+			result.metrics.advance = slotMetrics.HoriAdvance
+			result.metrics.lsb = slotMetrics.HoriBearingX
+		}
+	}
 	req := api.RenderRequest{
 		PointCount:   realPointCount(outline),
 		Mode:         renderModeForLoadFlags(loadFlags),
@@ -2008,11 +2240,7 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 		slotMetrics:    slotMetrics,
 		hasSlotMetrics: hasSlotMetrics,
 	}
-	if result.hasMetrics && loadFlags&api.LoadNoScale == 0 {
-		f.rememberLoadedMetrics(glyphIndex, result.metrics)
-	}
-	f.glyphSlot = slot
-	return slot, nil
+	return f.finishLoadGlyphLocked(cacheKey, useCache, glyphIndex, loadFlags, slot), nil
 }
 
 func (f *Face) glyphMetricsForLoadFlags(glyphIndex int, loadFlags int) (glyphMetrics26Dot6, bool) {
@@ -2048,7 +2276,7 @@ func (f *Face) renderGlyphBitmap(outline *core.Outline, loadFlags int) (api.Bitm
 }
 
 func (f *Face) renderGlyphBitmapWithRequest(outline *core.Outline, req api.RenderRequest, renderer api.GlyphRenderer) (api.Bitmap, error) {
-	if req.LoadFlags&api.LoadRender == 0 {
+	if outline == nil || req.LoadFlags&api.LoadRender == 0 {
 		return nil, nil
 	}
 
@@ -2063,6 +2291,13 @@ func (f *Face) renderGlyphBitmapWithRequest(outline *core.Outline, req api.Rende
 	if renderOutline == nil {
 		return bitmap, nil
 	}
+	ppem := req.PPEM
+	if ppem <= 0 {
+		ppem = int32(f.yPPEM)
+	}
+	if ppem > 0 && ppem < 24 {
+		renderOutline.Flags |= outlineHighPrecision
+	}
 
 	var rast api.Rasterizer
 	if f.sys != nil {
@@ -2075,6 +2310,10 @@ func (f *Face) renderGlyphBitmapWithRequest(outline *core.Outline, req api.Rende
 		return nil, err
 	}
 	return bitmap, nil
+}
+
+func isLoadTargetLight(loadFlags int) bool {
+	return loadFlags&api.LoadTargetMask == api.LoadTargetLight
 }
 
 func renderModeForLoadFlags(loadFlags int) api.RenderMode {
@@ -2147,8 +2386,6 @@ func glyphSlotMetricsFromOutline(outline *core.Outline, realPoints int, metrics 
 		slotMetrics.HoriAdvance = metrics.advance
 	}
 	if syntheticVertAdvance != 0 {
-		slotMetrics.VertBearingX = slotMetrics.HoriBearingX - slotMetrics.HoriAdvance/2
-		slotMetrics.VertBearingY = (syntheticVertAdvance - slotMetrics.Height) / 2
 		slotMetrics.VertAdvance = syntheticVertAdvance
 		return slotMetrics, true
 	}
@@ -2200,7 +2437,7 @@ func roundToPixel26Dot6(v int32) int32 {
 	return floorToPixel26Dot6(v + 32)
 }
 
-func (f *Face) applyCFFVerticalSlotMetrics(glyphIndex int, loadFlags int, slotMetrics *api.GlyphMetrics) {
+func (f *Face) applyCFFVerticalSlotMetrics(glyphIndex int, loadFlags int, unscaledMaxY int32, slotMetrics *api.GlyphMetrics) {
 	if slotMetrics == nil {
 		return
 	}
@@ -2212,13 +2449,17 @@ func (f *Face) applyCFFVerticalSlotMetrics(glyphIndex int, loadFlags int, slotMe
 	slotMetrics.VertAdvance = f.scaleFUnitsYForLoadFlags(advanceHeight, loadFlags)
 	if f.hasVORG {
 		originY := f.vorgOriginYFUnits(glyphIndex)
-		slotMetrics.VertBearingY = f.scaleFUnitsYForLoadFlags(originY, loadFlags) - slotMetrics.HoriBearingY
+		slotMetrics.VertBearingY = f.scaleFUnitsYForLoadFlags(originY-unscaledMaxY, loadFlags)
 		return
 	}
 	slotMetrics.VertBearingY = f.scaleFUnitsYForLoadFlags(topSideBearing, loadFlags)
 }
 
 func (f *Face) applySyntheticVerticalSlotMetrics(loadFlags int, slotMetrics *api.GlyphMetrics) {
+	f.applySyntheticVerticalSlotMetricsWithYScale(loadFlags, slotMetrics, f.yScale266)
+}
+
+func (f *Face) applySyntheticVerticalSlotMetricsWithYScale(loadFlags int, slotMetrics *api.GlyphMetrics, yScale266 int32) {
 	if slotMetrics == nil {
 		return
 	}
@@ -2231,14 +2472,221 @@ func (f *Face) applySyntheticVerticalSlotMetrics(loadFlags int, slotMetrics *api
 		// FreeType's TrueType loader reverses scaled 26.6 bbox height with
 		// size->metrics.y_scale, which is 64 times the f.yScale used for
 		// fUnit-to-26.6 scaling here.
-		if yScale := f.yScale << 6; yScale != 0 {
+		if yScale266 != 0 {
+			height = ftmath.DivFix(slotMetrics.Height, yScale266)
+		} else if yScale := f.yScale << 6; yScale != 0 {
 			height = ftmath.DivFix(slotMetrics.Height, yScale)
 		}
 	}
 	topSideBearing := (advance - height) / 2
 	slotMetrics.VertBearingX = slotMetrics.HoriBearingX - slotMetrics.HoriAdvance/2
-	slotMetrics.VertBearingY = f.scaleFUnitsYForLoadFlags(topSideBearing, loadFlags)
-	slotMetrics.VertAdvance = f.scaleFUnitsYForLoadFlags(advance, loadFlags)
+	if loadFlags&api.LoadNoScale == 0 && yScale266 != 0 {
+		slotMetrics.VertBearingY = ftmath.MulFix(topSideBearing, yScale266)
+		slotMetrics.VertAdvance = ftmath.MulFix(advance, yScale266)
+	} else {
+		slotMetrics.VertBearingY = f.scaleFUnitsYForLoadFlags(topSideBearing, loadFlags)
+		slotMetrics.VertAdvance = f.scaleFUnitsYForLoadFlags(advance, loadFlags)
+	}
+}
+
+type latinBlueZoneFU struct {
+	ref       int32
+	shoot     int32
+	isTop     bool
+	isXHeight bool
+	isCap     bool
+	isAsc     bool
+	isBase    bool
+}
+
+func (f *Face) glyphBBoxFUnits(ch rune) (glyphBBox, bool) {
+	if f.cmap == nil {
+		return glyphBBox{}, false
+	}
+	gid := int(f.cmap.Lookup(ch))
+	if gid <= 0 || gid >= f.GetNumGlyphs() {
+		return glyphBBox{}, false
+	}
+	absOffset, length, err := f.readLocaRange(gid)
+	if err != nil || length < glyphHeaderSize {
+		return glyphBBox{}, false
+	}
+	var hdr [10]byte
+	if err := readExactAt(f.stream, hdr[:], absOffset); err != nil {
+		return glyphBBox{}, false
+	}
+	return glyphBBox{
+		xMin: int32(int16(binary.BigEndian.Uint16(hdr[2:4]))),
+		yMin: int32(int16(binary.BigEndian.Uint16(hdr[4:6]))),
+		xMax: int32(int16(binary.BigEndian.Uint16(hdr[6:8]))),
+		yMax: int32(int16(binary.BigEndian.Uint16(hdr[8:10]))),
+	}, true
+}
+
+func medianInt32(vals []int32) (int32, bool) {
+	if len(vals) == 0 {
+		return 0, false
+	}
+	for i := 1; i < len(vals); i++ {
+		v := vals[i]
+		j := i - 1
+		for j >= 0 && vals[j] > v {
+			vals[j+1] = vals[j]
+			j--
+		}
+		vals[j+1] = v
+	}
+	return vals[len(vals)/2], true
+}
+
+func (f *Face) ensureLatinBluesLocked() []latinBlueZoneFU {
+	if f.latinBluesReady {
+		return f.latinBlues
+	}
+	f.latinBluesReady = true
+
+	sampleY := func(chars string, useMax bool) (int32, bool) {
+		var vals []int32
+		for _, ch := range chars {
+			if bb, ok := f.glyphBBoxFUnits(ch); ok {
+				if useMax {
+					vals = append(vals, bb.yMax)
+				} else {
+					vals = append(vals, bb.yMin)
+				}
+			}
+		}
+		return medianInt32(vals)
+	}
+
+	var blues []latinBlueZoneFU
+
+	// Baseline zone (flat = 0, shoot from round bottoms).
+	baseShoot, ok := sampleY("OCGSoce", false)
+	if !ok || baseShoot > 0 {
+		baseShoot = 0
+	}
+	blues = append(blues, latinBlueZoneFU{ref: 0, shoot: baseShoot, isTop: false, isBase: true})
+
+	// Small x-height zone (flat from x, z, v, w; shoot from o, c, e, s).
+	xFlat, hasX := sampleY("xzvw", true)
+	if !hasX && f.hasBaseOS2 && f.os2.SxHeight > 0 {
+		xFlat = int32(f.os2.SxHeight)
+		hasX = true
+	}
+	if hasX && xFlat > 0 {
+		xShoot, ok := sampleY("oces", true)
+		if !ok || xShoot < xFlat {
+			xShoot = xFlat
+		}
+		blues = append(blues, latinBlueZoneFU{ref: xFlat, shoot: xShoot, isTop: true, isXHeight: true})
+	}
+
+	// Cap-height zone (flat from H, E, F, I, T, Z; shoot from O, C, G, Q, S).
+	capFlat, hasCap := sampleY("HEFITZ", true)
+	if !hasCap && f.hasBaseOS2 && f.os2.SCapHeight > 0 {
+		capFlat = int32(f.os2.SCapHeight)
+		hasCap = true
+	}
+	if hasCap && capFlat > 0 {
+		capShoot, ok := sampleY("OCGQS", true)
+		if !ok || capShoot < capFlat {
+			capShoot = capFlat
+		}
+		blues = append(blues, latinBlueZoneFU{ref: capFlat, shoot: capShoot, isTop: true, isCap: true})
+	}
+
+	// Ascender zone (b, d, h, k, l).
+	if ascFlat, ok := sampleY("bdhkl", true); ok && ascFlat > 0 {
+		blues = append(blues, latinBlueZoneFU{ref: ascFlat, shoot: ascFlat, isTop: true, isAsc: true})
+	}
+
+	// Descender zone (p, q, g, j, y).
+	if descFlat, ok := sampleY("pgjqy", false); ok && descFlat < 0 {
+		blues = append(blues, latinBlueZoneFU{ref: descFlat, shoot: descFlat, isTop: false})
+	}
+
+	f.latinBlues = blues
+	return blues
+}
+
+func mulDivRound(a, b, c int32) int32 {
+	if c == 0 {
+		return 0
+	}
+	num := int64(a) * int64(b)
+	den := int64(c)
+	if den < 0 {
+		num = -num
+		den = -den
+	}
+	if num >= 0 {
+		return int32((num + den/2) / den)
+	}
+	return -int32((-num + den/2) / den)
+}
+
+func (f *Face) lightFontMetricsLocked(glyphIndex int) (*autofit.LightFontMetrics, int32) {
+	if glyphIndex <= 0 || f.yScale266 == 0 {
+		return nil, f.yScale266
+	}
+	bluesFU := f.ensureLatinBluesLocked()
+	if len(bluesFU) == 0 {
+		return nil, f.yScale266
+	}
+
+	adjYScale := f.yScale266
+	var scaleNum, scaleDen int32
+	for _, b := range bluesFU {
+		if !b.isXHeight || b.ref <= 0 {
+			continue
+		}
+		scaledX := ftmath.MulFix(b.ref, f.yScale266)
+		fittedX := (scaledX + 48) &^ 63
+		if scaledX > 0 && fittedX > 0 && fittedX != scaledX {
+			adjYScale = mulDivRound(f.yScale266, fittedX, scaledX)
+			scaleNum = fittedX
+			scaleDen = scaledX
+		}
+		break
+	}
+
+	var capRef26, capFitted int32
+	hasCapZone := false
+	zones := make([]autofit.LightBlueZone, 0, len(bluesFU))
+	for _, b := range bluesFU {
+		ref26 := ftmath.MulFix(b.ref, adjYScale)
+		shoot26 := ftmath.MulFix(b.shoot, adjYScale)
+		var fitted int32
+		switch {
+		case b.isBase:
+			fitted = 0
+		case b.isXHeight && scaleNum > 0:
+			fitted = scaleNum
+		case b.isAsc && hasCapZone && ref26-capRef26 < 48:
+			// Ascender is within 0.75px of cap height: align with cap zone rather than jumping +1px.
+			fitted = capFitted
+		default:
+			fitted = roundToPixel26Dot6(ref26)
+		}
+		if b.isCap {
+			capRef26 = ref26
+			capFitted = fitted
+			hasCapZone = true
+		}
+		zones = append(zones, autofit.LightBlueZone{
+			Ref:    ref26,
+			Shoot:  shoot26,
+			Fitted: fitted,
+			IsTop:  b.isTop,
+		})
+	}
+
+	return &autofit.LightFontMetrics{
+		BlueZones: zones,
+		YScaleNum: scaleNum,
+		YScaleDen: scaleDen,
+	}, adjYScale
 }
 
 func outlineBounds(outline *core.Outline, realPoints int) (minX, minY, maxX, maxY int32, ok bool) {
@@ -2619,9 +3067,11 @@ func (f *Face) parseSimpleGlyphBytes(data []byte, numberOfContours int16, glyphI
 
 	if runHinting {
 		instructions := data[instrLenOff+2 : flagsOffset]
-		if err := f.runGlyphProgram(outline, instructions, loadFlags, unscaledOriginalPoints); err != nil && loadFlags&api.LoadPedantic != 0 {
+		if err := f.runGlyphProgram(outline, instructions, loadFlags, unscaledOriginalPoints, false); err != nil && loadFlags&api.LoadPedantic != 0 {
 			return glyphLoadResult{}, err
 		}
+	} else if shouldHintGlyph(loadFlags) && !useMinimalSubpixelHinting(loadFlags) && len(outline.Points) >= 4 {
+		roundOutlinePhantomPoints(outline.Points)
 	}
 
 	result := glyphLoadResult{
@@ -2753,6 +3203,12 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 		if flags&ARGS_ARE_XY_VALUES != 0 {
 			dx = f.scaleFUnitsXForLoadFlags(arg1, loadFlags)
 			dy = f.scaleFUnitsYForLoadFlags(arg2, loadFlags)
+			if flags&ROUND_XY_TO_GRID != 0 && shouldHintGlyph(loadFlags) {
+				if !useMinimalSubpixelHinting(loadFlags) {
+					dx = roundToPixel26Dot6(dx)
+				}
+				dy = roundToPixel26Dot6(dy)
+			}
 		}
 
 		subPts := subOutline.Points
@@ -2874,9 +3330,11 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 	finalOutline.Tags = append(finalOutline.Tags, 0, 0, 0, 0)
 
 	if len(instructions) > 0 && shouldHintGlyph(loadFlags) {
-		if err := f.runGlyphProgram(finalOutline, instructions, loadFlags, nil); err != nil && loadFlags&api.LoadPedantic != 0 {
+		if err := f.runGlyphProgram(finalOutline, instructions, loadFlags, nil, true); err != nil && loadFlags&api.LoadPedantic != 0 {
 			return glyphLoadResult{}, err
 		}
+	} else if shouldHintGlyph(loadFlags) && !useMinimalSubpixelHinting(loadFlags) && len(finalOutline.Points) >= 4 {
+		roundOutlinePhantomPoints(finalOutline.Points)
 	}
 
 	result := glyphLoadResult{

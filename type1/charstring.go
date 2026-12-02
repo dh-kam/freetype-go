@@ -9,8 +9,9 @@ import (
 )
 
 const (
-	maxType1OperandStack = 24
-	maxType1SubrNesting  = 10
+	maxType1OperandStack   = 24
+	maxType1MMOperandStack = 256
+	maxType1SubrNesting    = 10
 )
 
 // CharStringSEAC describes a Type 1 Standard Encoding accented character.
@@ -74,14 +75,23 @@ type CharStringSegment struct {
 	Points [3]api.Vector
 }
 
+// CharStringHintGroup records a set of active stem hints in absolute glyph
+// design coordinates (initial hints or a replacement set introduced via
+// OtherSubr 3).
+type CharStringHintGroup struct {
+	Stems []CharStringStemHint
+}
+
 // CharStringResult is the decoded result of a Type 1 charstring.
 type CharStringResult struct {
-	Outline     *core.Outline
-	SideBearing api.Vector
-	Width       api.Vector
-	SEAC        *CharStringSEAC
-	Hints       []CharStringHint
-	Segments    []CharStringSegment
+	Outline         *core.Outline
+	SideBearing     api.Vector
+	Width           api.Vector
+	SEAC            *CharStringSEAC
+	Hints           []CharStringHint
+	HintGroups      []CharStringHintGroup
+	PointHintGroups []int
+	Segments        []CharStringSegment
 }
 
 // DecryptCharString decrypts a Type 1 charstring using the standard key.
@@ -99,13 +109,35 @@ func DecryptCharString(data []byte, lenIV int) ([]byte, error) {
 	return out, nil
 }
 
+// CharStringDecodeOptions configures optional Type 1 charstring decoding state.
+type CharStringDecodeOptions struct {
+	WeightVector    []float64
+	OtherSubrsCount int
+}
+
 // DecodeCharString decodes a decrypted Type 1 charstring into an outline.
 // subrs are decrypted local Subrs indexed directly by callsubr.
 func DecodeCharString(data []byte, subrs [][]byte) (*CharStringResult, error) {
+	return DecodeCharStringWithOptions(data, subrs, CharStringDecodeOptions{})
+}
+
+// DecodeCharStringWithWeights decodes a decrypted Type 1 charstring using the
+// provided Multiple Masters weight vector for OtherSubrs 14-18 blend calls.
+func DecodeCharStringWithWeights(data []byte, subrs [][]byte, weights []float64) (*CharStringResult, error) {
+	return DecodeCharStringWithOptions(data, subrs, CharStringDecodeOptions{
+		WeightVector: weights,
+	})
+}
+
+// DecodeCharStringWithOptions decodes a decrypted Type 1 charstring with
+// explicit Multiple Masters and custom OtherSubrs options.
+func DecodeCharStringWithOptions(data []byte, subrs [][]byte, opts CharStringDecodeOptions) (*CharStringResult, error) {
 	result := &CharStringResult{Outline: &core.Outline{}}
 	ctx := &type1CharStringContext{
-		result: result,
-		subrs:  subrs,
+		result:                result,
+		subrs:                 subrs,
+		weightVector:          opts.WeightVector,
+		customOtherSubrsCount: opts.OtherSubrsCount,
 	}
 	if err := ctx.interpretTopLevel(data); err != nil {
 		return nil, err
@@ -124,16 +156,22 @@ func DecodeMetrics(data []byte, subrs [][]byte) (sideBearing, width api.Vector, 
 }
 
 type type1CharStringContext struct {
-	stack            []float64
-	x                float64
-	y                float64
-	result           *CharStringResult
-	subrs            [][]byte
-	nesting          int
-	contourOpen      bool
-	flexState        bool
-	flexPoints       []type1FlexPoint
-	otherSubrResults []float64
+	stack                  []float64
+	x                      float64
+	y                      float64
+	sbx                    float64
+	sby                    float64
+	result                 *CharStringResult
+	subrs                  [][]byte
+	weightVector           []float64
+	customOtherSubrsCount  int
+	nesting                int
+	contourOpen            bool
+	flexState              bool
+	flexPoints             []type1FlexPoint
+	otherSubrResults       []float64
+	currentHintGroup       int
+	hintReplacementPending bool
 }
 
 type type1FlexPoint struct {
@@ -430,8 +468,15 @@ func (c *type1CharStringContext) takeStack() []float64 {
 	return args
 }
 
+func (c *type1CharStringContext) maxOperandStack() int {
+	if len(c.weightVector) > 0 {
+		return maxType1MMOperandStack
+	}
+	return maxType1OperandStack
+}
+
 func (c *type1CharStringContext) pushOperand(v float64) error {
-	if len(c.stack) >= maxType1OperandStack {
+	if len(c.stack) >= c.maxOperandStack() {
 		return errors.New("type1 charstring operand stack overflow")
 	}
 	c.stack = append(c.stack, v)
@@ -466,10 +511,20 @@ func (c *type1CharStringContext) consumeTripleStem(op string, orientation CharSt
 
 func (c *type1CharStringContext) recordStemHint(kind CharStringHintKind, op string, orientation CharStringStemOrientation, operands []float64) {
 	stems := make([]CharStringStemHint, 0, len(operands)/2)
+	absStems := make([]CharStringStemHint, 0, len(operands)/2)
+	origin := c.sby
+	if orientation == CharStringStemVertical {
+		origin = c.sbx
+	}
 	for i := 0; i+1 < len(operands); i += 2 {
 		stems = append(stems, CharStringStemHint{
 			Orientation: orientation,
 			Position:    operands[i],
+			Width:       operands[i+1],
+		})
+		absStems = append(absStems, CharStringStemHint{
+			Orientation: orientation,
+			Position:    origin + operands[i],
 			Width:       operands[i+1],
 		})
 	}
@@ -479,6 +534,15 @@ func (c *type1CharStringContext) recordStemHint(kind CharStringHintKind, op stri
 		Operands: copyType1CharStringOperands(operands),
 		Stems:    stems,
 	})
+	if c.hintReplacementPending {
+		c.result.HintGroups = append(c.result.HintGroups, CharStringHintGroup{})
+		c.currentHintGroup = len(c.result.HintGroups) - 1
+		c.hintReplacementPending = false
+	} else if len(c.result.HintGroups) == 0 {
+		c.result.HintGroups = append(c.result.HintGroups, CharStringHintGroup{})
+		c.currentHintGroup = 0
+	}
+	c.result.HintGroups[c.currentHintGroup].Stems = append(c.result.HintGroups[c.currentHintGroup].Stems, absStems...)
 }
 
 func (c *type1CharStringContext) recordHint(hint CharStringHint) {
@@ -495,8 +559,16 @@ func copyType1CharStringOperands(operands []float64) []float64 {
 func (c *type1CharStringContext) setMetrics(sbx, sby, wx, wy float64) {
 	c.result.SideBearing = type1CharStringPoint(sbx, sby)
 	c.result.Width = type1CharStringPoint(wx, wy)
+	c.sbx = sbx
+	c.sby = sby
 	c.x = sbx
 	c.y = sby
+}
+
+func (c *type1CharStringContext) appendOutlinePoint(p api.Vector, tag byte) {
+	c.result.Outline.Points = append(c.result.Outline.Points, p)
+	c.result.Outline.Tags = append(c.result.Outline.Tags, tag)
+	c.result.PointHintGroups = append(c.result.PointHintGroups, c.currentHintGroup)
 }
 
 func (c *type1CharStringContext) rmoveto(dx, dy float64) {
@@ -509,8 +581,7 @@ func (c *type1CharStringContext) rmoveto(dx, dy float64) {
 	c.x += dx
 	c.y += dy
 	p := type1CharStringPoint(c.x, c.y)
-	c.result.Outline.Points = append(c.result.Outline.Points, p)
-	c.result.Outline.Tags = append(c.result.Outline.Tags, 1)
+	c.appendOutlinePoint(p, 1)
 	c.recordSegment(CharStringSegment{
 		Kind:   CharStringSegmentMove,
 		Points: [3]api.Vector{p},
@@ -525,8 +596,7 @@ func (c *type1CharStringContext) rlineto(dx, dy float64) error {
 	c.x += dx
 	c.y += dy
 	p := type1CharStringPoint(c.x, c.y)
-	c.result.Outline.Points = append(c.result.Outline.Points, p)
-	c.result.Outline.Tags = append(c.result.Outline.Tags, 1)
+	c.appendOutlinePoint(p, 1)
 	c.recordSegment(CharStringSegment{
 		Kind:   CharStringSegmentLine,
 		Points: [3]api.Vector{p},
@@ -542,20 +612,16 @@ func (c *type1CharStringContext) rrcurveto(dx1, dy1, dx2, dy2, dx3, dy3 float64)
 	x1, y1 := x0+dx1, y0+dy1
 	x2, y2 := x1+dx2, y1+dy2
 	x3, y3 := x2+dx3, y2+dy3
+	p1 := type1CharStringPoint(x1, y1)
+	p2 := type1CharStringPoint(x2, y2)
+	p3 := type1CharStringPoint(x3, y3)
 	c.recordSegment(CharStringSegment{
-		Kind: CharStringSegmentCubic,
-		Points: [3]api.Vector{
-			type1CharStringPoint(x1, y1),
-			type1CharStringPoint(x2, y2),
-			type1CharStringPoint(x3, y3),
-		},
+		Kind:   CharStringSegmentCubic,
+		Points: [3]api.Vector{p1, p2, p3},
 	})
-	c.result.Outline.Points = append(c.result.Outline.Points,
-		type1CharStringPoint(x1, y1),
-		type1CharStringPoint(x2, y2),
-		type1CharStringPoint(x3, y3),
-	)
-	c.result.Outline.Tags = append(c.result.Outline.Tags, 2, 2, 1)
+	c.appendOutlinePoint(p1, 2)
+	c.appendOutlinePoint(p2, 2)
+	c.appendOutlinePoint(p3, 1)
 	c.x = x3
 	c.y = y3
 	return nil
@@ -604,8 +670,7 @@ func (c *type1CharStringContext) callOtherSubr() error {
 		c.flexPoints = c.flexPoints[:0]
 		if !c.contourOpen {
 			p := type1CharStringPoint(c.x, c.y)
-			c.result.Outline.Points = append(c.result.Outline.Points, p)
-			c.result.Outline.Tags = append(c.result.Outline.Tags, 1)
+			c.appendOutlinePoint(p, 1)
 			c.recordSegment(CharStringSegment{
 				Kind:   CharStringSegmentMove,
 				Points: [3]api.Vector{p},
@@ -627,6 +692,7 @@ func (c *type1CharStringContext) callOtherSubr() error {
 		if argCount != 1 {
 			return errors.New("invalid operand count in change hints")
 		}
+		c.hintReplacementPending = true
 		c.otherSubrResults = append(c.otherSubrResults, args[0])
 	case 12, 13: // counter control hints
 		c.recordHint(CharStringHint{
@@ -635,8 +701,52 @@ func (c *type1CharStringContext) callOtherSubr() error {
 			Operands: copyType1CharStringOperands(args),
 		})
 		c.stack = c.stack[:0]
+	case 14: // Multiple Masters blend (1 value)
+		if err := c.evalMMBlend(1, args); err != nil {
+			return err
+		}
+	case 15: // Multiple Masters blend (2 values)
+		if err := c.evalMMBlend(2, args); err != nil {
+			return err
+		}
+	case 16: // Multiple Masters blend (3 values)
+		if err := c.evalMMBlend(3, args); err != nil {
+			return err
+		}
+	case 17: // Multiple Masters blend (4 values)
+		if err := c.evalMMBlend(4, args); err != nil {
+			return err
+		}
+	case 18: // Multiple Masters blend (6 values)
+		if err := c.evalMMBlend(6, args); err != nil {
+			return err
+		}
 	default:
+		if subrNo >= 0 && subrNo < c.customOtherSubrsCount {
+			c.otherSubrResults = append(c.otherSubrResults, args...)
+			return nil
+		}
 		return fmt.Errorf("unsupported type1 callothersubr %d", subrNo)
+	}
+	return nil
+}
+
+func (c *type1CharStringContext) evalMMBlend(blendCount int, args []float64) error {
+	numDesigns := len(c.weightVector)
+	if numDesigns == 0 {
+		return fmt.Errorf("multiple masters blend othersubr requires weight vector")
+	}
+	wantArgs := blendCount * numDesigns
+	if len(args) != wantArgs {
+		return fmt.Errorf("invalid operand count %d in blend othersubr (want %d for %d designs)", len(args), wantArgs, numDesigns)
+	}
+	for i := 0; i < blendCount; i++ {
+		val := args[i]
+		deltaOffset := blendCount + i*(numDesigns-1)
+		for j := 1; j < numDesigns; j++ {
+			val += c.weightVector[j] * args[deltaOffset+j-1]
+		}
+		c.otherSubrResults = append(c.otherSubrResults, val)
 	}
 	return nil
 }
@@ -741,8 +851,7 @@ func (c *type1CharStringContext) drawFlex() error {
 	c.y = p[0].y
 	if !c.contourOpen {
 		p0 := type1CharStringPoint(c.x, c.y)
-		c.result.Outline.Points = append(c.result.Outline.Points, p0)
-		c.result.Outline.Tags = append(c.result.Outline.Tags, 1)
+		c.appendOutlinePoint(p0, 1)
 		c.recordSegment(CharStringSegment{
 			Kind:   CharStringSegmentMove,
 			Points: [3]api.Vector{p0},
@@ -770,9 +879,27 @@ func (c *type1CharStringContext) closeContour(recordSegment bool) {
 	if !c.contourOpen || len(c.result.Outline.Points) == 0 {
 		return
 	}
-	end := len(c.result.Outline.Points) - 1
 	contours := c.result.Outline.Contours
-	if len(contours) == 0 || contours[len(contours)-1] != end {
+	first := 0
+	if len(contours) > 0 {
+		first = contours[len(contours)-1] + 1
+	}
+	// Match FreeType's ps_builder_close_contour: remove a redundant final point
+	// that coincides with the contour's starting point (provided it is on-curve
+	// and the contour has more than one point).
+	if len(c.result.Outline.Points) > first+1 {
+		last := len(c.result.Outline.Points) - 1
+		if c.result.Outline.Points[first] == c.result.Outline.Points[last] &&
+			len(c.result.Outline.Tags) > last && c.result.Outline.Tags[last] == 1 {
+			c.result.Outline.Points = c.result.Outline.Points[:last]
+			c.result.Outline.Tags = c.result.Outline.Tags[:last]
+			if len(c.result.PointHintGroups) > last {
+				c.result.PointHintGroups = c.result.PointHintGroups[:last]
+			}
+		}
+	}
+	end := len(c.result.Outline.Points) - 1
+	if end >= first && (len(contours) == 0 || contours[len(contours)-1] != end) {
 		c.result.Outline.Contours = append(c.result.Outline.Contours, end)
 	}
 	if recordSegment {

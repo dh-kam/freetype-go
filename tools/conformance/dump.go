@@ -446,16 +446,17 @@ func dumpGoGlyph(face api.Face, sel glyphSelection, loadFlags loadFlagSpec, rend
 		return record
 	}
 
+	slotBitmap := slot.GetBitmap()
 	record.Metrics = dumpGoMetrics(face, sel.GlyphIndex)
 	record.SlotMetrics = dumpGoSlotMetrics(slot)
 	record.Outline = dumpOutline(slot.GetOutline())
-	record.Bitmap = dumpBitmap(slot.GetBitmap(), includeBitmapBuffer)
+	record.Bitmap = dumpBitmap(slotBitmap, includeBitmapBuffer)
 	record.Format = goGlyphFormat(record.Outline, record.Bitmap, slot.GetImage())
-	record.RenderedFormat = goRenderedGlyphFormat(record, renderMode.Value)
-	if renderMode.Value != api.RenderModeNone && !record.Bitmap.Available {
+	if renderMode.Value != api.RenderModeNone && slotBitmap == nil {
 		record.RenderError = fmt.Sprintf("render mode %s unsupported by Go conformance dumper", renderMode.Name)
 		record.Bitmap.Error = record.RenderError
 	}
+	record.RenderedFormat = goRenderedGlyphFormat(record, renderMode.Value)
 	if image := slot.GetImage(); image != nil {
 		sum := sha256.Sum256(image.Pixels)
 		record.Image = &ImageRecord{
@@ -548,7 +549,7 @@ func goGlyphFormat(outline OutlineRecord, bitmap BitmapRecord, image *api.Image)
 }
 
 func goRenderedGlyphFormat(record GlyphRecord, renderMode api.RenderMode) string {
-	if renderMode != api.RenderModeNone && record.Bitmap.Available {
+	if renderMode != api.RenderModeNone && record.RenderError == "" && (record.Bitmap.Available || record.Outline.Available) {
 		return "bitmap"
 	}
 	return record.Format
@@ -604,13 +605,19 @@ func dumpBitmap(bitmap api.Bitmap, includeBuffer bool) BitmapRecord {
 	if bitmap == nil {
 		return BitmapRecord{Available: false, Error: "bitmap unavailable"}
 	}
+	rows := bitmap.GetRows()
+	width := bitmap.GetWidth()
+	pitch := bitmap.GetPitch()
 	buffer := bitmap.GetBuffer()
+	if rows == 0 || width == 0 || pitch == 0 || len(buffer) == 0 {
+		return BitmapRecord{Available: false, Error: "bitmap unavailable"}
+	}
 	sum := sha256.Sum256(buffer)
 	record := BitmapRecord{
 		Available:     true,
-		Rows:          bitmap.GetRows(),
-		Width:         bitmap.GetWidth(),
-		Pitch:         bitmap.GetPitch(),
+		Rows:          rows,
+		Width:         width,
+		Pitch:         pitch,
 		PixelMode:     bitmap.GetPixelMode(),
 		PixelModeName: pixelModeName(bitmap.GetPixelMode()),
 		BufferSize:    len(buffer),
