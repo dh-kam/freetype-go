@@ -522,17 +522,25 @@ func (c *CFF) VariationCoordinates() []float64 {
 
 // LoadGlyphOutlineAt loads a glyph outline at normalized variation coordinates.
 func (c *CFF) LoadGlyphOutlineAt(glyphIndex int, coords []float64) (*core.Outline, error) {
-	return c.loadGlyphOutline(glyphIndex, coords)
+	outline, _, err := c.loadGlyphOutlineWithHints(glyphIndex, coords)
+	return outline, err
+}
+
+// LoadGlyphOutlineWithHintsAt loads a glyph outline together with decoded
+// Type 2 horizontal stem hints and hintmasks.
+func (c *CFF) LoadGlyphOutlineWithHintsAt(glyphIndex int, coords []float64) (*core.Outline, GlyphHints, error) {
+	return c.loadGlyphOutlineWithHints(glyphIndex, coords)
 }
 
 func (c *CFF) LoadGlyphOutline(glyphIndex int) (*core.Outline, error) {
-	return c.loadGlyphOutline(glyphIndex, c.variationCoords)
+	outline, _, err := c.loadGlyphOutlineWithHints(glyphIndex, c.variationCoords)
+	return outline, err
 }
 
-func (c *CFF) loadGlyphOutline(glyphIndex int, variationCoords []float64) (*core.Outline, error) {
+func (c *CFF) loadGlyphOutlineWithHints(glyphIndex int, variationCoords []float64) (*core.Outline, GlyphHints, error) {
 	data, err := c.CharStringsIndex.Get(glyphIndex)
 	if err != nil {
-		return nil, err
+		return nil, GlyphHints{}, err
 	}
 
 	localSubrs := &c.LocalSubrIndex
@@ -546,11 +554,11 @@ func (c *CFF) loadGlyphOutline(glyphIndex int, variationCoords []float64) (*core
 		if c.FDSelect != nil {
 			fdIndex, err = c.FDSelect.FDIndex(glyphIndex)
 			if err != nil {
-				return nil, err
+				return nil, GlyphHints{}, err
 			}
 		}
 		if fdIndex < 0 || fdIndex >= len(c.FontDicts) {
-			return nil, fmt.Errorf("CFF2 FD index %d out of range", fdIndex)
+			return nil, GlyphHints{}, fmt.Errorf("CFF2 FD index %d out of range", fdIndex)
 		}
 		privateDict := &c.FontDicts[fdIndex].PrivateDict
 		opts.localSubrs = &privateDict.LocalSubrIndex
@@ -562,20 +570,20 @@ func (c *CFF) loadGlyphOutline(glyphIndex int, variationCoords []float64) (*core
 		if c.FDSelect != nil {
 			fdIndex, err = c.FDSelect.FDIndex(glyphIndex)
 			if err != nil {
-				return nil, err
+				return nil, GlyphHints{}, err
 			}
 		}
 		if fdIndex < 0 || fdIndex >= len(c.FontDicts) {
-			return nil, fmt.Errorf("CFF FD index %d out of range", fdIndex)
+			return nil, GlyphHints{}, fmt.Errorf("CFF FD index %d out of range", fdIndex)
 		}
 		opts.localSubrs = &c.FontDicts[fdIndex].PrivateDict.LocalSubrIndex
 	}
 
 	result, err := decodeCharString(data, opts)
 	if err != nil {
-		return nil, err
+		return nil, GlyphHints{}, err
 	}
-	return result.outline, nil
+	return result.outline, result.hints, nil
 }
 
 func parseIndex(stream api.Stream, offset int64) (*Index, int64, error) {

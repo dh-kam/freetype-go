@@ -43,6 +43,35 @@ func readAllLimited(r io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
+// readExactLimited reads up to exactSize bytes into a single pre-sized buffer
+// and verifies that no extra uncompressed bytes follow.
+func readExactLimited(r io.Reader, exactSize int64) ([]byte, error) {
+	if exactSize < 0 {
+		return nil, errDecompressedDataTooLarge
+	}
+	data := make([]byte, exactSize)
+	n, err := io.ReadFull(r, data)
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		return data[:n], nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var extra [1]byte
+	for {
+		m, err := r.Read(extra[:])
+		if m > 0 {
+			return nil, errDecompressedDataTooLarge
+		}
+		if err == io.EOF {
+			return data, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
 // NewGzipStream wraps the input stream and transparently decompresses it using gzip.
 func NewGzipStream(in api.Stream) (api.Stream, error) {
 	r, err := gzip.NewReader(streamToReader(in))

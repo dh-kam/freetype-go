@@ -1,66 +1,203 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-    <meta charset="utf-8">
-    <title>FreeType-Go WASM Demo</title>
-    <script src="wasm_exec.js"></script>
-    <style>
-        body { font-family: sans-serif; padding: 20px; }
-        #canvas { border: 1px solid #ccc; margin-top: 10px; }
-    </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FreeType-Go WASM Demo</title>
+  <meta name="description" content="Pure Go font rasterization and OpenType layout engine with interactive WebAssembly multi-line rendering and byte-level XOR browser comparison.">
+  <meta property="og:title" content="FreeType-Go WASM Demo">
+  <meta property="og:description" content="Pure Go font rasterization and OpenType layout engine with interactive WebAssembly multi-line rendering and byte-level XOR browser comparison.">
+  <link rel="stylesheet" href="styles.css">
+  <script src="wasm_exec.js"></script>
 </head>
 <body>
-    <h1>FreeType-Go WASM Demo</h1>
-    <input type="file" id="fontFile" accept=".ttf,.otf">
-    <input type="text" id="char" value="G" maxlength="1" style="width: 30px;">
-    <input type="number" id="size" value="128" style="width: 60px;">
-    <button id="renderBtn">Render</button>
-    <br>
-    <canvas id="canvas"></canvas>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <h1>FreeType-Go</h1>
+        <span class="brand-subtitle">WASM Font &amp; XOR Diff Studio</span>
+      </div>
 
-    <script>
-        const go = new Go();
-        WebAssembly.instantiateStreaming(fetch("freetype.wasm"), go.importObject).then((result) => {
-            go.run(result.instance);
-            console.log("WASM Ready");
-        });
+      <div class="topbar-right">
+        <p id="status" class="status-text" role="status" aria-live="polite">Loading WebAssembly...</p>
 
-        document.getElementById('renderBtn').onclick = async () => {
-            const fileInput = document.getElementById('fontFile');
-            if (fileInput.files.length === 0) {
-                alert("Select a font file first!");
-                return;
-            }
+        <div class="segmented" role="group" aria-label="View mode">
+          <button type="button" id="modeCompareBtn" aria-pressed="true" data-testid="mode-compare">Compare vs Browser</button>
+          <button type="button" id="modeSingleBtn" aria-pressed="false" data-testid="mode-single">WASM Only</button>
+        </div>
 
-            const char = document.getElementById('char').value;
-            const size = parseInt(document.getElementById('size').value);
-            const arrayBuffer = await fileInput.files[0].arrayBuffer();
-            const fontData = new Uint8Array(arrayBuffer);
+        <div class="segmented" role="group" aria-label="Canvas surface">
+          <button type="button" id="surfaceLightBtn" aria-pressed="true">Light</button>
+          <button type="button" id="surfaceDarkBtn" aria-pressed="false">Dark</button>
+        </div>
+      </div>
+    </header>
 
-            // Call the Go function exposed to JS
-            const result = renderGlyph(fontData, char.charCodeAt(0), size);
+    <div class="workspace-body">
+      <aside class="sidebar" aria-label="Font library">
+        <div class="dropzone-wrap">
+          <div id="dropZone" class="dropzone" data-testid="font-dropzone">
+            <input
+              type="file"
+              id="fontFile"
+              aria-label="Upload font files"
+              accept=".ttf,.otf,.ttc,.otc,.woff,.woff2"
+              multiple
+            >
+            <p class="dropzone-title">Drop font files here or browse</p>
+            <p class="dropzone-sub">TTF, OTF, WOFF, WOFF2, TTC (multiple supported)</p>
+          </div>
+        </div>
 
-            if (typeof result === 'string') {
-                alert(result);
-                return;
-            }
+        <div class="library-header">
+          <h2 class="library-title">Loaded Fonts (<span id="fontCount" class="tabular">0</span>)</h2>
+          <button type="button" id="clearFontsBtn" class="text-action" hidden>Clear all</button>
+        </div>
 
-            const canvas = document.getElementById('canvas');
-            canvas.width = result.width;
-            canvas.height = result.height;
-            const ctx = canvas.getContext('2d');
-            const imgData = ctx.createImageData(result.width, result.height);
+        <ul id="fontList" class="font-list" data-testid="font-list">
+          <li class="font-empty" id="fontEmptyState">
+            Drop one or more font files above to inspect SFNT metadata, switch between typefaces, and compare FreeType-Go WASM output against the browser engine byte by byte.
+          </li>
+        </ul>
+      </aside>
 
-            // Convert grayscale coverage to RGBA
-            for (let i = 0; i < result.pixels.length; i++) {
-                const val = result.pixels[i];
-                imgData.data[i * 4 + 0] = 0;   // R
-                imgData.data[i * 4 + 1] = 0;   // G
-                imgData.data[i * 4 + 2] = 0;   // B
-                imgData.data[i * 4 + 3] = val; // A (coverage)
-            }
-            ctx.putImageData(imgData, 0, 0);
-        };
-    </script>
+      <main class="main-content">
+        <section class="panel editor-panel" aria-label="Text specimen controls">
+          <div class="editor-top">
+            <label for="textInput" class="section-label">Text Specimen</label>
+            <div class="preset-row" role="group" aria-label="Text presets">
+              <button type="button" class="preset-btn" data-preset="glyph">Glyph</button>
+              <button type="button" class="preset-btn" data-preset="pangram" data-active="true">Pangram</button>
+              <button type="button" class="preset-btn" data-preset="paragraph">Paragraph</button>
+              <button type="button" class="preset-btn" data-preset="code">Code</button>
+              <button type="button" class="preset-btn" data-preset="fontGlyphs">Font Glyphs</button>
+            </div>
+          </div>
+
+          <textarea
+            id="textInput"
+            class="text-input"
+            data-testid="text-input"
+            rows="3"
+            spellcheck="false"
+            placeholder="Enter a single glyph, sentence, or multi-line paragraph..."
+          >The quick brown fox jumps over the lazy dog.
+Sphinx of black quartz, judge my vow. 0123456789</textarea>
+
+          <div class="controls-bar">
+            <div class="param-group">
+              <div class="field">
+                <label for="size">Size (px)</label>
+                <input type="number" id="size" value="34" min="8" max="512" step="1" class="tabular">
+              </div>
+              <div class="field">
+                <label for="lineHeight">Line Height</label>
+                <input type="number" id="lineHeight" value="1.35" min="0.8" max="3.0" step="0.05" class="tabular">
+              </div>
+              <div class="field">
+                <label for="wrapWidth">Wrap Width (px)</label>
+                <input type="number" id="wrapWidth" value="480" min="0" max="4096" step="20" class="tabular">
+              </div>
+              <div class="field">
+                <label id="renderProfileLabel">Renderer Mode</label>
+                <div class="segmented" role="group" aria-labelledby="renderProfileLabel">
+                  <button type="button" id="profileFreeTypeBtn" data-render-profile="freetype" data-testid="profile-freetype" aria-pressed="true" title="Standard FreeType pipeline (native hinting, integer pixel grid)">FreeType</button>
+                  <button type="button" id="profileCanvas2DBtn" data-render-profile="canvas2d" data-testid="profile-canvas2d" aria-pressed="false" title="Canvas2D/Skia-compatible pipeline (Y-axis light hinting, 1/4px subpixel phases)">Canvas2D</button>
+                </div>
+              </div>
+            </div>
+
+            <button id="renderBtn" type="button" class="btn-primary">Render</button>
+          </div>
+        </section>
+
+        <section id="compareGrid" class="compare-grid" data-mode="compare" aria-label="Rendered output comparison">
+          <div class="panel render-panel">
+            <div class="panel-header">
+              <h2 id="wasmPanelTitle" class="panel-title">FreeType-Go WASM · FreeType</h2>
+              <span id="wasmMeta" class="panel-meta mono tabular">Waiting for font</span>
+            </div>
+            <div class="canvas-stage" data-surface="light">
+              <canvas id="canvas" data-testid="glyph-canvas" data-rendered="false" hidden></canvas>
+              <p id="wasmPlaceholder" class="canvas-placeholder">Drop a font file in the sidebar to rasterize text with FreeType-Go WASM.</p>
+            </div>
+          </div>
+
+          <div class="panel render-panel native-panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Browser Native (Canvas 2D)</h2>
+              <span id="nativeMeta" class="panel-meta mono tabular">FontFace reference</span>
+            </div>
+            <div class="canvas-stage" data-surface="light">
+              <canvas id="nativeCanvas" data-testid="native-canvas" data-rendered="false" hidden></canvas>
+              <p id="nativePlaceholder" class="canvas-placeholder">Reference render from the browser's native font rasterizer will appear here.</p>
+            </div>
+          </div>
+        </section>
+
+        <section id="diffSection" class="panel diff-section" data-testid="diff-section" aria-label="Byte and bit XOR diff analysis">
+          <div class="panel-header">
+            <div class="diff-header-left">
+              <h2 class="panel-title">Byte &amp; Bit XOR Diff</h2>
+              <span id="diffLegend" class="diff-legend">Amber to crimson = higher byte XOR (a ^ b)</span>
+            </div>
+            <div class="segmented" role="group" aria-label="Diff visualization mode">
+              <button type="button" class="diff-mode-btn" data-diff-mode="xor" aria-pressed="true">XOR Heatmap</button>
+              <button type="button" class="diff-mode-btn" data-diff-mode="signed" aria-pressed="false">Signed Diff</button>
+              <button type="button" class="diff-mode-btn" data-diff-mode="hamming" aria-pressed="false">Bit Hamming</button>
+            </div>
+          </div>
+
+          <div class="canvas-stage" data-surface="light">
+            <canvas id="diffCanvas" data-testid="diff-canvas" data-rendered="false" hidden></canvas>
+            <p id="diffPlaceholder" class="canvas-placeholder">Load a font to inspect pixel-aligned byte XOR and Hamming bit-plane statistics.</p>
+          </div>
+
+          <div id="diffStats" class="diff-stats" data-testid="diff-stats" hidden>
+            <div class="stat-cell">
+              <div class="stat-label">Exact Byte Match</div>
+              <div id="statExactPct" class="stat-value mono tabular">—</div>
+              <div id="statExactSub" class="stat-sub mono tabular">—</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-label">XOR Bit Diff (Hamming)</div>
+              <div id="statBitPct" class="stat-value mono tabular">—</div>
+              <div id="statBitSub" class="stat-sub mono tabular">—</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-label">Ink-Region Byte Diff</div>
+              <div id="statInkBytePct" class="stat-value mono tabular">—</div>
+              <div id="statInkByteSub" class="stat-sub mono tabular">—</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-label">Ink-Region Bit Diff</div>
+              <div id="statInkBitPct" class="stat-value mono tabular">—</div>
+              <div id="statInkBitSub" class="stat-sub mono tabular">—</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-label">XOR Byte Intensity</div>
+              <div id="statXorIntensity" class="stat-value mono tabular">—</div>
+              <div id="statMaeRmse" class="stat-sub mono tabular">—</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-label">Ink IoU &amp; PSNR</div>
+              <div id="statIoU" class="stat-value mono tabular">—</div>
+              <div id="statPsnr" class="stat-sub mono tabular">—</div>
+            </div>
+          </div>
+
+          <div id="bitPlanesWrap" class="bit-planes-wrap" data-testid="bit-planes" hidden>
+            <div class="bit-planes-header">
+              <span class="bit-planes-title">Bit-Plane XOR Distribution (MSB Bit 7 &rarr; LSB Bit 0)</span>
+              <span id="bitPlanesSummary" class="bit-planes-hint mono tabular"></span>
+            </div>
+            <div id="bitPlanesGrid" class="bit-planes-grid"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script type="module" src="app.mjs"></script>
 </body>
 </html>

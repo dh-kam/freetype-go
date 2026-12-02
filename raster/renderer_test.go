@@ -1,0 +1,126 @@
+package raster
+
+import (
+	"testing"
+
+	"github.com/dh-kam/freetype-go/api"
+	"github.com/dh-kam/freetype-go/core"
+)
+
+func TestNewGlyphRendererFactoryPolymorphism(t *testing.T) {
+	ft := NewGlyphRenderer(api.RenderProfileFreeType)
+	if ft.Profile() != api.RenderProfileFreeType {
+		t.Fatalf("got profile %q, want %q", ft.Profile(), api.RenderProfileFreeType)
+	}
+	if ft.SupportsSubpixelPositioning() {
+		t.Fatalf("FreeTypeRenderer should not enable subpixel positioning")
+	}
+
+	c2d := NewGlyphRenderer(api.RenderProfileCanvas2D)
+	if c2d.Profile() != api.RenderProfileCanvas2D {
+		t.Fatalf("got profile %q, want %q", c2d.Profile(), api.RenderProfileCanvas2D)
+	}
+	if c2d.SupportsSubpixelPositioning() {
+		t.Fatalf("Canvas2DRenderer should default to integer glyph positioning (Linux Skia default)")
+	}
+	if concrete, ok := c2d.(*Canvas2DRenderer); ok {
+		concrete.SetSubpixelPositioning(true)
+		if !c2d.SupportsSubpixelPositioning() {
+			t.Fatalf("Canvas2DRenderer should report subpixel positioning after SetSubpixelPositioning(true)")
+		}
+	}
+
+	fallback := NewGlyphRenderer("unknown-profile")
+	if fallback.Profile() != api.RenderProfileFreeType {
+		t.Fatalf("unknown profile should fall back to FreeType, got %q", fallback.Profile())
+	}
+}
+
+func TestQuantizeSubpixelOffset(t *testing.T) {
+	ft := NewFreeTypeRenderer()
+	c2dDefault := NewCanvas2DRenderer()
+	c2dSubpixel := NewCanvas2DRenderer()
+	c2dSubpixel.SetSubpixelPositioning(true)
+
+	cases := []struct {
+		pos       int32
+		ftWhole   int
+		c2dWhole  int
+		c2dSubX26 int32
+	}{
+		{0, 0, 0, 0},
+		{16, 0, 0, 16},     // +0.25px
+		{32, 1, 0, 32},     // +0.50px (integer snaps to 1, 4-phase keeps 0 + 0.50)
+		{48, 1, 0, 48},     // +0.75px
+		{60, 1, 1, 0},      // +0.9375px -> rounds to 1 + 0.00
+		{2720, 43, 42, 32}, // 42.50px
+		{-32, -1, -1, 32},  // -0.50px = -1 + 0.50px
+		{-16, 0, -1, 48},   // -0.25px = -1 + 0.75px
+	}
+
+	for _, tc := range cases {
+		fw, fs := ft.QuantizeSubpixelOffset(tc.pos)
+		if fw != tc.ftWhole || fs != 0 {
+			t.Errorf("FreeType.QuantizeSubpixelOffset(%d) = (%d, %d), want (%d, 0)", tc.pos, fw, fs, tc.ftWhole)
+		}
+		dw, ds := c2dDefault.QuantizeSubpixelOffset(tc.pos)
+		if dw != tc.ftWhole || ds != 0 {
+			t.Errorf("Canvas2D(default).QuantizeSubpixelOffset(%d) = (%d, %d), want (%d, 0)", tc.pos, dw, ds, tc.ftWhole)
+		}
+		cw, cs := c2dSubpixel.QuantizeSubpixelOffset(tc.pos)
+		if cw != tc.c2dWhole || cs != tc.c2dSubX26 {
+			t.Errorf("Canvas2D(subpixel).QuantizeSubpixelOffset(%d) = (%d, %d), want (%d, %d)", tc.pos, cw, cs, tc.c2dWhole, tc.c2dSubX26)
+		}
+	}
+}
+
+func TestCanvas2DRendererSubpixelPhaseShiftsCoverageWithoutMutatingOutline(t *testing.T) {
+	// 2x4px solid vertical bar at X in [0, 128], Y in [0, 256]
+	outline := &core.Outline{
+		Points: []api.Vector{
+			{X: 0, Y: 0},
+			{X: 128, Y: 0},
+			{X: 128, Y: 256},
+			{X: 0, Y: 256},
+		},
+		Tags:     []byte{1, 1, 1, 1},
+		Contours: []int{3},
+	}
+
+	c2d := NewCanvas2DRenderer()
+	bmp0, err := c2d.RenderOutline(outline, api.RenderRequest{
+		PointCount:  4,
+		Mode:        api.RenderModeNormal,
+		LoadFlags:   api.LoadRender,
+		SubpixelX26: 0,
+	})
+	if err != nil {
+		t.Fatalf("phase 0 render failed: %v", err)
+	}
+	bmpHalf, err := c2d.RenderOutline(outline, api.RenderRequest{
+		PointCount:  4,
+		Mode:        api.RenderModeNormal,
+		LoadFlags:   api.LoadRender,
+		SubpixelX26: 32, // +0.5px shift
+	})
+	if err != nil {
+		t.Fatalf("phase 0.5 render failed: %v", err)
+	}
+
+	// Original outline coordinates must NOT be mutated by subpixel rendering.
+	if outline.Points[0].X != 0 || outline.Points[1].X != 128 {
+		t.Fatalf("RenderOutline mutated input outline: X=(%d,%d)", outline.Points[0].X, outline.Points[1].X)
+	}
+
+	// At phase 0, 2px bar fits in 2 columns (255, 255). At phase +0.5px, bar spans 3 columns (~127, 255, ~128).
+	if bmp0.GetWidth() != 2 {
+		t.Fatalf("phase 0 width = %d, want 2", bmp0.GetWidth())
+	}
+	if bmpHalf.GetWidth() != 3 {
+		t.Fatalf("phase +0.5 width = %d, want 3", bmpHalf.GetWidth())
+	}
+	row := bmpHalf.GetBuffer()[:3]
+	if row[0] < 100 || row[0] > 155 || row[1] != 255 || row[2] < 100 || row[2] > 155 {
+		t.Fatalf("unexpected half-pixel coverage row: %v", row)
+	}
+}

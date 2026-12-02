@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"sort"
 
 	"github.com/dh-kam/freetype-go/api"
@@ -13,6 +14,7 @@ import (
 
 const (
 	maxPaintDepth    = 32
+	maxPaintNodes    = 16384
 	maxCompositeMode = 27
 
 	// NoVariationIndex disables variation for COLR varIndexBase fields.
@@ -851,11 +853,24 @@ func readVarAffine2x3(s api.Stream, offset int64) (Affine2x3, uint32, error) {
 	}, binary.BigEndian.Uint32(buf[24:28]), nil
 }
 
-func readPaint(s api.Stream, baseOffset int64, paintOffset int64) (Paint, error) {
-	return readPaintAt(s, baseOffset, paintOffset, 0)
+type paintParseContext struct {
+	cache  map[int64]Paint
+	active map[int64]bool
+	nodes  int
 }
 
-func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (Paint, error) {
+func newPaintParseContext() *paintParseContext {
+	return &paintParseContext{
+		cache:  make(map[int64]Paint),
+		active: make(map[int64]bool),
+	}
+}
+
+func readPaint(s api.Stream, baseOffset int64, paintOffset int64) (Paint, error) {
+	return readPaintAt(s, baseOffset, paintOffset, 0, newPaintParseContext())
+}
+
+func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int, ctx *paintParseContext) (Paint, error) {
 	if depth > maxPaintDepth {
 		return nil, errors.New("COLR paint graph too deep")
 	}
@@ -863,6 +878,32 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 		return nil, io.ErrUnexpectedEOF
 	}
 	absOffset := baseOffset + paintOffset
+	if ctx != nil {
+		if ctx.active[absOffset] {
+			return nil, errors.New("COLR paint graph cycle detected")
+		}
+		if cached, ok := ctx.cache[absOffset]; ok {
+			return cached, nil
+		}
+		ctx.nodes++
+		if ctx.nodes > maxPaintNodes {
+			return nil, errors.New("COLR paint graph node limit exceeded")
+		}
+		ctx.active[absOffset] = true
+		defer delete(ctx.active, absOffset)
+	}
+
+	paint, err := readPaintBody(s, absOffset, depth, ctx)
+	if err != nil {
+		return nil, err
+	}
+	if ctx != nil {
+		ctx.cache[absOffset] = paint
+	}
+	return paint, nil
+}
+
+func readPaintBody(s api.Stream, absOffset int64, depth int, ctx *paintParseContext) (Paint, error) {
 	var fmtBuf [1]byte
 	if err := readAtExact(s, fmtBuf[:], absOffset); err != nil {
 		return nil, err
@@ -1017,7 +1058,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1040,7 +1081,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 		}
 		pOffset := readOffset24(buf[0:3])
 		tOffset := readOffset24(buf[3:6])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1059,7 +1100,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 		}
 		pOffset := readOffset24(buf[0:3])
 		tOffset := readOffset24(buf[3:6])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1078,7 +1119,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1093,7 +1134,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1109,7 +1150,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1124,7 +1165,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1140,7 +1181,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1157,7 +1198,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1175,7 +1216,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1189,7 +1230,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1204,7 +1245,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1220,7 +1261,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1237,7 +1278,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1251,7 +1292,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1266,7 +1307,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1282,7 +1323,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1299,7 +1340,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1314,7 +1355,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1330,7 +1371,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1347,7 +1388,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 			return nil, err
 		}
 		pOffset := readOffset24(buf[0:3])
-		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1)
+		paint, err := readPaintAt(s, absOffset, int64(pOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1368,11 +1409,11 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int) (
 		compositeMode := normalizeCompositeMode(buf[3])
 		bgOffset := readOffset24(buf[4:7])
 
-		srcPaint, err := readPaintAt(s, absOffset, int64(srcOffset), depth+1)
+		srcPaint, err := readPaintAt(s, absOffset, int64(srcOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
-		bgPaint, err := readPaintAt(s, absOffset, int64(bgOffset), depth+1)
+		bgPaint, err := readPaintAt(s, absOffset, int64(bgOffset), depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1392,7 +1433,7 @@ func normalizeCompositeMode(mode uint8) uint8 {
 	return mode
 }
 
-func parseLayerList(s api.Stream, layerListOffset uint32) ([]Paint, error) {
+func parseLayerList(s api.Stream, layerListOffset uint32, ctx *paintParseContext) ([]Paint, error) {
 	baseOffset := int64(layerListOffset)
 	numLayers, err := readUint32At(s, baseOffset)
 	if err != nil {
@@ -1401,6 +1442,9 @@ func parseLayerList(s api.Stream, layerListOffset uint32) ([]Paint, error) {
 	if !streamHasBytes(s, baseOffset+4, int64(numLayers)*4) {
 		return nil, errors.New("COLR layer list out of bounds")
 	}
+	if ctx == nil {
+		ctx = newPaintParseContext()
+	}
 
 	layers := make([]Paint, int(numLayers))
 	for i := 0; i < int(numLayers); i++ {
@@ -1408,7 +1452,7 @@ func parseLayerList(s api.Stream, layerListOffset uint32) ([]Paint, error) {
 		if err != nil {
 			return nil, err
 		}
-		paint, err := readPaint(s, baseOffset, int64(paintOffset))
+		paint, err := readPaintAt(s, baseOffset, int64(paintOffset), 0, ctx)
 		if err != nil {
 			return nil, fmt.Errorf("COLR layer list paint %d: %w", i, err)
 		}
@@ -1809,6 +1853,7 @@ func ParseCOLR(s api.Stream) (*COLR, error) {
 		colr.VarIndexMapOffset = binary.BigEndian.Uint32(v1Buf[12:16])
 		colr.ItemVariationStoreOffset = binary.BigEndian.Uint32(v1Buf[16:20])
 
+		paintCtx := newPaintParseContext()
 		if baseGlyphListOffset != 0 {
 			var numRecordsBuf [4]byte
 			if err := readAtExact(s, numRecordsBuf[:], int64(baseGlyphListOffset)); err != nil {
@@ -1827,7 +1872,7 @@ func ParseCOLR(s api.Stream) (*COLR, error) {
 				glyphID := binary.BigEndian.Uint16(recBuf[0:2])
 				paintOffset := binary.BigEndian.Uint32(recBuf[2:6])
 
-				paint, err := readPaint(s, int64(baseGlyphListOffset), int64(paintOffset))
+				paint, err := readPaintAt(s, int64(baseGlyphListOffset), int64(paintOffset), 0, paintCtx)
 				if err != nil {
 					return nil, fmt.Errorf("COLR paint for glyph %d: %w", glyphID, err)
 				}
@@ -1840,7 +1885,7 @@ func ParseCOLR(s api.Stream) (*COLR, error) {
 		}
 
 		if layerListOffset != 0 {
-			layers, err := parseLayerList(s, layerListOffset)
+			layers, err := parseLayerList(s, layerListOffset, paintCtx)
 			if err != nil {
 				return nil, err
 			}
@@ -1932,18 +1977,71 @@ func (c *COLR) EvaluateClipBox(box *ClipBox, coords []float32) *ClipBox {
 	return &out
 }
 
-func (c *COLR) EvaluatePaint(p Paint, coords []float32) (Paint, error) {
-	return c.evaluatePaint(p, coords, 0)
+type paintEvalContext struct {
+	memo        map[Paint]Paint
+	active      map[Paint]bool
+	memoGlyph   map[uint16]bool
+	activeGlyph map[uint16]bool
+	nodes       int
 }
 
-func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int) (Paint, error) {
+func newPaintEvalContext() *paintEvalContext {
+	return &paintEvalContext{
+		memo:        make(map[Paint]Paint),
+		active:      make(map[Paint]bool),
+		memoGlyph:   make(map[uint16]bool),
+		activeGlyph: make(map[uint16]bool),
+	}
+}
+
+func isComparablePaint(p Paint) bool {
+	if p == nil {
+		return false
+	}
+	t := reflect.TypeOf(p)
+	return t != nil && t.Comparable()
+}
+
+func (c *COLR) EvaluatePaint(p Paint, coords []float32) (Paint, error) {
+	return c.evaluatePaint(p, coords, 0, newPaintEvalContext())
+}
+
+func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int, ctx *paintEvalContext) (Paint, error) {
 	if p == nil {
 		return nil, nil
 	}
 	if depth > maxPaintDepth {
 		return nil, errors.New("COLR paint graph too deep")
 	}
+	comparable := ctx != nil && isComparablePaint(p)
+	if comparable {
+		if ctx.active[p] {
+			return nil, errors.New("COLR paint graph cycle detected")
+		}
+		if cached, ok := ctx.memo[p]; ok {
+			return cached, nil
+		}
+		ctx.active[p] = true
+		defer delete(ctx.active, p)
+	}
+	if ctx != nil {
+		ctx.nodes++
+		if ctx.nodes > maxPaintNodes {
+			return nil, errors.New("COLR paint graph node limit exceeded")
+		}
+	}
 
+	evaluated, err := c.evaluatePaintBody(p, coords, depth, ctx)
+	if err != nil {
+		return nil, err
+	}
+	if comparable {
+		ctx.memo[p] = evaluated
+	}
+	return evaluated, nil
+}
+
+func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *paintEvalContext) (Paint, error) {
 	switch paint := p.(type) {
 	case *PaintColrLayers:
 		out := *paint
@@ -1953,7 +2051,7 @@ func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int) (Paint, error
 				return nil, errors.New("COLR paint layer range out of bounds")
 			}
 			for _, layer := range layers {
-				if _, err := c.evaluatePaint(layer, coords, depth+1); err != nil {
+				if _, err := c.evaluatePaint(layer, coords, depth+1, ctx); err != nil {
 					return nil, err
 				}
 			}
@@ -2009,7 +2107,7 @@ func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int) (Paint, error
 			EndAngle:   c.addDeltaF2Dot14(paint.EndAngle, paint.VarIndexBase, 3, coords),
 		}, nil
 	case *PaintGlyph:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -2017,21 +2115,34 @@ func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int) (Paint, error
 	case *PaintColrGlyph:
 		out := *paint
 		if c != nil {
+			if ctx != nil {
+				if ctx.activeGlyph[paint.GlyphID] {
+					return nil, errors.New("COLR paint graph cycle detected")
+				}
+				if ctx.memoGlyph[paint.GlyphID] {
+					return &out, nil
+				}
+				ctx.activeGlyph[paint.GlyphID] = true
+				defer delete(ctx.activeGlyph, paint.GlyphID)
+			}
 			if record, ok := c.BaseGlyphV1Records[paint.GlyphID]; ok {
-				if _, err := c.evaluatePaint(record.Paint, coords, depth+1); err != nil {
+				if _, err := c.evaluatePaint(record.Paint, coords, depth+1, ctx); err != nil {
 					return nil, err
 				}
+			}
+			if ctx != nil {
+				ctx.memoGlyph[paint.GlyphID] = true
 			}
 		}
 		return &out, nil
 	case *PaintTransform:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
 		return &PaintTransform{Paint: child, Transform: paint.Transform}, nil
 	case *PaintVarTransform:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -2045,13 +2156,13 @@ func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int) (Paint, error
 		}
 		return &PaintTransform{Paint: child, Transform: transform}, nil
 	case *PaintTranslate:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
 		return &PaintTranslate{Paint: child, DX: paint.DX, DY: paint.DY}, nil
 	case *PaintVarTranslate:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -2061,13 +2172,13 @@ func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int) (Paint, error
 			DY:    c.addDeltaInt16(paint.DY, paint.VarIndexBase, 1, coords),
 		}, nil
 	case *PaintScale:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
 		return &PaintScale{Paint: child, ScaleX: paint.ScaleX, ScaleY: paint.ScaleY}, nil
 	case *PaintVarScale:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -2077,13 +2188,13 @@ func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int) (Paint, error
 			ScaleY: c.addDeltaF2Dot14(paint.ScaleY, paint.VarIndexBase, 1, coords),
 		}, nil
 	case *PaintScaleAroundCenter:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
 		return &PaintScaleAroundCenter{Paint: child, ScaleX: paint.ScaleX, ScaleY: paint.ScaleY, CenterX: paint.CenterX, CenterY: paint.CenterY}, nil
 	case *PaintVarScaleAroundCenter:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -2095,13 +2206,13 @@ func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int) (Paint, error
 			CenterY: c.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 3, coords),
 		}, nil
 	case *PaintScaleUniform:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
 		return &PaintScaleUniform{Paint: child, Scale: paint.Scale}, nil
 	case *PaintVarScaleUniform:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -2110,13 +2221,13 @@ func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int) (Paint, error
 			Scale: c.addDeltaF2Dot14(paint.Scale, paint.VarIndexBase, 0, coords),
 		}, nil
 	case *PaintScaleUniformAroundCenter:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
 		return &PaintScaleUniformAroundCenter{Paint: child, Scale: paint.Scale, CenterX: paint.CenterX, CenterY: paint.CenterY}, nil
 	case *PaintVarScaleUniformAroundCenter:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -2127,13 +2238,13 @@ func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int) (Paint, error
 			CenterY: c.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 2, coords),
 		}, nil
 	case *PaintRotate:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
 		return &PaintRotate{Paint: child, Angle: paint.Angle}, nil
 	case *PaintVarRotate:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -2142,13 +2253,13 @@ func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int) (Paint, error
 			Angle: c.addDeltaF2Dot14(paint.Angle, paint.VarIndexBase, 0, coords),
 		}, nil
 	case *PaintRotateAroundCenter:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
 		return &PaintRotateAroundCenter{Paint: child, Angle: paint.Angle, CenterX: paint.CenterX, CenterY: paint.CenterY}, nil
 	case *PaintVarRotateAroundCenter:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -2159,13 +2270,13 @@ func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int) (Paint, error
 			CenterY: c.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 2, coords),
 		}, nil
 	case *PaintSkew:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
 		return &PaintSkew{Paint: child, XSkewAngle: paint.XSkewAngle, YSkewAngle: paint.YSkewAngle}, nil
 	case *PaintVarSkew:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -2175,13 +2286,13 @@ func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int) (Paint, error
 			YSkewAngle: c.addDeltaF2Dot14(paint.YSkewAngle, paint.VarIndexBase, 1, coords),
 		}, nil
 	case *PaintSkewAroundCenter:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
 		return &PaintSkewAroundCenter{Paint: child, XSkewAngle: paint.XSkewAngle, YSkewAngle: paint.YSkewAngle, CenterX: paint.CenterX, CenterY: paint.CenterY}, nil
 	case *PaintVarSkewAroundCenter:
-		child, err := c.evaluatePaint(paint.Paint, coords, depth+1)
+		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -2193,11 +2304,11 @@ func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int) (Paint, error
 			CenterY:    c.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 3, coords),
 		}, nil
 	case *PaintComposite:
-		source, err := c.evaluatePaint(paint.SourcePaint, coords, depth+1)
+		source, err := c.evaluatePaint(paint.SourcePaint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}
-		backdrop, err := c.evaluatePaint(paint.BackdropPaint, coords, depth+1)
+		backdrop, err := c.evaluatePaint(paint.BackdropPaint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
 		}

@@ -7,10 +7,11 @@ import (
 
 // System implements api.FreetypeSystem interface.
 type System struct {
-	mathEngine   api.MathEngine
-	rasterizer   api.Rasterizer
-	hinter       api.Hinter
-	imageDecoder api.ImageDecoder
+	mathEngine    api.MathEngine
+	rasterizer    api.Rasterizer
+	hinter        api.Hinter
+	glyphRenderer api.GlyphRenderer
+	imageDecoder  api.ImageDecoder
 }
 
 // NewSystem creates and returns a new instance of FreetypeSystem.
@@ -61,4 +62,14 @@ func (s *System) SetHinter(h api.Hinter) {
 // Hinter returns the configured hinter service.
 func (s *System) Hinter() api.Hinter {
 	return s.hinter
+}
+
+// SetGlyphRenderer installs a polymorphic GlyphRenderer strategy on the system.
+func (s *System) SetGlyphRenderer(r api.GlyphRenderer) {
+	s.glyphRenderer = r
+}
+
+// GlyphRenderer returns the configured polymorphic GlyphRenderer strategy, if any.
+func (s *System) GlyphRenderer() api.GlyphRenderer {
+	return s.glyphRenderer
 }

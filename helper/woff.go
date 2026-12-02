@@ -8,10 +8,21 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"sync"
 
 	"github.com/andybalholm/brotli"
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
+)
+
+var (
+	zeroPadding      [3]byte
+	emptyBytesReader = bytes.NewReader(nil)
+	brotliReaderPool = sync.Pool{
+		New: func() any {
+			return brotli.NewReader(emptyBytesReader)
+		},
+	}
 )
 
 // woff2KnownTags maps index to standard tags
@@ -248,8 +259,6 @@ func DecodeWOFF(in api.Stream) (api.Stream, error) {
 		}
 	}
 
-	outBuf := bytes.NewBuffer(make([]byte, 0, totalSfntSize))
-
 	var entrySelector uint16
 	var maxPower2 uint16 = 1
 	for maxPower2*2 <= numTables {
@@ -258,14 +267,6 @@ func DecodeWOFF(in api.Stream) (api.Stream, error) {
 	}
 	searchRange := maxPower2 * 16
 	rangeShift := numTables*16 - searchRange
-
-	sfntHeader := make([]byte, 12)
-	binary.BigEndian.PutUint32(sfntHeader[0:4], flavor)
-	binary.BigEndian.PutUint16(sfntHeader[4:6], numTables)
-	binary.BigEndian.PutUint16(sfntHeader[6:8], searchRange)
-	binary.BigEndian.PutUint16(sfntHeader[8:10], entrySelector)
-	binary.BigEndian.PutUint16(sfntHeader[10:12], rangeShift)
-	outBuf.Write(sfntHeader)
 
 	tables := make([]woffTableEntry, numTables)
 	for i := uint16(0); i < numTables; i++ {
@@ -287,23 +288,29 @@ func DecodeWOFF(in api.Stream) (api.Stream, error) {
 	}
 
 	currentOffset := uint32(12) + uint32(numTables)*16
-	sfntDir := make([]byte, int(numTables)*16)
-	for i, t := range tables {
-		dirOff := i * 16
-		binary.BigEndian.PutUint32(sfntDir[dirOff:dirOff+4], t.tag)
-		binary.BigEndian.PutUint32(sfntDir[dirOff+4:dirOff+8], t.origChecksum)
-		binary.BigEndian.PutUint32(sfntDir[dirOff+8:dirOff+12], currentOffset)
-		binary.BigEndian.PutUint32(sfntDir[dirOff+12:dirOff+16], t.origLength)
-
+	for _, t := range tables {
 		paddedLength := (t.origLength + 3) &^ 3
 		if t.origLength > maxDecodedFontSize || paddedLength < t.origLength || uint64(currentOffset)+uint64(paddedLength) > uint64(maxDecodedFontSize) {
 			return nil, errors.New("WOFF decoded font too large")
 		}
 		currentOffset += paddedLength
 	}
-	outBuf.Write(sfntDir)
 
-	for _, t := range tables {
+	out := make([]byte, currentOffset)
+	binary.BigEndian.PutUint32(out[0:4], flavor)
+	binary.BigEndian.PutUint16(out[4:6], numTables)
+	binary.BigEndian.PutUint16(out[6:8], searchRange)
+	binary.BigEndian.PutUint16(out[8:10], entrySelector)
+	binary.BigEndian.PutUint16(out[10:12], rangeShift)
+
+	tableOffset := uint32(12) + uint32(numTables)*16
+	for i, t := range tables {
+		dirOff := 12 + i*16
+		binary.BigEndian.PutUint32(out[dirOff:dirOff+4], t.tag)
+		binary.BigEndian.PutUint32(out[dirOff+4:dirOff+8], t.origChecksum)
+		binary.BigEndian.PutUint32(out[dirOff+8:dirOff+12], tableOffset)
+		binary.BigEndian.PutUint32(out[dirOff+12:dirOff+16], t.origLength)
+
 		if uint64(t.offset)+uint64(t.compLength) > uint64(in.Size()) {
 			return nil, errors.New("invalid WOFF table offset")
 		}
@@ -311,21 +318,20 @@ func DecodeWOFF(in api.Stream) (api.Stream, error) {
 			return nil, errors.New("WOFF compressed table too large")
 		}
 
-		compData := make([]byte, t.compLength)
-		if _, err := in.ReadAt(compData, int64(t.offset)); err != nil {
-			return nil, err
-		}
-
-		var origData []byte
+		dst := out[tableOffset : tableOffset+t.origLength]
 		if t.compLength < t.origLength {
 			if t.origLength > maxDecodedFontSize {
 				return nil, errors.New("WOFF decoded font too large")
+			}
+			compData := make([]byte, t.compLength)
+			if _, err := in.ReadAt(compData, int64(t.offset)); err != nil {
+				return nil, err
 			}
 			r, err := zlib.NewReader(bytes.NewReader(compData))
 			if err != nil {
 				return nil, err
 			}
-			origData, err = readAllLimited(r, int64(t.origLength))
+			origData, err := readExactLimited(r, int64(t.origLength))
 			r.Close()
 			if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
 				return nil, err
@@ -333,19 +339,17 @@ func DecodeWOFF(in api.Stream) (api.Stream, error) {
 			if uint32(len(origData)) != t.origLength {
 				return nil, errors.New("WOFF table decompression size mismatch")
 			}
-		} else {
-			origData = compData
+			copy(dst, origData)
+		} else if t.compLength > 0 {
+			if _, err := in.ReadAt(dst, int64(t.offset)); err != nil {
+				return nil, err
+			}
 		}
 
-		outBuf.Write(origData)
-
-		padding := (4 - (t.origLength & 3)) & 3
-		if padding > 0 {
-			outBuf.Write(make([]byte, padding))
-		}
+		tableOffset += (t.origLength + 3) &^ 3
 	}
 
-	return core.NewMemoryStream(outBuf.Bytes()), nil
+	return core.NewMemoryStream(out), nil
 }
 
 func validateWOFFTableRanges(tables []woffTableEntry, tableDataStart, declaredLength uint32) ([]woffBlockRange, error) {
@@ -502,7 +506,13 @@ func validateWOFF2MetadataPrivateBlocks(in api.Stream, declaredLength uint32, co
 	}
 
 	if !hasPrivate && nextOffset != declaredLength {
-		return errors.New("invalid WOFF2 trailing data")
+		alignedNext, err := align4Checked(nextOffset)
+		if err != nil || declaredLength != alignedNext {
+			return errors.New("invalid WOFF2 trailing data")
+		}
+		if err := validatePaddingZeros(in, nextOffset, alignedNext); err != nil {
+			return errors.New("invalid WOFF2 trailing data")
+		}
 	}
 	return nil
 }
@@ -724,8 +734,11 @@ func DecodeWOFF2(in api.Stream) (api.Stream, error) {
 		return nil, err
 	}
 
-	br := brotli.NewReader(bytes.NewReader(compData))
-	uncompressedData, err := readAllLimited(br, int64(expectedUncompressedSize))
+	br := brotliReaderPool.Get().(*brotli.Reader)
+	br.Reset(bytes.NewReader(compData))
+	uncompressedData, err := readExactLimited(br, int64(expectedUncompressedSize))
+	br.Reset(emptyBytesReader)
+	brotliReaderPool.Put(br)
 	if err != nil {
 		return nil, err
 	}
@@ -774,7 +787,7 @@ func DecodeWOFF2(in api.Stream) (api.Stream, error) {
 			if uint32(len(tableData[i])) != t.origLength {
 				return nil, errors.New("WOFF2 table length mismatch")
 			}
-			reconstructed[i] = append([]byte(nil), tableData[i]...)
+			reconstructed[i] = tableData[i]
 
 		case t.tag == tagHmtx && transformVersion == woff2TransformHmtx:
 			// hmtx needs hhea/maxp plus reconstructed glyf/loca xMin data, so
@@ -785,7 +798,7 @@ func DecodeWOFF2(in api.Stream) (api.Stream, error) {
 			if uint32(len(tableData[i])) != t.origLength {
 				return nil, errors.New("WOFF2 table length mismatch")
 			}
-			reconstructed[i] = append([]byte(nil), tableData[i]...)
+			reconstructed[i] = tableData[i]
 
 		default:
 			return nil, fmt.Errorf("unsupported WOFF2 %s transform version %d", tagString(t.tag), transformVersion)
@@ -1044,39 +1057,22 @@ func buildSFNT(flavor uint32, tables []sfntOutputTable, capacityHint int) ([]byt
 	}
 
 	searchRange, entrySelector, rangeShift := sfntSearchParams(numTables)
-	outCapacity := int(currentOffset)
-	if capacityHint > outCapacity {
-		outCapacity = capacityHint
-	}
-	outBuf := bytes.NewBuffer(make([]byte, 0, outCapacity))
+	out := make([]byte, currentOffset)
+	binary.BigEndian.PutUint32(out[0:4], flavor)
+	binary.BigEndian.PutUint16(out[4:6], numTables)
+	binary.BigEndian.PutUint16(out[6:8], searchRange)
+	binary.BigEndian.PutUint16(out[8:10], entrySelector)
+	binary.BigEndian.PutUint16(out[10:12], rangeShift)
 
-	sfntHeader := make([]byte, 12)
-	binary.BigEndian.PutUint32(sfntHeader[0:4], flavor)
-	binary.BigEndian.PutUint16(sfntHeader[4:6], numTables)
-	binary.BigEndian.PutUint16(sfntHeader[6:8], searchRange)
-	binary.BigEndian.PutUint16(sfntHeader[8:10], entrySelector)
-	binary.BigEndian.PutUint16(sfntHeader[10:12], rangeShift)
-	outBuf.Write(sfntHeader)
-
-	sfntDir := make([]byte, int(numTables)*16)
 	for i, t := range tables {
-		dirOff := i * 16
-		binary.BigEndian.PutUint32(sfntDir[dirOff:dirOff+4], t.tag)
-		binary.BigEndian.PutUint32(sfntDir[dirOff+4:dirOff+8], t.checksum)
-		binary.BigEndian.PutUint32(sfntDir[dirOff+8:dirOff+12], t.offset)
-		binary.BigEndian.PutUint32(sfntDir[dirOff+12:dirOff+16], uint32(len(t.data)))
-	}
-	outBuf.Write(sfntDir)
-
-	for _, t := range tables {
-		outBuf.Write(t.data)
-		padding := int(align4(uint32(len(t.data))) - uint32(len(t.data)))
-		if padding > 0 {
-			outBuf.Write(make([]byte, padding))
-		}
+		dirOff := 12 + i*16
+		binary.BigEndian.PutUint32(out[dirOff:dirOff+4], t.tag)
+		binary.BigEndian.PutUint32(out[dirOff+4:dirOff+8], t.checksum)
+		binary.BigEndian.PutUint32(out[dirOff+8:dirOff+12], t.offset)
+		binary.BigEndian.PutUint32(out[dirOff+12:dirOff+16], uint32(len(t.data)))
+		copy(out[t.offset:t.offset+uint32(len(t.data))], t.data)
 	}
 
-	out := outBuf.Bytes()
 	if headOffset >= 0 {
 		adjustmentOffset := int(tables[headOffset].offset) + 8
 		if adjustmentOffset+4 > len(out) {
@@ -1219,7 +1215,7 @@ func buildTTC(collection *woff2Collection, tables []woff2TableEntry, reconstruct
 		out.Write(data)
 		padding := int(align4(uint32(len(data))) - uint32(len(data)))
 		if padding > 0 {
-			out.Write(make([]byte, padding))
+			out.Write(zeroPadding[:padding])
 		}
 	}
 	return out.Bytes(), nil
@@ -1238,13 +1234,16 @@ func sfntSearchParams(numTables uint16) (searchRange, entrySelector, rangeShift 
 
 func sfntChecksum(data []byte) uint32 {
 	var sum uint32
-	for i := 0; i < len(data); i += 4 {
+	n := len(data) &^ 3
+	for i := 0; i < n; i += 4 {
+		sum += binary.BigEndian.Uint32(data[i : i+4])
+	}
+	if n < len(data) {
 		var word uint32
-		for j := 0; j < 4; j++ {
-			word <<= 8
-			if i+j < len(data) {
-				word |= uint32(data[i+j])
-			}
+		shift := uint(24)
+		for i := n; i < len(data); i++ {
+			word |= uint32(data[i]) << shift
+			shift -= 8
 		}
 		sum += word
 	}

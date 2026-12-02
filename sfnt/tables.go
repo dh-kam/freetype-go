@@ -1,6 +1,7 @@
 package sfnt
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"github.com/dh-kam/freetype-go/api"
@@ -49,89 +50,42 @@ type MaxpTable struct {
 
 func parseHead(s api.Stream) (HeadTable, error) {
 	var h HeadTable
-	var err error
-
 	if s.Size() < 54 {
 		return h, errors.New("head table too short")
 	}
 
-	h.MajorVersion, err = readUint16(s, 0)
-	if err != nil {
-		return h, err
+	var buf [54]byte
+	var data []byte
+	if bs, ok := s.(bytesStream); ok {
+		if raw := bs.Bytes(); len(raw) >= 54 {
+			data = raw[:54]
+		}
 	}
-	h.MinorVersion, err = readUint16(s, 2)
-	if err != nil {
-		return h, err
-	}
-	h.FontRevision, err = readInt32(s, 4)
-	if err != nil {
-		return h, err
-	}
-	h.CheckSumAdjustment, err = readUint32(s, 8)
-	if err != nil {
-		return h, err
-	}
-	h.MagicNumber, err = readUint32(s, 12)
-	if err != nil {
-		return h, err
-	}
-	h.Flags, err = readUint16(s, 16)
-	if err != nil {
-		return h, err
-	}
-	h.UnitsPerEm, err = readUint16(s, 18)
-	if err != nil {
-		return h, err
+	if data == nil {
+		if err := readExactAt(s, buf[:], 0); err != nil {
+			return h, err
+		}
+		data = buf[:]
 	}
 
-	created, err := readUint64(s, 20)
-	if err != nil {
-		return h, err
-	}
-	h.Created = int64(created)
-
-	modified, err := readUint64(s, 28)
-	if err != nil {
-		return h, err
-	}
-	h.Modified = int64(modified)
-
-	h.XMin, err = readInt16(s, 36)
-	if err != nil {
-		return h, err
-	}
-	h.YMin, err = readInt16(s, 38)
-	if err != nil {
-		return h, err
-	}
-	h.XMax, err = readInt16(s, 40)
-	if err != nil {
-		return h, err
-	}
-	h.YMax, err = readInt16(s, 42)
-	if err != nil {
-		return h, err
-	}
-	h.MacStyle, err = readUint16(s, 44)
-	if err != nil {
-		return h, err
-	}
-	h.LowestRecPPEM, err = readUint16(s, 46)
-	if err != nil {
-		return h, err
-	}
-	h.FontDirectionHint, err = readInt16(s, 48)
-	if err != nil {
-		return h, err
-	}
-	h.IndexToLocFormat, err = readInt16(s, 50)
-	if err != nil {
-		return h, err
-	}
-	h.GlyphDataFormat, err = readInt16(s, 52)
-	if err != nil {
-		return h, err
-	}
+	h.MajorVersion = binary.BigEndian.Uint16(data[0:2])
+	h.MinorVersion = binary.BigEndian.Uint16(data[2:4])
+	h.FontRevision = int32(binary.BigEndian.Uint32(data[4:8]))
+	h.CheckSumAdjustment = binary.BigEndian.Uint32(data[8:12])
+	h.MagicNumber = binary.BigEndian.Uint32(data[12:16])
+	h.Flags = binary.BigEndian.Uint16(data[16:18])
+	h.UnitsPerEm = binary.BigEndian.Uint16(data[18:20])
+	h.Created = int64(binary.BigEndian.Uint64(data[20:28]))
+	h.Modified = int64(binary.BigEndian.Uint64(data[28:36]))
+	h.XMin = int16(binary.BigEndian.Uint16(data[36:38]))
+	h.YMin = int16(binary.BigEndian.Uint16(data[38:40]))
+	h.XMax = int16(binary.BigEndian.Uint16(data[40:42]))
+	h.YMax = int16(binary.BigEndian.Uint16(data[42:44]))
+	h.MacStyle = binary.BigEndian.Uint16(data[44:46])
+	h.LowestRecPPEM = binary.BigEndian.Uint16(data[46:48])
+	h.FontDirectionHint = int16(binary.BigEndian.Uint16(data[48:50]))
+	h.IndexToLocFormat = int16(binary.BigEndian.Uint16(data[50:52]))
+	h.GlyphDataFormat = int16(binary.BigEndian.Uint16(data[52:54]))
 
 	return h, nil
 }
@@ -154,60 +108,36 @@ type HheaTable struct {
 
 func parseHhea(s api.Stream) (HheaTable, error) {
 	var h HheaTable
-	var err error
-
 	if s.Size() < 36 {
 		return h, errors.New("hhea table too short")
 	}
 
-	h.Ascender, err = readInt16(s, 4)
-	if err != nil {
-		return h, err
+	var buf [36]byte
+	var data []byte
+	if bs, ok := s.(bytesStream); ok {
+		if raw := bs.Bytes(); len(raw) >= 36 {
+			data = raw[:36]
+		}
 	}
-	h.Descender, err = readInt16(s, 6)
-	if err != nil {
-		return h, err
+	if data == nil {
+		if err := readExactAt(s, buf[:], 0); err != nil {
+			return h, err
+		}
+		data = buf[:]
 	}
-	h.LineGap, err = readInt16(s, 8)
-	if err != nil {
-		return h, err
-	}
-	h.AdvanceWidthMax, err = readUint16(s, 10)
-	if err != nil {
-		return h, err
-	}
-	h.MinLeftSideBearing, err = readInt16(s, 12)
-	if err != nil {
-		return h, err
-	}
-	h.MinRightSideBearing, err = readInt16(s, 14)
-	if err != nil {
-		return h, err
-	}
-	h.XMaxExtent, err = readInt16(s, 16)
-	if err != nil {
-		return h, err
-	}
-	h.CaretSlopeRise, err = readInt16(s, 18)
-	if err != nil {
-		return h, err
-	}
-	h.CaretSlopeRun, err = readInt16(s, 20)
-	if err != nil {
-		return h, err
-	}
-	h.CaretOffset, err = readInt16(s, 22)
-	if err != nil {
-		return h, err
-	}
-	h.MetricDataFormat, err = readInt16(s, 32)
-	if err != nil {
-		return h, err
-	}
-	h.NumberOfHMetrics, err = readUint16(s, 34)
-	if err != nil {
-		return h, err
-	}
+
+	h.Ascender = int16(binary.BigEndian.Uint16(data[4:6]))
+	h.Descender = int16(binary.BigEndian.Uint16(data[6:8]))
+	h.LineGap = int16(binary.BigEndian.Uint16(data[8:10]))
+	h.AdvanceWidthMax = binary.BigEndian.Uint16(data[10:12])
+	h.MinLeftSideBearing = int16(binary.BigEndian.Uint16(data[12:14]))
+	h.MinRightSideBearing = int16(binary.BigEndian.Uint16(data[14:16]))
+	h.XMaxExtent = int16(binary.BigEndian.Uint16(data[16:18]))
+	h.CaretSlopeRise = int16(binary.BigEndian.Uint16(data[18:20]))
+	h.CaretSlopeRun = int16(binary.BigEndian.Uint16(data[20:22]))
+	h.CaretOffset = int16(binary.BigEndian.Uint16(data[22:24]))
+	h.MetricDataFormat = int16(binary.BigEndian.Uint16(data[32:34]))
+	h.NumberOfHMetrics = binary.BigEndian.Uint16(data[34:36])
 
 	return h, nil
 }
@@ -226,33 +156,34 @@ type HmtxTable struct {
 
 func parseHmtx(s api.Stream, numGlyphs int, numberOfHMetrics int) (HmtxTable, error) {
 	var h HmtxTable
-	var err error
 
-	if int(s.Size()) < numberOfHMetrics*4+(numGlyphs-numberOfHMetrics)*2 {
+	required := numberOfHMetrics*4 + (numGlyphs-numberOfHMetrics)*2
+	if int(s.Size()) < required {
+		return h, errors.New("hmtx table too short")
+	}
+
+	data, err := readStreamView(s)
+	if err != nil {
+		return h, err
+	}
+	if len(data) < required {
 		return h, errors.New("hmtx table too short")
 	}
 
 	h.HMetrics = make([]HMetric, numberOfHMetrics)
 	for i := 0; i < numberOfHMetrics; i++ {
-		h.HMetrics[i].AdvanceWidth, err = readUint16(s, int64(i*4))
-		if err != nil {
-			return h, err
-		}
-		h.HMetrics[i].LeftSideBearing, err = readInt16(s, int64(i*4+2))
-		if err != nil {
-			return h, err
-		}
+		off := i * 4
+		h.HMetrics[i].AdvanceWidth = binary.BigEndian.Uint16(data[off : off+2])
+		h.HMetrics[i].LeftSideBearing = int16(binary.BigEndian.Uint16(data[off+2 : off+4]))
 	}
 
 	numLSB := numGlyphs - numberOfHMetrics
 	if numLSB > 0 {
 		h.LeftSideBearings = make([]int16, numLSB)
-		offset := int64(numberOfHMetrics * 4)
+		offset := numberOfHMetrics * 4
 		for i := 0; i < numLSB; i++ {
-			h.LeftSideBearings[i], err = readInt16(s, offset+int64(i*2))
-			if err != nil {
-				return h, err
-			}
+			off := offset + i*2
+			h.LeftSideBearings[i] = int16(binary.BigEndian.Uint16(data[off : off+2]))
 		}
 	}
 

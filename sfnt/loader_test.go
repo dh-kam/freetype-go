@@ -2433,3 +2433,229 @@ func TestLoadGlyphSimple(t *testing.T) {
 		t.Errorf("point 2 mismatch: got (%d, %d)", points[2].X, points[2].Y)
 	}
 }
+
+func TestScaleCFFOutlinePreservesFractional26Dot6Coordinates(t *testing.T) {
+	face := &Face{
+		head:  HeadTable{UnitsPerEm: 1000},
+		xPPEM: 64,
+		yPPEM: 64,
+	}
+	// Fractional 26.6 coordinates: 10.5 FUnits (672) and -2.25 FUnits (-144)
+	outline := &core.Outline{
+		Points: []api.Vector{
+			{X: 10*64 + 32, Y: -(2*64 + 16)},
+			{X: 500 << 6, Y: 0},
+		},
+	}
+	face.scaleCFFOutline(outline)
+
+	// 10.5 * 64 / 1000 = 0.672px -> 43.008 in 26.6 => 43 (old truncation gave 10*64/1000 => 41)
+	if got, want := outline.Points[0].X, int32(43); got != want {
+		t.Fatalf("fractional X = %d, want %d", got, want)
+	}
+	// -2.25 * 64 / 1000 = -0.144px -> -9.216 in 26.6 => -9
+	if got, want := outline.Points[0].Y, int32(-9); got != want {
+		t.Fatalf("fractional Y = %d, want %d", got, want)
+	}
+	// Integer design unit 500 -> exact MulFix path (500 * 64 / 1000 = 32px = 2048)
+	if got, want := outline.Points[1].X, int32(2048); got != want {
+		t.Fatalf("integer design-unit X = %d, want %d", got, want)
+	}
+}
+
+func TestCFFLoadGlyphGridFitsAdvanceWhenHinted(t *testing.T) {
+	face := loadCFFSlotMetricsTestFace(t)
+	// Use a pixel size that produces a fractional scaled horizontal advance:
+	// advance=300, unitsPerEm=1000, ppem=34 => 300*34/1000 = 10.2px = 653 in 26.6 (unrounded) -> 640 (rounded)
+	if err := face.SetPixelSizes(34, 34); err != nil {
+		t.Fatalf("SetPixelSizes failed: %v", err)
+	}
+
+	unhintedSlot, err := face.LoadGlyph(1, api.LoadNoHinting)
+	if err != nil {
+		t.Fatalf("LoadGlyph(LoadNoHinting) failed: %v", err)
+	}
+	unhintedMetrics, ok := api.GetGlyphSlotMetrics(unhintedSlot)
+	if !ok {
+		t.Fatal("unhinted CFF slot metrics unavailable")
+	}
+	wantUnhinted := face.scaleFUnitsX(300)
+	if unhintedMetrics.HoriAdvance != wantUnhinted {
+		t.Fatalf("unhinted CFF HoriAdvance = %d, want %d", unhintedMetrics.HoriAdvance, wantUnhinted)
+	}
+
+	hintedSlot, err := face.LoadGlyph(1, api.LoadDefault)
+	if err != nil {
+		t.Fatalf("LoadGlyph(LoadDefault) failed: %v", err)
+	}
+	hintedMetrics, ok := api.GetGlyphSlotMetrics(hintedSlot)
+	if !ok {
+		t.Fatal("hinted CFF slot metrics unavailable")
+	}
+	wantHinted := roundToPixel26Dot6(wantUnhinted)
+	if hintedMetrics.HoriAdvance != wantHinted {
+		t.Fatalf("hinted CFF HoriAdvance = %d, want %d", hintedMetrics.HoriAdvance, wantHinted)
+	}
+	if hintedMetrics.HoriAdvance&63 != 0 {
+		t.Fatalf("hinted CFF HoriAdvance = %d is not pixel grid-fitted", hintedMetrics.HoriAdvance)
+	}
+
+	// Verify rememberLoadedMetrics stored the grid-fitted advance
+	gotAdv, _, err := face.GetGlyphMetrics(1)
+	if err != nil {
+		t.Fatalf("GetGlyphMetrics failed: %v", err)
+	}
+	if gotAdv != wantHinted {
+		t.Fatalf("remembered CFF advance = %d, want %d", gotAdv, wantHinted)
+	}
+}
+
+func TestScaleCVTUsesFreeType26Dot6Scale(t *testing.T) {
+	// For unitsPerEm=1000 at 24px:
+	//   yScale266 = FT_MulDiv(24<<6, 1<<16, 1000) = 100663
+	//   FreeType tt_size_ready_bytecode scales face->cvt (stored as 26.6 FUnits) via
+	//   FT_MulFix(raw<<6, yScale266>>6). For raw=546, that yields 838 (vs 839 with full yScale266).
+	face := &Face{
+		head: HeadTable{UnitsPerEm: 1000},
+		cvt:  []int32{546, -546, 0, 1000},
+	}
+	if err := face.SetPixelSizes(24, 24); err != nil {
+		t.Fatalf("SetPixelSizes failed: %v", err)
+	}
+	if len(face.scaledCVT) != 4 {
+		t.Fatalf("scaled CVT len = %d, want 4", len(face.scaledCVT))
+	}
+	if got, want := face.scaledCVT[0], int32(838); got != want {
+		t.Fatalf("scaled CVT[0] (546 at 24px/1000upm) = %d, want %d", got, want)
+	}
+	if got, want := face.scaledCVT[1], int32(-838); got != want {
+		t.Fatalf("scaled CVT[1] (-546 at 24px/1000upm) = %d, want %d", got, want)
+	}
+	if got := face.scaledCVT[2]; got != 0 {
+		t.Fatalf("scaled CVT[2] = %d, want 0", got)
+	}
+	if got, want := face.scaledCVT[3], int32(1535); got != want {
+		t.Fatalf("scaled CVT[3] (1000 at 24px/1000upm) = %d, want %d", got, want)
+	}
+}
+
+func TestPrepPersistsStorageAndTwilightAndHonorsInstructControl(t *testing.T) {
+	t.Run("prep_storage_persists_to_glyph_program", func(t *testing.T) {
+		// prep writes 128 (2px in 26.6) into Storage[0].
+		prep := []byte{
+			0xB1, 0x00, 0x80, // PUSHB[2]: index=0, value=128
+			0x42, // WS
+		}
+		// glyph program reads Storage[0] and shifts point 0 (x=50, y=20) along Y by that amount.
+		glyph := simpleOnePointGlyphData(50, 20, []byte{
+			0x00,       // SVTCA[y]
+			0xB0, 0x00, // point 0
+			0xB0, 0x00, // storage index 0
+			0x43, // RS -> pushes 128
+			0x38, // SHPIX -> shifts point 0 Y by +128
+		})
+		face := loadSingleGlyphProgramFaceWithPrograms(t, glyph, prep, nil)
+		slot, err := face.LoadGlyph(0, api.LoadTargetMono)
+		if err != nil {
+			t.Fatalf("LoadGlyph failed: %v", err)
+		}
+		pts := slot.GetOutline().GetPoints()
+		if len(pts) != 1 {
+			t.Fatalf("point count = %d, want 1", len(pts))
+		}
+		if got, want := pts[0].Y, int32(20<<6+128); got != want {
+			t.Fatalf("point 0 Y = %d, want %d (prep Storage[0] not persisted)", got, want)
+		}
+	})
+
+	t.Run("prep_twilight_persists_to_glyph_program", func(t *testing.T) {
+		// prep sets ZP0=0 (twilight), moves twilight point 0 to CVT[0] (100px = 6400) on Y.
+		prep := []byte{
+			0x00,       // SVTCA[y]
+			0xB0, 0x00, // zone 0 (twilight)
+			0x13,             // SZP0
+			0xB1, 0x00, 0x00, // point 0, cvt 0
+			0x3E, // MIAP[0] -> twilight[0].Y = 6400
+		}
+		// glyph program reads twilight[0].Y via GC[0] (with ZP2=0), switches ZP2=1, and shifts glyph point 0 Y by that delta.
+		glyph := simpleOnePointGlyphData(50, 20, []byte{
+			0x00,       // SVTCA[y]
+			0xB0, 0x00, // zone 0 (twilight) for GC
+			0x15,       // SZP2
+			0xB0, 0x00, // glyph point 0 (for SHPIX)
+			0xB0, 0x00, // twilight point 0 (for GC)
+			0x46,       // GC[0] -> pushes twilight[0].Y (6400)
+			0xB0, 0x01, // zone 1 (glyph) for SHPIX
+			0x15, // SZP2
+			0x38, // SHPIX -> pops dist=6400, point=0 in ZP2 (glyph zone)
+		})
+		cvt := make([]byte, 2)
+		binary.BigEndian.PutUint16(cvt, 100)
+		face := loadSingleGlyphProgramFaceWithPrograms(t, glyph, prep, cvt)
+		face.maxp.MaxTwilightPoints = 4
+		if err := face.SetPixelSizes(1000, 1000); err != nil {
+			t.Fatalf("SetPixelSizes failed: %v", err)
+		}
+		slot, err := face.LoadGlyph(0, api.LoadTargetMono)
+		if err != nil {
+			t.Fatalf("LoadGlyph failed: %v", err)
+		}
+		pts := slot.GetOutline().GetPoints()
+		if len(pts) != 1 {
+			t.Fatalf("point count = %d, want 1", len(pts))
+		}
+		if got, want := pts[0].Y, int32(20<<6+100<<6); got != want {
+			t.Fatalf("point 0 Y = %d, want %d (prep Twilight point 0 not persisted)", got, want)
+		}
+	})
+
+	t.Run("prep_instctrl_bit0_inhibits_glyph_bytecode", func(t *testing.T) {
+		// prep executes INSTCTRL(value=1, selector=1) -> bit 0 set: inhibit grid-fitting.
+		prep := []byte{
+			0xB1, 0x01, 0x01, // value=1, selector=1
+			0x8E, // INSTCTRL
+		}
+		glyph := simpleOnePointGlyphData(50, 20, []byte{
+			0x00,       // SVTCA[y]
+			0xB0, 0x00, // point 0
+			0xB0, 0x80, // +128
+			0x38, // SHPIX (must be skipped!)
+		})
+		face := loadSingleGlyphProgramFaceWithPrograms(t, glyph, prep, nil)
+		slot, err := face.LoadGlyph(0, api.LoadTargetMono)
+		if err != nil {
+			t.Fatalf("LoadGlyph failed: %v", err)
+		}
+		pts := slot.GetOutline().GetPoints()
+		if got, want := pts[0].Y, int32(20<<6); got != want {
+			t.Fatalf("point 0 Y = %d, want %d (INSTCTRL bit 0 did not inhibit glyph bytecode)", got, want)
+		}
+	})
+
+	t.Run("prep_instctrl_bit1_resets_glyph_graphics_state_to_defaults", func(t *testing.T) {
+		// prep sets SVTCA[y] AND INSTCTRL(value=2, selector=2) -> glyph programs ignore prep GS changes
+		// and start with default X-axis projection/freedom vectors.
+		prep := []byte{
+			0x00,             // SVTCA[y]
+			0xB1, 0x02, 0x02, // value=2, selector=2
+			0x8E, // INSTCTRL
+		}
+		glyph := simpleOnePointGlyphData(50, 20, []byte{
+			0xB0, 0x00, // point 0
+			0xB0, 0x40, // +64 along current freedom vector (must be default X, not prep's Y)
+			0x38, // SHPIX
+		})
+		face := loadSingleGlyphProgramFaceWithPrograms(t, glyph, prep, nil)
+		slot, err := face.LoadGlyph(0, api.LoadTargetMono)
+		if err != nil {
+			t.Fatalf("LoadGlyph failed: %v", err)
+		}
+		pts := slot.GetOutline().GetPoints()
+		if got, want := pts[0].X, int32(20<<6+64); got != want {
+			t.Fatalf("point 0 X = %d, want %d (INSTCTRL bit 1 should reset freedom vector to default X)", got, want)
+		}
+		if got, want := pts[0].Y, int32(20<<6); got != want {
+			t.Fatalf("point 0 Y = %d, want %d (INSTCTRL bit 1 should not inherit prep Y vector)", got, want)
+		}
+	})
+}

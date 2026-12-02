@@ -13,31 +13,35 @@ func MulFix(a, b int32) int32 {
 	return int32(ret >> 16)
 }
 
-// DivFix computes (a * 0x10000) / b with rounding.
+// DivFix computes (a * 0x10000) / b with rounding and overflow saturation.
 func DivFix(a, b int32) int32 {
-	if b == 0 {
-		if a >= 0 {
-			return 0x7FFFFFFF
-		}
-		return -0x7FFFFFFF
-	}
-
-	var s int32 = 1
+	s := int32(1)
+	var ua uint64
 	if a < 0 {
-		a = -a
+		ua = uint64(-int64(a))
 		s = -s
+	} else {
+		ua = uint64(a)
 	}
+
+	var ub uint64
 	if b < 0 {
-		b = -b
+		ub = uint64(-int64(b))
 		s = -s
+	} else {
+		ub = uint64(b)
 	}
 
-	q := (int64(a) << 16)
-	r := q % int64(b)
-	q = q / int64(b)
+	if ub == 0 {
+		if s < 0 {
+			return -0x7FFFFFFF
+		}
+		return 0x7FFFFFFF
+	}
 
-	if 2*r >= int64(b) {
-		q++
+	q := ((ua << 16) + (ub >> 1)) / ub
+	if q > 0x7FFFFFFF {
+		q = 0x7FFFFFFF
 	}
 
 	res := int32(q)
@@ -59,12 +63,14 @@ func Sin(angle int32) int32 {
 	return int32(math.Round(math.Sin(rad) * 65536.0))
 }
 
-// Mul26 computes (a * b + 32) / 64 for 26.6 math.
+// Mul26 computes round((a * b) / 64) for 26.6 math, matching FreeType's FT_MulDiv(a, b, 64).
 func Mul26(a, b int32) int32 {
-	return int32((int64(a)*int64(b) + 32) >> 6)
+	ret := int64(a) * int64(b)
+	ret += 32 + (ret >> 63)
+	return int32(ret >> 6)
 }
 
-// Div26 computes (a * 64) / b for 26.6 math.
+// Div26 computes (a * 64) / b truncated toward zero, matching FreeType's Ins_DIV (FT_MulDiv_No_Round).
 func Div26(a, b int32) int32 {
 	if b == 0 {
 		return 0

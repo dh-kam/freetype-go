@@ -1771,15 +1771,17 @@ func TestOriginalMeasurementsUseDualProjectionVector(t *testing.T) {
 		ctx.ZP2 = 1
 
 		ctx.Code = []byte{
-			0xB0, 0x01, 0x47, // GC[1] point 1, original along dual vector
-			0xB1, 0x00, 0x01, // p2=0, p1=1
-			0x49, // MD[0], original distance along dual vector
+			0xB0, 0x01, 0x47, // GC[1] point 1, original along dual vector -> 100
+			0xB1, 0x01, 0x00, // p2=1, p1=0
+			0x4A,             // MD[1], original distance zp0[1]-zp1[0] along dual vector -> 100
+			0xB1, 0x01, 0x00, // p2=1, p1=0
+			0x49, // MD[0], grid-fitted distance zp0[1]-zp1[0] along proj vector -> 200
 		}
 		if err := ctx.Run(); err != nil {
 			t.Fatalf("Run failed: %v", err)
 		}
-		if ctx.StackTop != 2 || ctx.Stack[0] != 100 || ctx.Stack[1] != 100 {
-			t.Fatalf("stack = %v top=%d, want [100 100]", ctx.Stack[:ctx.StackTop], ctx.StackTop)
+		if ctx.StackTop != 3 || ctx.Stack[0] != 100 || ctx.Stack[1] != 100 || ctx.Stack[2] != 200 {
+			t.Fatalf("stack = %v top=%d, want [100 100 200]", ctx.Stack[:ctx.StackTop], ctx.StackTop)
 		}
 	})
 
@@ -1798,8 +1800,8 @@ func TestOriginalMeasurementsUseDualProjectionVector(t *testing.T) {
 		ctx.ZP1 = 1
 
 		ctx.Code = []byte{
-			0xB1, 0x00, 0x01, // p2=0, p1=1
-			0x49, // MD[0], original distance along dual vector
+			0xB1, 0x01, 0x00, // p2=1, p1=0
+			0x4A, // MD[1], original distance zp0[1]-zp1[0] along dual vector
 		}
 		if err := ctx.Run(); err != nil {
 			t.Fatalf("Run failed: %v", err)
@@ -2779,5 +2781,118 @@ func TestRelationalAndLogicalOps(t *testing.T) {
 				t.Fatalf("Expected %d, got %d", tt.expected, val)
 			}
 		})
+	}
+}
+
+func TestJROTAndJROFPopOrderAndJumpOffsets(t *testing.T) {
+	sys := core.NewSystem()
+
+	t.Run("JROT_taken_pops_cond_then_offset", func(t *testing.T) {
+		ctx := NewContext(sys)
+		// Stack before JROT (bottom -> top): offset=3, cond=1
+		// JROT is at IP=3; offset=+3 lands at IP=6 (PUSHB 0x2A), skipping PUSHB 0x0B.
+		ctx.Code = []byte{
+			0xB1, 0x03, 0x01, // PUSHB[2]: offset=3, cond=1 (top)
+			0x78,       // JROT -> IP += 3 -> IP=6
+			0xB0, 0x0B, // skipped (IP 4..5)
+			0xB0, 0x2A, // landed (IP 6..7)
+		}
+		if err := ctx.Run(); err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if ctx.StackTop != 1 || ctx.Stack[0] != 0x2A {
+			t.Fatalf("JROT taken stack = %v (top=%d), want [42]", ctx.Stack[:ctx.StackTop], ctx.StackTop)
+		}
+	})
+
+	t.Run("JROT_not_taken", func(t *testing.T) {
+		ctx := NewContext(sys)
+		ctx.Code = []byte{
+			0xB1, 0x03, 0x00, // PUSHB[2]: offset=3, cond=0 (top)
+			0x78,       // JROT (not taken)
+			0xB0, 0x0B, // executed
+		}
+		if err := ctx.Run(); err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if ctx.StackTop != 1 || ctx.Stack[0] != 0x0B {
+			t.Fatalf("JROT not-taken stack = %v (top=%d), want [11]", ctx.Stack[:ctx.StackTop], ctx.StackTop)
+		}
+	})
+
+	t.Run("JROF_taken_pops_cond_then_offset", func(t *testing.T) {
+		ctx := NewContext(sys)
+		ctx.Code = []byte{
+			0xB1, 0x03, 0x00, // PUSHB[2]: offset=3, cond=0 (top)
+			0x79,       // JROF -> IP += 3 -> IP=6
+			0xB0, 0x0B, // skipped
+			0xB0, 0x33, // landed
+		}
+		if err := ctx.Run(); err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if ctx.StackTop != 1 || ctx.Stack[0] != 0x33 {
+			t.Fatalf("JROF taken stack = %v (top=%d), want [51]", ctx.Stack[:ctx.StackTop], ctx.StackTop)
+		}
+	})
+
+	t.Run("JROT_backward_loop", func(t *testing.T) {
+		ctx := NewContext(sys)
+		// Decrement counter from 3 to 0 using JROT with negative offset.
+		// IP 0..1: PUSHB 3
+		// IP 2..3: PUSHB 1
+		// IP 4:    SUB        (counter -= 1)
+		// IP 5:    DUP        (keep counter, test copy)
+		// IP 6..8: PUSHW -7   (offset from IP=10 back to IP=3? Wait: JROT at IP=10, IP=10+(-8)=2)
+		// IP 9:    SWAP       (stack: offset=-8, cond=counter)
+		// IP 10:   JROT
+		ctx.Code = []byte{
+			0xB0, 0x03, // IP 0..1: counter = 3
+			0xB0, 0x01, // IP 2..3: push 1
+			0x61,             // IP 4: SUB -> counter - 1
+			0x20,             // IP 5: DUP
+			0xB8, 0xFF, 0xF8, // IP 6..8: PUSHW -8 (offset from IP=10 -> IP=2)
+			0x23, // IP 9: SWAP -> stack: [counter, -8, counter]
+			0x78, // IP 10: JROT
+		}
+		if err := ctx.Run(); err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if ctx.StackTop != 1 || ctx.Stack[0] != 0 {
+			t.Fatalf("JROT backward loop stack = %v (top=%d), want [0]", ctx.Stack[:ctx.StackTop], ctx.StackTop)
+		}
+	})
+}
+
+func TestMDOpcodeGridFittedAndOriginalDistance(t *testing.T) {
+	sys := core.NewSystem()
+	ctx := NewContext(sys)
+	ctx.Zones[1].Points = []api.Vector{{X: 100, Y: 0}, {X: 260, Y: 0}}
+	ctx.Zones[1].OriginalPoints = []api.Vector{{X: 110, Y: 0}, {X: 210, Y: 0}}
+	ctx.Zones[1].TouchedX = make([]bool, 2)
+	ctx.Zones[1].TouchedY = make([]bool, 2)
+	ctx.ZP0 = 1
+	ctx.ZP1 = 1
+
+	// TrueType spec: MD pops p1 then p2 and computes zp0[p2] - zp1[p1].
+	// MD[0] (0x49) = grid-fitted distance; MD[1] (0x4A) = original outline distance.
+	ctx.Code = []byte{
+		0x01,             // SVTCA[x]
+		0xB1, 0x01, 0x00, // PUSHB p2=1, p1=0
+		0x49,             // MD[0] grid-fitted: cur[1] - cur[0] = 260 - 100 = 160
+		0xB1, 0x01, 0x00, // PUSHB p2=1, p1=0
+		0x4A, // MD[1] original: org[1] - org[0] = 210 - 110 = 100
+	}
+	if err := ctx.Run(); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if ctx.StackTop != 2 {
+		t.Fatalf("MD stack top = %d, want 2", ctx.StackTop)
+	}
+	if ctx.Stack[0] != 160 {
+		t.Fatalf("MD[0] (0x49) grid-fitted distance = %d, want 160", ctx.Stack[0])
+	}
+	if ctx.Stack[1] != 100 {
+		t.Fatalf("MD[1] (0x4A) original distance = %d, want 100", ctx.Stack[1])
 	}
 }

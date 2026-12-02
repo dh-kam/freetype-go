@@ -6,12 +6,15 @@ import (
 	"io"
 	"math"
 	"strings"
+	"sync"
 
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
 	ftmath "github.com/dh-kam/freetype-go/math"
 	"github.com/dh-kam/freetype-go/raster"
 )
+
+const maxType1StreamBytes = 64 << 20
 
 // loader implements api.Driver for standalone Type 1 PFA/PFB fonts.
 type loader struct {
@@ -25,6 +28,7 @@ func NewLoader(sys api.FreetypeSystem) api.Driver {
 
 // Face adapts a parsed Type 1 font to the common api.Face interface.
 type Face struct {
+	mu         sync.Mutex
 	font       *Font
 	sys        api.FreetypeSystem
 	glyphSlot  *GlyphSlot
@@ -117,6 +121,8 @@ func (f *Face) SetAFM(afm *AFM) {
 	if f == nil {
 		return
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.afm = afm
 }
 
@@ -125,6 +131,8 @@ func (f *Face) SetPFM(pfm *PFM) {
 	if f == nil {
 		return
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.pfm = pfm
 }
 
@@ -136,16 +144,21 @@ func (f *Face) SetCompanionMetrics(metrics *CompanionMetrics) {
 	if f == nil {
 		return
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if metrics == nil {
-		f.SetAFM(nil)
-		f.SetPFM(nil)
+		f.afm = nil
+		f.pfm = nil
 		return
 	}
-	f.SetAFM(metrics.AFM)
-	f.SetPFM(metrics.PFM)
+	f.afm = metrics.AFM
+	f.pfm = metrics.PFM
 }
 
 func (f *Face) SetPixelSizes(width, height int) error {
+	if f == nil {
+		return errors.New("nil Type 1 face")
+	}
 	if width < 0 || height < 0 {
 		return errors.New("invalid Type 1 pixel size")
 	}
@@ -155,9 +168,11 @@ func (f *Face) SetPixelSizes(width, height int) error {
 	if height == 0 {
 		height = width
 	}
-	if width == 0 || height == 0 {
+	if width == 0 || height == 0 || width > 1<<25 || height > 1<<25 {
 		return errors.New("invalid Type 1 pixel size")
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.xPPEM = width
 	f.yPPEM = height
 	f.updateScales()
@@ -168,6 +183,9 @@ func (f *Face) LoadGlyph(glyphIndex int, loadFlags int) (api.GlyphSlot, error) {
 	if f == nil || f.font == nil {
 		return nil, errors.New("nil Type 1 face")
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	name, err := f.glyphName(glyphIndex)
 	if err != nil {
 		return nil, err
@@ -215,6 +233,8 @@ func (f *Face) GetGlyphSlot() api.GlyphSlot {
 	if f == nil {
 		return nil
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.glyphSlot
 }
 
@@ -256,6 +276,12 @@ func (f *Face) GetGlyphMetrics(glyphIndex int) (advance int32, lsb int32, err er
 	if f == nil || f.font == nil {
 		return 0, 0, errors.New("nil Type 1 face")
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.getGlyphMetricsLocked(glyphIndex)
+}
+
+func (f *Face) getGlyphMetricsLocked(glyphIndex int) (advance int32, lsb int32, err error) {
 	name, err := f.glyphName(glyphIndex)
 	if err != nil {
 		return 0, 0, err
@@ -269,6 +295,10 @@ func (f *Face) GetGlyphMetrics(glyphIndex int) (advance int32, lsb int32, err er
 }
 
 func (f *Face) Shape(text string) ([]int, []api.Vector) {
+	if f != nil {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+	}
 	glyphs := make([]int, 0, len(text))
 	positions := make([]api.Vector, 0, len(text))
 	glyphNames := make([]string, 0, len(text))
@@ -282,10 +312,15 @@ func (f *Face) Shape(text string) ([]int, []api.Vector) {
 			}
 		}
 		glyphNames = append(glyphNames, name)
-		advance, _, _ := f.GetGlyphMetrics(gid)
+		var advance int32
+		if f != nil && f.font != nil {
+			advance, _, _ = f.getGlyphMetricsLocked(gid)
+		}
 		positions = append(positions, api.Vector{X: advance})
 	}
-	f.applyCompanionKerning(glyphNames, positions)
+	if f != nil {
+		f.applyCompanionKerning(glyphNames, positions)
+	}
 	return glyphs, positions
 }
 
@@ -634,7 +669,10 @@ func readType1Stream(stream api.Stream) ([]byte, error) {
 	if size < 0 {
 		return nil, errors.New("invalid Type 1 stream size")
 	}
-	data := make([]byte, size)
+	if size > maxType1StreamBytes {
+		return nil, fmt.Errorf("Type 1 stream size %d exceeds maximum %d", size, maxType1StreamBytes)
+	}
+	data := make([]byte, int(size))
 	n, err := stream.ReadAt(data, 0)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err

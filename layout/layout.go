@@ -3,6 +3,7 @@ package layout
 import (
 	"encoding/binary"
 	"fmt"
+	"unicode"
 )
 
 func hasBytesAt(data []byte, offset int, size int) bool {
@@ -16,15 +17,21 @@ func hasTableBytes(data []byte, offset uint16, size int) bool {
 	return hasBytesAt(data, int(offset), size)
 }
 
-func resolveTableOffset(base, rel uint16) (int, bool) {
-	offset := int(base) + int(rel)
-	if offset > 0xffff {
+func resolveOffset(base int, rel uint16) (int, bool) {
+	if base < 0 {
 		return 0, false
 	}
-	return offset, true
+	maxInt := int(^uint(0) >> 1)
+	if int(rel) > maxInt-base {
+		return 0, false
+	}
+	return base + int(rel), true
 }
 
-func resolveTableOffset32(base uint16, rel uint32) (int, bool) {
+func resolveOffset32(base int, rel uint32) (int, bool) {
+	if base < 0 {
+		return 0, false
+	}
 	offset := uint64(base) + uint64(rel)
 	maxInt := uint64(^uint(0) >> 1)
 	if offset > maxInt {
@@ -46,25 +53,43 @@ type ScriptList struct {
 
 type ScriptRecord struct {
 	Tag    uint32
-	Offset uint16
+	Offset int
 }
 
 func (sl *ScriptList) selectFeatureIndices(data []byte, scriptTag, languageTag uint32, featureCount int) ([]int, bool) {
-	if sl == nil || len(sl.Scripts) == 0 || featureCount <= 0 {
+	req, indices, ok := sl.selectFeatureIndicesWithRequired(data, scriptTag, languageTag, featureCount)
+	if !ok {
 		return nil, false
+	}
+	if req < 0 {
+		return indices, true
+	}
+	combined := make([]int, 0, len(indices)+1)
+	combined = append(combined, req)
+	for _, idx := range indices {
+		if idx != req {
+			combined = append(combined, idx)
+		}
+	}
+	return combined, true
+}
+
+func (sl *ScriptList) selectFeatureIndicesWithRequired(data []byte, scriptTag, languageTag uint32, featureCount int) (int, []int, bool) {
+	if sl == nil || len(sl.Scripts) == 0 || featureCount <= 0 {
+		return -1, nil, false
 	}
 
 	script, ok := sl.selectScript(scriptTag)
 	if !ok {
-		return nil, false
+		return -1, nil, false
 	}
 
 	langSysOffset, ok := selectLangSysOffset(data, script.Offset, languageTag)
 	if !ok {
-		return nil, false
+		return -1, nil, false
 	}
 
-	return parseLangSysFeatureIndices(data, langSysOffset, featureCount)
+	return parseLangSysFeatureIndicesWithRequired(data, langSysOffset, featureCount)
 }
 
 func (sl *ScriptList) selectScript(scriptTag uint32) (ScriptRecord, bool) {
@@ -90,14 +115,14 @@ func (sl *ScriptList) selectScript(scriptTag uint32) (ScriptRecord, bool) {
 	return ScriptRecord{}, false
 }
 
-func selectLangSysOffset(data []byte, scriptOffset uint16, languageTag uint32) (uint16, bool) {
-	if !hasTableBytes(data, scriptOffset, 4) {
+func selectLangSysOffset(data []byte, scriptOffset int, languageTag uint32) (int, bool) {
+	if !hasBytesAt(data, scriptOffset, 4) {
 		return 0, false
 	}
 	d := data[scriptOffset:]
 	defaultLangSysOffset := binary.BigEndian.Uint16(d[0:2])
 	langSysCount := binary.BigEndian.Uint16(d[2:4])
-	if !hasTableBytes(data, scriptOffset, 4+int(langSysCount)*6) {
+	if !hasBytesAt(data, scriptOffset, 4+int(langSysCount)*6) {
 		return 0, false
 	}
 
@@ -123,43 +148,40 @@ func selectLangSysOffset(data []byte, scriptOffset uint16, languageTag uint32) (
 	return 0, false
 }
 
-func resolveLangSysOffset(scriptOffset, rel uint16) (uint16, bool) {
-	offset, ok := resolveTableOffset(scriptOffset, rel)
-	if !ok {
-		return 0, false
-	}
-	return uint16(offset), true
+func resolveLangSysOffset(scriptOffset int, rel uint16) (int, bool) {
+	return resolveOffset(scriptOffset, rel)
 }
 
-func parseLangSysFeatureIndices(data []byte, langSysOffset uint16, featureCount int) ([]int, bool) {
-	if !hasTableBytes(data, langSysOffset, 6) {
-		return nil, false
+func parseLangSysFeatureIndicesWithRequired(data []byte, langSysOffset int, featureCount int) (int, []int, bool) {
+	if !hasBytesAt(data, langSysOffset, 6) {
+		return -1, nil, false
 	}
 	d := data[langSysOffset:]
 	requiredFeatureIndex := binary.BigEndian.Uint16(d[2:4])
 	featureIndexCount := binary.BigEndian.Uint16(d[4:6])
-	if !hasTableBytes(data, langSysOffset, 6+int(featureIndexCount)*2) {
-		return nil, false
+	if !hasBytesAt(data, langSysOffset, 6+int(featureIndexCount)*2) {
+		return -1, nil, false
+	}
+
+	req := -1
+	if requiredFeatureIndex != noRequiredFeature {
+		r := int(requiredFeatureIndex)
+		if r >= 0 && r < featureCount {
+			req = r
+		}
 	}
 
 	seen := make(map[int]bool)
 	var indices []int
-	add := func(index uint16) {
-		i := int(index)
-		if i >= 0 && i < featureCount && !seen[i] {
-			indices = append(indices, i)
-			seen[i] = true
+	for i := 0; i < int(featureIndexCount); i++ {
+		idx := int(binary.BigEndian.Uint16(d[6+i*2 : 8+i*2]))
+		if idx >= 0 && idx < featureCount && !seen[idx] {
+			indices = append(indices, idx)
+			seen[idx] = true
 		}
 	}
 
-	if requiredFeatureIndex != noRequiredFeature {
-		add(requiredFeatureIndex)
-	}
-	for i := 0; i < int(featureIndexCount); i++ {
-		add(binary.BigEndian.Uint16(d[6+i*2 : 8+i*2]))
-	}
-
-	return indices, true
+	return req, indices, true
 }
 
 // FeatureList represents the FeatureList table in GSUB/GPOS.
@@ -169,7 +191,7 @@ type FeatureList struct {
 
 type FeatureRecord struct {
 	Tag    uint32
-	Offset uint16
+	Offset int
 }
 
 // LookupList represents the LookupList table in GSUB/GPOS.
@@ -180,12 +202,30 @@ type LookupList struct {
 type LookupTable struct {
 	Type             uint16
 	Flag             uint16
-	SubtableOffsets  []uint16 // Absolute offsets from table start
+	SubtableOffsets  []uint16 // Absolute offsets from table start (when <= 0xffff)
+	subtableOffsets  []int
 	MarkFilteringSet uint16
 }
 
-func parseExtensionLookup(data []byte, offset uint16, parentFlag uint16, parentMarkFilteringSet uint16, disallowedType uint16) (*LookupTable, bool) {
-	if !hasTableBytes(data, offset, 8) {
+func (lt *LookupTable) getSubtableOffsets() []int {
+	if lt == nil {
+		return nil
+	}
+	if len(lt.subtableOffsets) > 0 {
+		return lt.subtableOffsets
+	}
+	if len(lt.SubtableOffsets) == 0 {
+		return nil
+	}
+	offs := make([]int, len(lt.SubtableOffsets))
+	for i, off := range lt.SubtableOffsets {
+		offs[i] = int(off)
+	}
+	return offs
+}
+
+func parseExtensionLookup(data []byte, offset int, parentFlag uint16, parentMarkFilteringSet uint16, disallowedType uint16) (*LookupTable, bool) {
+	if !hasBytesAt(data, offset, 8) {
 		return nil, false
 	}
 	d := data[offset:]
@@ -200,17 +240,21 @@ func parseExtensionLookup(data []byte, offset uint16, parentFlag uint16, parentM
 	}
 
 	extensionOffset := binary.BigEndian.Uint32(d[4:8])
-	subtableOffset, ok := resolveTableOffset32(offset, extensionOffset)
-	if !ok || subtableOffset > 0xffff || !hasBytesAt(data, subtableOffset, 2) {
+	subtableOffset, ok := resolveOffset32(offset, extensionOffset)
+	if !ok || !hasBytesAt(data, subtableOffset, 2) {
 		return nil, false
 	}
 
-	return &LookupTable{
+	lt := &LookupTable{
 		Type:             lookupType,
 		Flag:             parentFlag,
-		SubtableOffsets:  []uint16{uint16(subtableOffset)},
+		subtableOffsets:  []int{subtableOffset},
 		MarkFilteringSet: parentMarkFilteringSet,
-	}, true
+	}
+	if subtableOffset <= 0xffff {
+		lt.SubtableOffsets = []uint16{uint16(subtableOffset)}
+	}
+	return lt, true
 }
 
 type CoverageTable interface {
@@ -297,7 +341,7 @@ func ParseScriptList(data []byte, offset uint16) (*ScriptList, error) {
 	scripts := make([]ScriptRecord, int(count))
 	for i := 0; i < int(count); i++ {
 		scripts[i].Tag = binary.BigEndian.Uint32(d[2+i*6 : 6+i*6])
-		scripts[i].Offset = uint16(int(offset) + int(binary.BigEndian.Uint16(d[6+i*6:8+i*6])))
+		scripts[i].Offset = int(offset) + int(binary.BigEndian.Uint16(d[6+i*6:8+i*6]))
 	}
 	return &ScriptList{Scripts: scripts}, nil
 }
@@ -314,7 +358,7 @@ func ParseFeatureList(data []byte, offset uint16) (*FeatureList, error) {
 	features := make([]FeatureRecord, int(count))
 	for i := 0; i < int(count); i++ {
 		features[i].Tag = binary.BigEndian.Uint32(d[2+i*6 : 6+i*6])
-		features[i].Offset = uint16(int(offset) + int(binary.BigEndian.Uint16(d[6+i*6:8+i*6])))
+		features[i].Offset = int(offset) + int(binary.BigEndian.Uint16(d[6+i*6:8+i*6]))
 	}
 	return &FeatureList{Features: features}, nil
 }
@@ -334,18 +378,155 @@ func defaultFeatureIndices(scriptList *ScriptList, featureList *FeatureList, dat
 	return indices
 }
 
+// OpenType standard default-on horizontal GSUB feature tags.
+// Excludes vertical ('vert', 'vrt2'), optional alternates ('aalt', 'dlig', 'hist', 'ruby'),
+// and width transforms ('fwid', 'hwid', 'pwid') unless explicitly requested.
+func isDefaultGSUBFeatureTag(tag uint32) bool {
+	switch tag {
+	case 0x63636d70, // "ccmp"
+		0x6c6f636c, // "locl"
+		0x726c6967, // "rlig"
+		0x6c696761, // "liga"
+		0x636c6967, // "clig"
+		0x63616c74, // "calt"
+		0x72636c74: // "rclt"
+		return true
+	default:
+		return false
+	}
+}
+
+// OpenType standard default-on horizontal GPOS feature tags.
+// Excludes vertical positioning ('vert', 'vhal', 'vkrn', 'vpal') and
+// optional CJK proportional/half-width spacing ('halt', 'palt') unless explicitly requested.
+func isDefaultGPOSFeatureTag(tag uint32) bool {
+	switch tag {
+	case 0x6b65726e, // "kern"
+		0x6d61726b, // "mark"
+		0x6d6b6d6b, // "mkmk"
+		0x63757273, // "curs"
+		0x64697374, // "dist"
+		0x6162766d, // "abvm"
+		0x626c776d: // "blwm"
+		return true
+	default:
+		return false
+	}
+}
+
+// DetectOpenTypeScriptTag inspects text and returns the 4-byte OpenType script
+// tag corresponding to the first non-common, non-inherited Unicode script rune.
+// Returns 0 when no explicit script is detected (callers then fall back to DFLT).
+func DetectOpenTypeScriptTag(text string) uint32 {
+	for _, r := range text {
+		switch {
+		case unicode.Is(unicode.Latin, r):
+			return 0x6c61746e // "latn"
+		case unicode.Is(unicode.Cyrillic, r):
+			return 0x6379726c // "cyrl"
+		case unicode.Is(unicode.Greek, r):
+			return 0x6772656b // "grek"
+		case unicode.Is(unicode.Arabic, r):
+			return 0x61726162 // "arab"
+		case unicode.Is(unicode.Hebrew, r):
+			return 0x68656272 // "hebr"
+		case unicode.Is(unicode.Hangul, r):
+			return 0x68616e67 // "hang"
+		case unicode.Is(unicode.Hiragana, r), unicode.Is(unicode.Katakana, r):
+			return 0x6b616e61 // "kana"
+		case unicode.Is(unicode.Han, r):
+			return 0x68616e69 // "hani"
+		case unicode.Is(unicode.Devanagari, r):
+			return 0x64657661 // "deva"
+		case unicode.Is(unicode.Bengali, r):
+			return 0x62656e67 // "beng"
+		case unicode.Is(unicode.Gurmukhi, r):
+			return 0x67757275 // "guru"
+		case unicode.Is(unicode.Gujarati, r):
+			return 0x67756a72 // "gujr"
+		case unicode.Is(unicode.Oriya, r):
+			return 0x6f727961 // "orya"
+		case unicode.Is(unicode.Tamil, r):
+			return 0x74616d6c // "taml"
+		case unicode.Is(unicode.Telugu, r):
+			return 0x74656c75 // "telu"
+		case unicode.Is(unicode.Kannada, r):
+			return 0x6b6e6461 // "knda"
+		case unicode.Is(unicode.Malayalam, r):
+			return 0x6d6c796d // "mlym"
+		case unicode.Is(unicode.Sinhala, r):
+			return 0x73696e68 // "sinh"
+		case unicode.Is(unicode.Thai, r):
+			return 0x74686169 // "thai"
+		case unicode.Is(unicode.Lao, r):
+			return 0x6c616f6f // "laoo"
+		case unicode.Is(unicode.Tibetan, r):
+			return 0x74696274 // "tibt"
+		case unicode.Is(unicode.Myanmar, r):
+			return 0x6d796d72 // "mymr"
+		case unicode.Is(unicode.Georgian, r):
+			return 0x67656f72 // "geor"
+		case unicode.Is(unicode.Armenian, r):
+			return 0x61726d6e // "armn"
+		case unicode.Is(unicode.Ethiopic, r):
+			return 0x65746869 // "ethi"
+		case unicode.Is(unicode.Khmer, r):
+			return 0x6b686d72 // "khmr"
+		case unicode.Is(unicode.Mongolian, r):
+			return 0x6d6f6e67 // "mong"
+		}
+	}
+	return 0
+}
+
+func defaultShapingFeatureIndices(scriptList *ScriptList, featureList *FeatureList, data []byte, allowTag func(uint32) bool) []int {
+	return defaultShapingFeatureIndicesForScript(scriptList, featureList, data, 0, allowTag)
+}
+
+func defaultShapingFeatureIndicesForScript(scriptList *ScriptList, featureList *FeatureList, data []byte, scriptTag uint32, allowTag func(uint32) bool) []int {
+	if featureList == nil || len(featureList.Features) == 0 {
+		return nil
+	}
+	if req, indices, ok := scriptList.selectFeatureIndicesWithRequired(data, scriptTag, 0, len(featureList.Features)); ok {
+		filtered := make([]int, 0, len(indices)+1)
+		seen := make(map[int]bool, len(indices)+1)
+		if req >= 0 && req < len(featureList.Features) {
+			filtered = append(filtered, req)
+			seen[req] = true
+		}
+		for _, idx := range indices {
+			if idx < 0 || idx >= len(featureList.Features) || seen[idx] {
+				continue
+			}
+			if allowTag(featureList.Features[idx].Tag) {
+				filtered = append(filtered, idx)
+				seen[idx] = true
+			}
+		}
+		return filtered
+	}
+
+	filtered := make([]int, 0, len(featureList.Features))
+	for i, feat := range featureList.Features {
+		if allowTag(feat.Tag) {
+			filtered = append(filtered, i)
+		}
+	}
+	return filtered
+}
+
 func (fl *FeatureList) GetFeatureLookups(data []byte, index int) []uint16 {
 	if index < 0 || index >= len(fl.Features) {
 		return nil
 	}
 	off := fl.Features[index].Offset
-	if !hasTableBytes(data, off, 4) {
+	if !hasBytesAt(data, off, 4) {
 		return nil
 	}
 	d := data[off:]
 	// uint16 featureParamsOffset (reserved)
 	count := binary.BigEndian.Uint16(d[2:4])
-	if !hasTableBytes(data, off, 4+int(count)*2) {
+	if !hasBytesAt(data, off, 4+int(count)*2) {
 		return nil
 	}
 	indices := make([]uint16, int(count))
@@ -367,11 +548,11 @@ func ParseLookupList(data []byte, offset uint16) (*LookupList, error) {
 	lookups := make([]*LookupTable, int(count))
 	for i := 0; i < int(count); i++ {
 		off := binary.BigEndian.Uint16(d[2+i*2 : 4+i*2])
-		lookupOffset, ok := resolveTableOffset(offset, off)
+		lookupOffset, ok := resolveOffset(int(offset), off)
 		if !ok {
 			return nil, fmt.Errorf("lookup table offset overflow")
 		}
-		lookup, err := ParseLookupTable(data, uint16(lookupOffset))
+		lookup, err := parseLookupTableAt(data, lookupOffset)
 		if err != nil {
 			return nil, err
 		}
@@ -381,7 +562,11 @@ func ParseLookupList(data []byte, offset uint16) (*LookupList, error) {
 }
 
 func ParseLookupTable(data []byte, offset uint16) (*LookupTable, error) {
-	if !hasTableBytes(data, offset, 6) {
+	return parseLookupTableAt(data, int(offset))
+}
+
+func parseLookupTableAt(data []byte, offset int) (*LookupTable, error) {
+	if !hasBytesAt(data, offset, 6) {
 		return nil, fmt.Errorf("lookup table too short")
 	}
 	d := data[offset:]
@@ -390,21 +575,25 @@ func ParseLookupTable(data []byte, offset uint16) (*LookupTable, error) {
 		Flag: binary.BigEndian.Uint16(d[2:4]),
 	}
 	count := binary.BigEndian.Uint16(d[4:6])
-	if !hasTableBytes(data, offset, 6+int(count)*2) {
+	if !hasBytesAt(data, offset, 6+int(count)*2) {
 		return nil, fmt.Errorf("lookup table too short for subtables")
 	}
 	lt.SubtableOffsets = make([]uint16, int(count))
+	lt.subtableOffsets = make([]int, int(count))
 	for i := 0; i < int(count); i++ {
 		subtableOffset := binary.BigEndian.Uint16(d[6+i*2 : 8+i*2])
-		resolvedOffset, ok := resolveTableOffset(offset, subtableOffset)
+		resolvedOffset, ok := resolveOffset(offset, subtableOffset)
 		if !ok {
 			return nil, fmt.Errorf("lookup subtable offset overflow")
 		}
-		lt.SubtableOffsets[i] = uint16(resolvedOffset)
+		lt.subtableOffsets[i] = resolvedOffset
+		if resolvedOffset <= 0xffff {
+			lt.SubtableOffsets[i] = uint16(resolvedOffset)
+		}
 	}
 	if lt.Flag&lookupFlagUseMarkFilteringSet != 0 {
 		markFilteringSetOffset := 6 + int(count)*2
-		if !hasTableBytes(data, offset, markFilteringSetOffset+2) {
+		if !hasBytesAt(data, offset, markFilteringSetOffset+2) {
 			return nil, fmt.Errorf("lookup table too short for mark filtering set")
 		}
 		lt.MarkFilteringSet = binary.BigEndian.Uint16(d[markFilteringSetOffset : markFilteringSetOffset+2])
@@ -455,7 +644,11 @@ func parseCoverage(data []byte, offset int) (CoverageTable, error) {
 }
 
 func ParseClassDef(data []byte, offset uint16) (ClassDefTable, error) {
-	if !hasTableBytes(data, offset, 2) {
+	return parseClassDef(data, int(offset))
+}
+
+func parseClassDef(data []byte, offset int) (ClassDefTable, error) {
+	if !hasBytesAt(data, offset, 2) {
 		return nil, fmt.Errorf("class definition table too short")
 	}
 	d := data[offset:]
@@ -463,12 +656,12 @@ func ParseClassDef(data []byte, offset uint16) (ClassDefTable, error) {
 
 	switch format {
 	case 1:
-		if !hasTableBytes(data, offset, 6) {
+		if !hasBytesAt(data, offset, 6) {
 			return nil, fmt.Errorf("class definition format 1 too short")
 		}
 		startGlyph := binary.BigEndian.Uint16(d[2:4])
 		glyphCount := binary.BigEndian.Uint16(d[4:6])
-		if !hasTableBytes(data, offset, 6+int(glyphCount)*2) {
+		if !hasBytesAt(data, offset, 6+int(glyphCount)*2) {
 			return nil, fmt.Errorf("class definition format 1 class array too short")
 		}
 		classes := make([]uint16, int(glyphCount))
@@ -478,11 +671,11 @@ func ParseClassDef(data []byte, offset uint16) (ClassDefTable, error) {
 		return &ClassDefFormat1{StartGlyph: startGlyph, Classes: classes}, nil
 
 	case 2:
-		if !hasTableBytes(data, offset, 4) {
+		if !hasBytesAt(data, offset, 4) {
 			return nil, fmt.Errorf("class definition format 2 too short")
 		}
 		classRangeCount := binary.BigEndian.Uint16(d[2:4])
-		if !hasTableBytes(data, offset, 4+int(classRangeCount)*6) {
+		if !hasBytesAt(data, offset, 4+int(classRangeCount)*6) {
 			return nil, fmt.Errorf("class definition format 2 ranges too short")
 		}
 		ranges := make([]ClassRangeRecord, int(classRangeCount))

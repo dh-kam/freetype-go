@@ -1,0 +1,261 @@
+package raster
+
+import (
+	"github.com/dh-kam/freetype-go/api"
+	"github.com/dh-kam/freetype-go/autofit"
+	"github.com/dh-kam/freetype-go/core"
+)
+
+// FreeTypeRenderer implements api.GlyphRenderer with standard FreeType
+// rendering behavior: integer pixel placement, classic analytic coverage,
+// and no forced autohinting unless explicitly configured by the caller.
+type FreeTypeRenderer struct {
+	rasterizer api.Rasterizer
+	hinter     api.Hinter
+}
+
+// NewFreeTypeRenderer constructs a standard FreeType polymorphic glyph renderer.
+func NewFreeTypeRenderer() *FreeTypeRenderer {
+	r := NewSmoothRasterizer()
+	r.SetFreeTypeFillRule(true)
+	return &FreeTypeRenderer{
+		rasterizer: r,
+	}
+}
+
+// NewFreeTypeRendererWithServices constructs a FreeTypeRenderer using custom
+// rasterizer and/or hinter implementations.
+func NewFreeTypeRendererWithServices(rasterizer api.Rasterizer, hinter api.Hinter) *FreeTypeRenderer {
+	if rasterizer == nil {
+		r := NewSmoothRasterizer()
+		r.SetFreeTypeFillRule(true)
+		rasterizer = r
+	}
+	return &FreeTypeRenderer{
+		rasterizer: rasterizer,
+		hinter:     hinter,
+	}
+}
+
+func (r *FreeTypeRenderer) Profile() api.RenderProfile {
+	return api.RenderProfileFreeType
+}
+
+func (r *FreeTypeRenderer) HintOutline(outline api.Outline, req api.RenderRequest) error {
+	if outline == nil || r.hinter == nil {
+		return nil
+	}
+	if req.LoadFlags&(api.LoadNoHinting|api.LoadNoScale) != 0 {
+		return nil
+	}
+	if req.LoadFlags&(api.LoadForceAutohint|api.LoadTargetLight) == 0 {
+		return nil
+	}
+	return r.hinter.Hint(outline, req.PPEM)
+}
+
+func (r *FreeTypeRenderer) RenderOutline(outline api.Outline, req api.RenderRequest) (api.Bitmap, error) {
+	if outline == nil || req.LoadFlags&api.LoadRender == 0 {
+		return nil, nil
+	}
+	renderOutline, bitmap, _, ok := core.PrepareBitmapForOutline(outline, req.PointCount, req.Mode)
+	if !ok {
+		return nil, nil
+	}
+	if renderOutline == nil {
+		return bitmap, nil
+	}
+	rast := r.rasterizer
+	if rast == nil {
+		sr := NewSmoothRasterizer()
+		sr.SetFreeTypeFillRule(true)
+		rast = sr
+	}
+	if err := rast.Render(renderOutline, bitmap); err != nil {
+		return nil, err
+	}
+	return bitmap, nil
+}
+
+func (r *FreeTypeRenderer) SupportsSubpixelPositioning() bool {
+	return false
+}
+
+func (r *FreeTypeRenderer) QuantizeSubpixelOffset(pos26Dot6 int32) (wholePx int, subpixel26Dot6 int32) {
+	if pos26Dot6 >= 0 {
+		return int((pos26Dot6 + 32) >> 6), 0
+	}
+	return -int((-pos26Dot6 + 32) >> 6), 0
+}
+
+// Canvas2DRenderer implements api.GlyphRenderer with a Canvas2D/Skia-compatible
+// rendering pipeline: Adobe CFF vertical hinting (BlueValues + hstem/hintmask)
+// for OpenType CFF outlines, vertical-only light hinting (FT_LOAD_TARGET_LIGHT)
+// for TrueType outlines, configurable 1/4-pixel horizontal subpixel phases,
+// and non-zero analytic anti-aliased rasterization.
+type Canvas2DRenderer struct {
+	rasterizer          api.Rasterizer
+	lightHinter         *autofit.LightHinter
+	customHint          api.Hinter
+	subpixelPositioning bool
+}
+
+// NewCanvas2DRenderer constructs a Canvas2D-compatible polymorphic glyph renderer.
+// Subpixel horizontal positioning defaults to false to match Chromium/Skia Linux
+// Canvas2D integer glyph placement; call SetSubpixelPositioning(true) to enable
+// 4-phase (1/4-pixel) horizontal subpixel quantization.
+func NewCanvas2DRenderer() *Canvas2DRenderer {
+	r := NewSmoothRasterizer()
+	r.SetFreeTypeFillRule(true)
+	return &Canvas2DRenderer{
+		rasterizer:  r,
+		lightHinter: autofit.NewLightHinter(),
+	}
+}
+
+// NewCanvas2DRendererWithServices constructs a Canvas2DRenderer with custom
+// rasterizer and/or hinter overrides.
+func NewCanvas2DRendererWithServices(rasterizer api.Rasterizer, hinter api.Hinter) *Canvas2DRenderer {
+	if rasterizer == nil {
+		r := NewSmoothRasterizer()
+		r.SetFreeTypeFillRule(true)
+		rasterizer = r
+	}
+	return &Canvas2DRenderer{
+		rasterizer:  rasterizer,
+		lightHinter: autofit.NewLightHinter(),
+		customHint:  hinter,
+	}
+}
+
+// SetSubpixelPositioning toggles 4-phase (1/4-pixel) horizontal subpixel glyph
+// positioning phases. When false, glyph origins snap to nearest whole pixels
+// matching Skia's Linux Canvas2D default.
+func (r *Canvas2DRenderer) SetSubpixelPositioning(enabled bool) {
+	if r == nil {
+		return
+	}
+	r.subpixelPositioning = enabled
+}
+
+func (r *Canvas2DRenderer) Profile() api.RenderProfile {
+	return api.RenderProfileCanvas2D
+}
+
+func (r *Canvas2DRenderer) HintOutline(outline api.Outline, req api.RenderRequest) error {
+	if outline == nil {
+		return nil
+	}
+	if req.LoadFlags&(api.LoadNoHinting|api.LoadNoScale) != 0 {
+		return nil
+	}
+	if r.customHint != nil {
+		return r.customHint.Hint(outline, req.PPEM)
+	}
+	// OpenType CFF outlines follow FreeType's Adobe CFF vertical hinting engine:
+	// fonts without Private DICT hinting metadata (e.g. FA6 OTF) render unhinted;
+	// glyphs carrying Type 2 hstem/hintmask hints use exact Adobe CFF hintmaps.
+	if req.IsCFF {
+		if !req.HasFontHints {
+			return nil
+		}
+		if req.CFFHints != nil && len(req.CFFHints.HStems) > 0 {
+			return autofit.HintCFFOutline(outline, req.CFFHints)
+		}
+	} else if req.HasFontHints && req.LoadFlags&(api.LoadForceAutohint|api.LoadTargetLight) == 0 {
+		// Hinted TrueType fonts already executed native v40 ClearType vertical-only
+		// bytecode in the SFNT loader; avoid double-hinting with LightHinter.
+		return nil
+	}
+	if r.lightHinter == nil {
+		r.lightHinter = autofit.NewLightHinter()
+	}
+	return r.lightHinter.HintWithStdHW(outline, req.PPEM, req.StdHW26)
+}
+
+func (r *Canvas2DRenderer) RenderOutline(outline api.Outline, req api.RenderRequest) (api.Bitmap, error) {
+	if outline == nil || req.LoadFlags&api.LoadRender == 0 {
+		return nil, nil
+	}
+
+	target := outline
+	if req.SubpixelX26 != 0 || req.SubpixelY26 != 0 {
+		shifted := cloneOutlineWithShift(outline, req.SubpixelX26, req.SubpixelY26)
+		target = shifted
+	}
+
+	renderOutline, bitmap, _, ok := core.PrepareBitmapForOutline(target, req.PointCount, req.Mode)
+	if !ok {
+		return nil, nil
+	}
+	if renderOutline == nil {
+		return bitmap, nil
+	}
+	rast := r.rasterizer
+	if rast == nil {
+		sr := NewSmoothRasterizer()
+		sr.SetFreeTypeFillRule(true)
+		rast = sr
+	}
+	if err := rast.Render(renderOutline, bitmap); err != nil {
+		return nil, err
+	}
+	return bitmap, nil
+}
+
+func (r *Canvas2DRenderer) SupportsSubpixelPositioning() bool {
+	return r != nil && r.subpixelPositioning
+}
+
+// QuantizeSubpixelOffset decomposes a 26.6 pen coordinate into a whole-pixel
+// origin and optional 4-phase (1/4-pixel = 16 units in 26.6) subpixel phase
+// when subpixel positioning is enabled.
+func (r *Canvas2DRenderer) QuantizeSubpixelOffset(pos26Dot6 int32) (wholePx int, subpixel26Dot6 int32) {
+	if !r.subpixelPositioning {
+		if pos26Dot6 >= 0 {
+			return int((pos26Dot6 + 32) >> 6), 0
+		}
+		return -int((-pos26Dot6 + 32) >> 6), 0
+	}
+	// Round to nearest 1/4 pixel (16 units in 26.6) using floor-half arithmetic.
+	q := floorDiv16(pos26Dot6+8) << 4
+	whole := q >> 6
+	sub := q & 63
+	return int(whole), sub
+}
+
+func floorDiv16(v int32) int32 {
+	if v >= 0 {
+		return v >> 4
+	}
+	return -((-v + 15) >> 4)
+}
+
+func cloneOutlineWithShift(outline api.Outline, dx26, dy26 int32) *core.Outline {
+	pts := outline.GetPoints()
+	shifted := &core.Outline{
+		Points:   make([]api.Vector, len(pts)),
+		Tags:     append([]byte(nil), outline.GetTags()...),
+		Contours: append([]int(nil), outline.GetContours()...),
+		Flags:    core.OutlineFlags(outline),
+	}
+	for i, p := range pts {
+		shifted.Points[i] = api.Vector{
+			X: p.X + dx26,
+			Y: p.Y + dy26,
+		}
+	}
+	return shifted
+}
+
+// NewGlyphRenderer is the polymorphic factory returning an api.GlyphRenderer
+// implementation for the requested RenderProfile. Unknown profiles fall back to
+// RenderProfileFreeType.
+func NewGlyphRenderer(profile api.RenderProfile) api.GlyphRenderer {
+	switch profile {
+	case api.RenderProfileCanvas2D:
+		return NewCanvas2DRenderer()
+	default:
+		return NewFreeTypeRenderer()
+	}
+}

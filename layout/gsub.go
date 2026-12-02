@@ -67,6 +67,27 @@ func (g *GSUB) Substitute(glyphs []int) []int {
 	return out
 }
 
+// SubstituteDefault applies only the standard OpenType default-on horizontal GSUB features
+// (plus any LangSys RequiredFeatureIndex) so vertical or optional stylistic features are not
+// activated during default horizontal text shaping.
+func (g *GSUB) SubstituteDefault(glyphs []int) []int {
+	return g.SubstituteDefaultForScript(glyphs, 0)
+}
+
+// SubstituteDefaultForScript applies default-on horizontal GSUB features selected
+// for scriptTag (falling back to DFLT/dflt when scriptTag is absent or 0).
+func (g *GSUB) SubstituteDefaultForScript(glyphs []int, scriptTag uint32) []int {
+	if g.LookupList == nil {
+		return glyphs
+	}
+	if g.FeatureList != nil && len(g.FeatureList.Features) > 0 {
+		return g.SubstituteFeatures(glyphs, defaultShapingFeatureIndicesForScript(g.ScriptList, g.FeatureList, g.Data, scriptTag, isDefaultGSUBFeatureTag))
+	}
+	out := make([]int, len(glyphs))
+	copy(out, glyphs)
+	return out
+}
+
 func (g *GSUB) SubstituteFeatures(glyphs []int, featureIndices []int) []int {
 	if g.LookupList == nil || g.FeatureList == nil {
 		return glyphs
@@ -229,7 +250,7 @@ func (g *GSUB) applyChainingContextSubst(lookup *LookupTable, glyphs []int) []in
 	return g.applyContextualSubst(lookup, glyphs, g.parseChainingContextSubstRules)
 }
 
-func (g *GSUB) applyContextualSubst(lookup *LookupTable, glyphs []int, parseRules func(uint16) ([]contextSubstRule, bool)) []int {
+func (g *GSUB) applyContextualSubst(lookup *LookupTable, glyphs []int, parseRules func(int) ([]contextSubstRule, bool)) []int {
 	if g.LookupList == nil {
 		return glyphs
 	}
@@ -237,7 +258,7 @@ func (g *GSUB) applyContextualSubst(lookup *LookupTable, glyphs []int, parseRule
 	out := make([]int, len(glyphs))
 	copy(out, glyphs)
 
-	for _, off := range lookup.SubtableOffsets {
+	for _, off := range lookup.getSubtableOffsets() {
 		rules, ok := parseRules(off)
 		if !ok {
 			continue
@@ -294,8 +315,8 @@ func (g *GSUB) applyContextualSubst(lookup *LookupTable, glyphs []int, parseRule
 	return out
 }
 
-func (g *GSUB) parseContextSubstRules(off uint16) ([]contextSubstRule, bool) {
-	if !hasTableBytes(g.Data, off, 2) {
+func (g *GSUB) parseContextSubstRules(off int) ([]contextSubstRule, bool) {
+	if !hasBytesAt(g.Data, off, 2) {
 		return nil, false
 	}
 	d := g.Data[off:]
@@ -312,8 +333,8 @@ func (g *GSUB) parseContextSubstRules(off uint16) ([]contextSubstRule, bool) {
 	}
 }
 
-func (g *GSUB) parseChainingContextSubstRules(off uint16) ([]contextSubstRule, bool) {
-	if !hasTableBytes(g.Data, off, 2) {
+func (g *GSUB) parseChainingContextSubstRules(off int) ([]contextSubstRule, bool) {
+	if !hasBytesAt(g.Data, off, 2) {
 		return nil, false
 	}
 	d := g.Data[off:]
@@ -330,8 +351,8 @@ func (g *GSUB) parseChainingContextSubstRules(off uint16) ([]contextSubstRule, b
 	}
 }
 
-func (g *GSUB) parseContextSubstFormat1(off uint16) ([]contextSubstRule, bool) {
-	if !hasTableBytes(g.Data, off, 6) {
+func (g *GSUB) parseContextSubstFormat1(off int) ([]contextSubstRule, bool) {
+	if !hasBytesAt(g.Data, off, 6) {
 		return nil, false
 	}
 	d := g.Data[off:]
@@ -340,7 +361,7 @@ func (g *GSUB) parseContextSubstFormat1(off uint16) ([]contextSubstRule, bool) {
 		return nil, false
 	}
 	subRuleSetCount := binary.BigEndian.Uint16(d[4:6])
-	if !hasTableBytes(g.Data, off, 6+int(subRuleSetCount)*2) {
+	if !hasBytesAt(g.Data, off, 6+int(subRuleSetCount)*2) {
 		return nil, false
 	}
 
@@ -350,8 +371,8 @@ func (g *GSUB) parseContextSubstFormat1(off uint16) ([]contextSubstRule, bool) {
 		if setRel == 0 {
 			continue
 		}
-		setOffset := int(off) + int(setRel)
-		if !hasBytesAt(g.Data, setOffset, 2) {
+		setOffset, ok := resolveOffset(off, setRel)
+		if !ok || !hasBytesAt(g.Data, setOffset, 2) {
 			continue
 		}
 		subRuleCount := binary.BigEndian.Uint16(g.Data[setOffset : setOffset+2])
@@ -360,7 +381,11 @@ func (g *GSUB) parseContextSubstFormat1(off uint16) ([]contextSubstRule, bool) {
 		}
 		for i := 0; i < int(subRuleCount); i++ {
 			ruleRel := binary.BigEndian.Uint16(g.Data[setOffset+2+i*2 : setOffset+4+i*2])
-			rule, ok := g.parseContextSubRule(setOffset+int(ruleRel), coverageIndexGlyphMatcher{
+			ruleOffset, ok := resolveOffset(setOffset, ruleRel)
+			if !ok {
+				continue
+			}
+			rule, ok := g.parseContextSubRule(ruleOffset, coverageIndexGlyphMatcher{
 				coverage: coverage,
 				index:    setIndex,
 			})
@@ -373,8 +398,8 @@ func (g *GSUB) parseContextSubstFormat1(off uint16) ([]contextSubstRule, bool) {
 	return rules, len(rules) > 0
 }
 
-func (g *GSUB) parseContextSubstFormat2(off uint16) ([]contextSubstRule, bool) {
-	if !hasTableBytes(g.Data, off, 8) {
+func (g *GSUB) parseContextSubstFormat2(off int) ([]contextSubstRule, bool) {
+	if !hasBytesAt(g.Data, off, 8) {
 		return nil, false
 	}
 	d := g.Data[off:]
@@ -387,7 +412,7 @@ func (g *GSUB) parseContextSubstFormat2(off uint16) ([]contextSubstRule, bool) {
 		return nil, false
 	}
 	subClassSetCount := binary.BigEndian.Uint16(d[6:8])
-	if !hasTableBytes(g.Data, off, 8+int(subClassSetCount)*2) {
+	if !hasBytesAt(g.Data, off, 8+int(subClassSetCount)*2) {
 		return nil, false
 	}
 
@@ -397,8 +422,8 @@ func (g *GSUB) parseContextSubstFormat2(off uint16) ([]contextSubstRule, bool) {
 		if setRel == 0 {
 			continue
 		}
-		setOffset := int(off) + int(setRel)
-		if !hasBytesAt(g.Data, setOffset, 2) {
+		setOffset, ok := resolveOffset(off, setRel)
+		if !ok || !hasBytesAt(g.Data, setOffset, 2) {
 			continue
 		}
 		subClassRuleCount := binary.BigEndian.Uint16(g.Data[setOffset : setOffset+2])
@@ -407,7 +432,11 @@ func (g *GSUB) parseContextSubstFormat2(off uint16) ([]contextSubstRule, bool) {
 		}
 		for i := 0; i < int(subClassRuleCount); i++ {
 			ruleRel := binary.BigEndian.Uint16(g.Data[setOffset+2+i*2 : setOffset+4+i*2])
-			rule, ok := g.parseContextSubClassRule(setOffset+int(ruleRel), classDef, coverageClassGlyphMatcher{
+			ruleOffset, ok := resolveOffset(setOffset, ruleRel)
+			if !ok {
+				continue
+			}
+			rule, ok := g.parseContextSubClassRule(ruleOffset, classDef, coverageClassGlyphMatcher{
 				coverage: coverage,
 				classDef: classDef,
 				class:    uint16(setIndex),
@@ -421,14 +450,14 @@ func (g *GSUB) parseContextSubstFormat2(off uint16) ([]contextSubstRule, bool) {
 	return rules, len(rules) > 0
 }
 
-func (g *GSUB) parseContextSubstFormat3(off uint16) ([]contextSubstRule, bool) {
-	if !hasTableBytes(g.Data, off, 6) {
+func (g *GSUB) parseContextSubstFormat3(off int) ([]contextSubstRule, bool) {
+	if !hasBytesAt(g.Data, off, 6) {
 		return nil, false
 	}
 	d := g.Data[off:]
 	glyphCount := binary.BigEndian.Uint16(d[2:4])
 	substCount := binary.BigEndian.Uint16(d[4:6])
-	if glyphCount == 0 || !hasTableBytes(g.Data, off, 6+int(glyphCount)*2+int(substCount)*4) {
+	if glyphCount == 0 || !hasBytesAt(g.Data, off, 6+int(glyphCount)*2+int(substCount)*4) {
 		return nil, false
 	}
 
@@ -440,7 +469,7 @@ func (g *GSUB) parseContextSubstFormat3(off uint16) ([]contextSubstRule, bool) {
 		}
 		input[i] = coverageGlyphMatcher{coverage: coverage}
 	}
-	records, ok := readSequenceLookupRecords(g.Data, int(off)+6+int(glyphCount)*2, substCount)
+	records, ok := readSequenceLookupRecords(g.Data, off+6+int(glyphCount)*2, substCount)
 	if !ok {
 		return nil, false
 	}
@@ -448,8 +477,8 @@ func (g *GSUB) parseContextSubstFormat3(off uint16) ([]contextSubstRule, bool) {
 	return []contextSubstRule{{input: input, substRecords: records}}, true
 }
 
-func (g *GSUB) parseChainingContextSubstFormat1(off uint16) ([]contextSubstRule, bool) {
-	if !hasTableBytes(g.Data, off, 6) {
+func (g *GSUB) parseChainingContextSubstFormat1(off int) ([]contextSubstRule, bool) {
+	if !hasBytesAt(g.Data, off, 6) {
 		return nil, false
 	}
 	d := g.Data[off:]
@@ -458,7 +487,7 @@ func (g *GSUB) parseChainingContextSubstFormat1(off uint16) ([]contextSubstRule,
 		return nil, false
 	}
 	chainSubRuleSetCount := binary.BigEndian.Uint16(d[4:6])
-	if !hasTableBytes(g.Data, off, 6+int(chainSubRuleSetCount)*2) {
+	if !hasBytesAt(g.Data, off, 6+int(chainSubRuleSetCount)*2) {
 		return nil, false
 	}
 
@@ -468,8 +497,8 @@ func (g *GSUB) parseChainingContextSubstFormat1(off uint16) ([]contextSubstRule,
 		if setRel == 0 {
 			continue
 		}
-		setOffset := int(off) + int(setRel)
-		if !hasBytesAt(g.Data, setOffset, 2) {
+		setOffset, ok := resolveOffset(off, setRel)
+		if !ok || !hasBytesAt(g.Data, setOffset, 2) {
 			continue
 		}
 		chainSubRuleCount := binary.BigEndian.Uint16(g.Data[setOffset : setOffset+2])
@@ -478,7 +507,11 @@ func (g *GSUB) parseChainingContextSubstFormat1(off uint16) ([]contextSubstRule,
 		}
 		for i := 0; i < int(chainSubRuleCount); i++ {
 			ruleRel := binary.BigEndian.Uint16(g.Data[setOffset+2+i*2 : setOffset+4+i*2])
-			rule, ok := g.parseChainSubRule(setOffset+int(ruleRel), coverageIndexGlyphMatcher{
+			ruleOffset, ok := resolveOffset(setOffset, ruleRel)
+			if !ok {
+				continue
+			}
+			rule, ok := g.parseChainSubRule(ruleOffset, coverageIndexGlyphMatcher{
 				coverage: coverage,
 				index:    setIndex,
 			})
@@ -491,8 +524,8 @@ func (g *GSUB) parseChainingContextSubstFormat1(off uint16) ([]contextSubstRule,
 	return rules, len(rules) > 0
 }
 
-func (g *GSUB) parseChainingContextSubstFormat2(off uint16) ([]contextSubstRule, bool) {
-	if !hasTableBytes(g.Data, off, 12) {
+func (g *GSUB) parseChainingContextSubstFormat2(off int) ([]contextSubstRule, bool) {
+	if !hasBytesAt(g.Data, off, 12) {
 		return nil, false
 	}
 	d := g.Data[off:]
@@ -513,7 +546,7 @@ func (g *GSUB) parseChainingContextSubstFormat2(off uint16) ([]contextSubstRule,
 		return nil, false
 	}
 	chainSubClassSetCount := binary.BigEndian.Uint16(d[10:12])
-	if !hasTableBytes(g.Data, off, 12+int(chainSubClassSetCount)*2) {
+	if !hasBytesAt(g.Data, off, 12+int(chainSubClassSetCount)*2) {
 		return nil, false
 	}
 
@@ -523,8 +556,8 @@ func (g *GSUB) parseChainingContextSubstFormat2(off uint16) ([]contextSubstRule,
 		if setRel == 0 {
 			continue
 		}
-		setOffset := int(off) + int(setRel)
-		if !hasBytesAt(g.Data, setOffset, 2) {
+		setOffset, ok := resolveOffset(off, setRel)
+		if !ok || !hasBytesAt(g.Data, setOffset, 2) {
 			continue
 		}
 		chainSubClassRuleCount := binary.BigEndian.Uint16(g.Data[setOffset : setOffset+2])
@@ -533,7 +566,11 @@ func (g *GSUB) parseChainingContextSubstFormat2(off uint16) ([]contextSubstRule,
 		}
 		for i := 0; i < int(chainSubClassRuleCount); i++ {
 			ruleRel := binary.BigEndian.Uint16(g.Data[setOffset+2+i*2 : setOffset+4+i*2])
-			rule, ok := g.parseChainSubClassRule(setOffset+int(ruleRel), backtrackClassDef, inputClassDef, lookaheadClassDef, coverageClassGlyphMatcher{
+			ruleOffset, ok := resolveOffset(setOffset, ruleRel)
+			if !ok {
+				continue
+			}
+			rule, ok := g.parseChainSubClassRule(ruleOffset, backtrackClassDef, inputClassDef, lookaheadClassDef, coverageClassGlyphMatcher{
 				coverage: coverage,
 				classDef: inputClassDef,
 				class:    uint16(setIndex),
@@ -547,25 +584,25 @@ func (g *GSUB) parseChainingContextSubstFormat2(off uint16) ([]contextSubstRule,
 	return rules, len(rules) > 0
 }
 
-func (g *GSUB) parseChainingContextSubstFormat3(off uint16) ([]contextSubstRule, bool) {
-	if !hasTableBytes(g.Data, off, 4) {
+func (g *GSUB) parseChainingContextSubstFormat3(off int) ([]contextSubstRule, bool) {
+	if !hasBytesAt(g.Data, off, 4) {
 		return nil, false
 	}
 
 	curr := 2
 	readCoverages := func() ([]glyphMatcher, bool) {
-		if !hasBytesAt(g.Data, int(off)+curr, 2) {
+		if !hasBytesAt(g.Data, off+curr, 2) {
 			return nil, false
 		}
-		count := binary.BigEndian.Uint16(g.Data[int(off)+curr : int(off)+curr+2])
+		count := binary.BigEndian.Uint16(g.Data[off+curr : off+curr+2])
 		curr += 2
-		if !hasBytesAt(g.Data, int(off)+curr, int(count)*2) {
+		if !hasBytesAt(g.Data, off+curr, int(count)*2) {
 			return nil, false
 		}
 
 		coverages := make([]glyphMatcher, int(count))
 		for i := 0; i < int(count); i++ {
-			coverageRel := binary.BigEndian.Uint16(g.Data[int(off)+curr : int(off)+curr+2])
+			coverageRel := binary.BigEndian.Uint16(g.Data[off+curr : off+curr+2])
 			curr += 2
 			coverage, ok := g.parseCoverageAt(off, coverageRel)
 			if !ok {
@@ -589,12 +626,12 @@ func (g *GSUB) parseChainingContextSubstFormat3(off uint16) ([]contextSubstRule,
 		return nil, false
 	}
 
-	if !hasBytesAt(g.Data, int(off)+curr, 2) {
+	if !hasBytesAt(g.Data, off+curr, 2) {
 		return nil, false
 	}
-	substCount := binary.BigEndian.Uint16(g.Data[int(off)+curr : int(off)+curr+2])
+	substCount := binary.BigEndian.Uint16(g.Data[off+curr : off+curr+2])
 	curr += 2
-	records, ok := readSequenceLookupRecords(g.Data, int(off)+curr, substCount)
+	records, ok := readSequenceLookupRecords(g.Data, off+curr, substCount)
 	if !ok {
 		return nil, false
 	}
@@ -798,21 +835,21 @@ func (g *GSUB) readChainInputClassGlyphMatchers(curr *int, classDef ClassDefTabl
 	return matchers, true
 }
 
-func (g *GSUB) parseCoverageAt(base uint16, rel uint16) (CoverageTable, bool) {
-	offset, ok := resolveTableOffset(base, rel)
+func (g *GSUB) parseCoverageAt(base int, rel uint16) (CoverageTable, bool) {
+	offset, ok := resolveOffset(base, rel)
 	if !ok {
 		return nil, false
 	}
-	coverage, err := ParseCoverage(g.Data, uint16(offset))
+	coverage, err := parseCoverage(g.Data, offset)
 	return coverage, err == nil
 }
 
-func (g *GSUB) parseClassDefAt(base uint16, rel uint16) (ClassDefTable, bool) {
-	offset, ok := resolveTableOffset(base, rel)
+func (g *GSUB) parseClassDefAt(base int, rel uint16) (ClassDefTable, bool) {
+	offset, ok := resolveOffset(base, rel)
 	if !ok {
 		return nil, false
 	}
-	classDef, err := ParseClassDef(g.Data, uint16(offset))
+	classDef, err := parseClassDef(g.Data, offset)
 	return classDef, err == nil
 }
 
@@ -884,7 +921,7 @@ func (g *GSUB) applyContextLookupAt(lookup *LookupTable, glyphs []int, index int
 	case 7:
 		out := glyphs
 		changed := false
-		for _, off := range lookup.SubtableOffsets {
+		for _, off := range lookup.getSubtableOffsets() {
 			extensionLookup, ok := parseExtensionLookup(g.Data, off, lookup.Flag, lookup.MarkFilteringSet, 7)
 			if !ok {
 				continue
@@ -922,8 +959,8 @@ func (g *GSUB) applyMultipleSubst(lookup *LookupTable, glyphs []int) []int {
 }
 
 func (g *GSUB) firstMultipleSubstitution(lookup *LookupTable, glyphID int) ([]int, bool) {
-	for _, off := range lookup.SubtableOffsets {
-		if !hasTableBytes(g.Data, off, 6) {
+	for _, off := range lookup.getSubtableOffsets() {
+		if !hasBytesAt(g.Data, off, 6) {
 			continue
 		}
 		d := g.Data[off:]
@@ -936,7 +973,7 @@ func (g *GSUB) firstMultipleSubstitution(lookup *LookupTable, glyphID int) ([]in
 			continue
 		}
 		sequenceCount := binary.BigEndian.Uint16(d[4:6])
-		if !hasTableBytes(g.Data, off, 6+int(sequenceCount)*2) {
+		if !hasBytesAt(g.Data, off, 6+int(sequenceCount)*2) {
 			continue
 		}
 		coverageIndex := coverage.GetIndex(glyphID)
@@ -944,7 +981,7 @@ func (g *GSUB) firstMultipleSubstitution(lookup *LookupTable, glyphID int) ([]in
 			continue
 		}
 		sequenceRel := binary.BigEndian.Uint16(d[6+coverageIndex*2 : 8+coverageIndex*2])
-		sequenceOffset, ok := resolveTableOffset(off, sequenceRel)
+		sequenceOffset, ok := resolveOffset(off, sequenceRel)
 		if !ok || !hasBytesAt(g.Data, sequenceOffset, 2) {
 			continue
 		}
@@ -976,8 +1013,8 @@ func (g *GSUB) applyAlternateSubst(lookup *LookupTable, glyphs []int) []int {
 }
 
 func (g *GSUB) firstAlternateSubstitution(lookup *LookupTable, glyphID int) (int, bool) {
-	for _, off := range lookup.SubtableOffsets {
-		if !hasTableBytes(g.Data, off, 6) {
+	for _, off := range lookup.getSubtableOffsets() {
+		if !hasBytesAt(g.Data, off, 6) {
 			continue
 		}
 		d := g.Data[off:]
@@ -990,7 +1027,7 @@ func (g *GSUB) firstAlternateSubstitution(lookup *LookupTable, glyphID int) (int
 			continue
 		}
 		alternateSetCount := binary.BigEndian.Uint16(d[4:6])
-		if !hasTableBytes(g.Data, off, 6+int(alternateSetCount)*2) {
+		if !hasBytesAt(g.Data, off, 6+int(alternateSetCount)*2) {
 			continue
 		}
 		coverageIndex := coverage.GetIndex(glyphID)
@@ -998,7 +1035,7 @@ func (g *GSUB) firstAlternateSubstitution(lookup *LookupTable, glyphID int) (int
 			continue
 		}
 		alternateSetRel := binary.BigEndian.Uint16(d[6+coverageIndex*2 : 8+coverageIndex*2])
-		alternateSetOffset, ok := resolveTableOffset(off, alternateSetRel)
+		alternateSetOffset, ok := resolveOffset(off, alternateSetRel)
 		if !ok || !hasBytesAt(g.Data, alternateSetOffset, 4) {
 			continue
 		}
@@ -1015,18 +1052,18 @@ func (g *GSUB) applySingleSubst(lookup *LookupTable, glyphs []int) []int {
 	newGlyphs := make([]int, len(glyphs))
 	copy(newGlyphs, glyphs)
 
-	for _, off := range lookup.SubtableOffsets {
-		if !hasTableBytes(g.Data, off, 6) {
+	for _, off := range lookup.getSubtableOffsets() {
+		if !hasBytesAt(g.Data, off, 6) {
 			continue
 		}
 		d := g.Data[off:]
 		format := binary.BigEndian.Uint16(d[0:2])
 		coverageOff := binary.BigEndian.Uint16(d[2:4])
-		coverageOffset, ok := resolveTableOffset(off, coverageOff)
+		coverageOffset, ok := resolveOffset(off, coverageOff)
 		if !ok {
 			continue
 		}
-		coverage, err := ParseCoverage(g.Data, uint16(coverageOffset))
+		coverage, err := parseCoverage(g.Data, coverageOffset)
 		if err != nil {
 			continue
 		}
@@ -1043,11 +1080,8 @@ func (g *GSUB) applySingleSubst(lookup *LookupTable, glyphs []int) []int {
 				}
 			}
 		} else if format == 2 {
-			if !hasTableBytes(g.Data, off, 6) {
-				continue
-			}
 			count := binary.BigEndian.Uint16(d[4:6])
-			if !hasTableBytes(g.Data, off, 6+int(count)*2) {
+			if !hasBytesAt(g.Data, off, 6+int(count)*2) {
 				continue
 			}
 			substitutes := make([]uint16, int(count))
@@ -1116,8 +1150,8 @@ func (g *GSUB) firstLigatureSubstitution(lookup *LookupTable, glyphs []int, star
 	if limit > len(glyphs) {
 		limit = len(glyphs)
 	}
-	for _, off := range lookup.SubtableOffsets {
-		if !hasTableBytes(g.Data, off, 6) {
+	for _, off := range lookup.getSubtableOffsets() {
+		if !hasBytesAt(g.Data, off, 6) {
 			continue
 		}
 		d := g.Data[off:]
@@ -1126,17 +1160,17 @@ func (g *GSUB) firstLigatureSubstitution(lookup *LookupTable, glyphs []int, star
 			continue
 		}
 		coverageOff := binary.BigEndian.Uint16(d[2:4])
-		coverageOffset, ok := resolveTableOffset(off, coverageOff)
+		coverageOffset, ok := resolveOffset(off, coverageOff)
 		if !ok {
 			continue
 		}
-		coverage, err := ParseCoverage(g.Data, uint16(coverageOffset))
+		coverage, err := parseCoverage(g.Data, coverageOffset)
 		if err != nil {
 			continue
 		}
 
 		ligSetCount := binary.BigEndian.Uint16(d[4:6])
-		if !hasTableBytes(g.Data, off, 6+int(ligSetCount)*2) {
+		if !hasBytesAt(g.Data, off, 6+int(ligSetCount)*2) {
 			continue
 		}
 		covIdx := coverage.GetIndex(glyphs[start])
@@ -1145,7 +1179,7 @@ func (g *GSUB) firstLigatureSubstitution(lookup *LookupTable, glyphs []int, star
 		}
 
 		ligSetRel := binary.BigEndian.Uint16(d[6+covIdx*2 : 8+covIdx*2])
-		ligSetOffset, ok := resolveTableOffset(off, ligSetRel)
+		ligSetOffset, ok := resolveOffset(off, ligSetRel)
 		if !ok || !hasBytesAt(g.Data, ligSetOffset, 2) {
 			continue
 		}
@@ -1157,8 +1191,8 @@ func (g *GSUB) firstLigatureSubstitution(lookup *LookupTable, glyphs []int, star
 
 		for i := 0; i < int(ligCount); i++ {
 			ligRel := binary.BigEndian.Uint16(ligSetData[2+i*2 : 4+i*2])
-			ligOffset := ligSetOffset + int(ligRel)
-			if !hasBytesAt(g.Data, ligOffset, 4) {
+			ligOffset, ok := resolveOffset(ligSetOffset, ligRel)
+			if !ok || !hasBytesAt(g.Data, ligOffset, 4) {
 				continue
 			}
 			ligData := g.Data[ligOffset:]
@@ -1199,8 +1233,8 @@ func (g *GSUB) applyReverseChainingContextSingleSubst(lookup *LookupTable, glyph
 	out := make([]int, len(glyphs))
 	copy(out, glyphs)
 
-	for _, off := range lookup.SubtableOffsets {
-		if !hasTableBytes(g.Data, off, 6) {
+	for _, off := range lookup.getSubtableOffsets() {
+		if !hasBytesAt(g.Data, off, 6) {
 			continue
 		}
 		d := g.Data[off:]
@@ -1213,7 +1247,7 @@ func (g *GSUB) applyReverseChainingContextSingleSubst(lookup *LookupTable, glyph
 			continue
 		}
 
-		curr := int(off) + 4
+		curr := off + 4
 		backtrack, ok := g.readCoverageMatchers(off, &curr)
 		if !ok {
 			continue
@@ -1255,7 +1289,7 @@ func (g *GSUB) applyReverseChainingContextSingleSubst(lookup *LookupTable, glyph
 	return out
 }
 
-func (g *GSUB) readCoverageMatchers(base uint16, curr *int) ([]glyphMatcher, bool) {
+func (g *GSUB) readCoverageMatchers(base int, curr *int) ([]glyphMatcher, bool) {
 	if !hasBytesAt(g.Data, *curr, 2) {
 		return nil, false
 	}
@@ -1279,7 +1313,7 @@ func (g *GSUB) readCoverageMatchers(base uint16, curr *int) ([]glyphMatcher, boo
 
 func (g *GSUB) applyExtensionSubst(lookup *LookupTable, glyphs []int) []int {
 	out := glyphs
-	for _, off := range lookup.SubtableOffsets {
+	for _, off := range lookup.getSubtableOffsets() {
 		extensionLookup, ok := parseExtensionLookup(g.Data, off, lookup.Flag, lookup.MarkFilteringSet, 7)
 		if !ok {
 			continue

@@ -35,6 +35,12 @@ func (s *MemoryStream) Size() int64 {
 	return int64(len(s.data))
 }
 
+// Bytes returns the underlying byte slice backing this MemoryStream.
+// Callers must treat the returned slice as read-only.
+func (s *MemoryStream) Bytes() []byte {
+	return s.data
+}
+
 // FileStream implements api.Stream using an os.File.
 type FileStream struct {
 	file *os.File

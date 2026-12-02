@@ -27,9 +27,17 @@ type BDF struct {
 	Glyphs     map[int]*BDFGlyph
 }
 
+const (
+	maxBDFScannerLineBytes = 1024 * 1024
+	maxBDFBitmapDimension  = 4096
+	maxBDFBitmapPixels     = 16 << 20
+	maxBDFGlyphs           = 1 << 20
+)
+
 // ParseBDF parses a BDF font from the provided reader.
 func ParseBDF(r io.Reader) (*BDF, error) {
 	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 4096), maxBDFScannerLineBytes)
 	bdf := &BDF{
 		Properties: make(map[string]string),
 		Glyphs:     make(map[int]*BDFGlyph),
@@ -55,6 +63,7 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 				inBitmap = false
 				if currentGlyph != nil {
 					bdf.Glyphs[currentGlyph.Encoding] = currentGlyph
+					currentGlyph = nil
 				}
 				continue
 			}
@@ -68,12 +77,6 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 				buffer := currentGlyph.Bitmap.GetBuffer()
 				pitch := currentGlyph.Bitmap.GetPitch()
 				if y < currentGlyph.Bitmap.GetRows() {
-					// BDF is 1-bit per pixel. We'll store it as MODE_MONO (1 byte per pixel for simplicity in ftgo, or actually mono?)
-					// Core Bitmap uses 1 byte per pixel even for MONO?
-					// Let's check core/bitmap.go again.
-					// core/bitmap.go: NewBitmap uses make([]byte, pitch*rows) where pitch = width.
-					// So it seems it uses 1 byte per pixel.
-
 					width := currentGlyph.BBX[0]
 					for i := 0; i < width; i++ {
 						byteIdx := i / 8
@@ -106,21 +109,39 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 		case "CHARS":
 			// skip
 		case "STARTCHAR":
+			if len(bdf.Glyphs) >= maxBDFGlyphs {
+				return nil, fmt.Errorf("BDF glyph count exceeds limit %d", maxBDFGlyphs)
+			}
 			currentGlyph = &BDFGlyph{
 				Name: strings.Join(fields[1:], " "),
 			}
 		case "ENCODING":
+			if currentGlyph == nil {
+				return nil, fmt.Errorf("BDF ENCODING outside STARTCHAR")
+			}
 			if len(fields) > 1 {
-				enc, _ := strconv.Atoi(fields[1])
+				enc, err := strconv.Atoi(fields[1])
+				if err != nil {
+					return nil, fmt.Errorf("invalid BDF ENCODING %q: %w", fields[1], err)
+				}
 				currentGlyph.Encoding = enc
 			}
 		case "BBX":
+			if currentGlyph == nil {
+				return nil, fmt.Errorf("BDF BBX outside STARTCHAR")
+			}
 			if len(fields) >= 5 {
 				for i := 0; i < 4; i++ {
-					currentGlyph.BBX[i], _ = strconv.Atoi(fields[i+1])
+					val, err := strconv.Atoi(fields[i+1])
+					if err != nil {
+						return nil, fmt.Errorf("invalid BDF BBX value %q: %w", fields[i+1], err)
+					}
+					currentGlyph.BBX[i] = val
 				}
-				// Allocate bitmap
 				w, h := currentGlyph.BBX[0], currentGlyph.BBX[1]
+				if w < 0 || h < 0 || w > maxBDFBitmapDimension || h > maxBDFBitmapDimension || uint64(w)*uint64(h) > maxBDFBitmapPixels {
+					return nil, fmt.Errorf("BDF BBX dimensions %dx%d out of bounds", w, h)
+				}
 				if w > 0 && h > 0 {
 					bm := core.NewBitmap(w, h)
 					bm.SetPixelMode(api.MODE_MONO)
@@ -128,6 +149,9 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 				}
 			}
 		case "BITMAP":
+			if currentGlyph == nil {
+				return nil, fmt.Errorf("BDF BITMAP outside STARTCHAR")
+			}
 			inBitmap = true
 			y = 0
 		case "ENDCHAR":
@@ -139,7 +163,6 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 			return bdf, nil
 		default:
 			if len(fields) >= 2 {
-				// Potentially a property
 				bdf.Properties[fields[0]] = strings.Join(fields[1:], " ")
 			}
 		}

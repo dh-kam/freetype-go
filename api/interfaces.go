@@ -266,3 +266,102 @@ type FreetypeSystem interface {
 	SetImageDecoder(dec ImageDecoder)
 	GetImageDecoder() ImageDecoder
 }
+
+// --- Polymorphic Glyph Rendering Feature ---
+
+// RenderProfile identifies a polymorphic glyph rendering backend profile.
+type RenderProfile string
+
+const (
+	// RenderProfileFreeType selects the default FreeType-compatible rendering
+	// pipeline (native TrueType hinting, integer pixel placement, classic coverage).
+	RenderProfileFreeType RenderProfile = "freetype"
+	// RenderProfileCanvas2D selects the Canvas2D/Skia-compatible rendering
+	// pipeline (vertical-only light hinting and 1/4-pixel subpixel X positioning).
+	RenderProfileCanvas2D RenderProfile = "canvas2d"
+)
+
+// CFFBlueZone represents a horizontal alignment zone from a CFF Private DICT
+// (BlueValues / OtherBlues) scaled to 26.6 fixed-point pixels.
+type CFFBlueZone struct {
+	Flat26      int32 // Flat alignment coordinate in 26.6 pixels
+	Overshoot26 int32 // Overshoot boundary coordinate in 26.6 pixels
+	IsBottom    bool  // True for bottom/baseline zones, false for top/cap zones
+}
+
+// CFFHStem represents a Type 2 horizontal stem hint in scaled 26.6 pixels.
+// GhostKind is 0 for normal stems, -20 for top ghost stems, and -21 for bottom ghost stems.
+type CFFHStem struct {
+	Bottom26  int32
+	Top26     int32
+	GhostKind int8
+}
+
+// CFFHintMaskSpan associates a CFF Type 2 hintmask bitmask with the starting
+// outline point index where that mask becomes active.
+type CFFHintMaskSpan struct {
+	PointStart int
+	Mask       []byte
+}
+
+// CFFHintData carries font-level and glyph-level CFF vertical hinting metadata
+// in scaled 26.6 fixed-point pixels for polymorphic GlyphRenderer implementations.
+type CFFHintData struct {
+	BlueZones         []CFFBlueZone
+	HStems            []CFFHStem
+	HintMasks         []CFFHintMaskSpan
+	StdHW26           int32
+	BlueFuzz26        int32
+	BlueShift26       int32
+	SuppressOvershoot bool
+}
+
+// RenderRequest carries glyph-level rendering context passed to a polymorphic
+// GlyphRenderer implementation.
+type RenderRequest struct {
+	PointCount   int
+	Mode         RenderMode
+	LoadFlags    int
+	SubpixelX26  int32        // Subpixel X offset in 26.6 fixed-point
+	SubpixelY26  int32        // Subpixel Y offset in 26.6 fixed-point
+	PPEM         int32        // Vertical pixel size (PPEM)
+	StdHW26      int32        // Optional standard horizontal stem width in 26.6 fixed-point
+	IsCFF        bool         // True when the outline originates from CFF/CFF2 data
+	HasFontHints bool         // True when the font defines hinting hints/zones
+	CFFHints     *CFFHintData // Optional decoded CFF Private DICT + charstring vertical hints
+}
+
+// GlyphRenderer defines a polymorphic rendering strategy for hinting,
+// subpixel positioning, and rasterizing glyph outlines into bitmaps.
+type GlyphRenderer interface {
+	// Profile returns the render profile implemented by this renderer.
+	Profile() RenderProfile
+	// HintOutline applies profile-specific hinting to outline in-place.
+	HintOutline(outline Outline, req RenderRequest) error
+	// RenderOutline prepares a bitmap surface and rasterizes outline according to req.
+	RenderOutline(outline Outline, req RenderRequest) (Bitmap, error)
+	// SupportsSubpixelPositioning reports whether layout should preserve fractional
+	// subpixel glyph offsets instead of snapping glyph origins to whole pixels.
+	SupportsSubpixelPositioning() bool
+	// QuantizeSubpixelOffset decomposes a 26.6 pen coordinate into a whole-pixel
+	// origin and a discrete 26.6 subpixel phase for outline rasterization.
+	QuantizeSubpixelOffset(pos26Dot6 int32) (wholePx int, subpixel26Dot6 int32)
+}
+
+// GlyphRendererProvider is optional on FreetypeSystem implementations.
+type GlyphRendererProvider interface {
+	GlyphRenderer() GlyphRenderer
+}
+
+// GetGlyphRenderer returns the configured GlyphRenderer when sys implements
+// GlyphRendererProvider, or nil otherwise.
+func GetGlyphRenderer(sys FreetypeSystem) GlyphRenderer {
+	if sys == nil {
+		return nil
+	}
+	provider, ok := sys.(GlyphRendererProvider)
+	if !ok {
+		return nil
+	}
+	return provider.GlyphRenderer()
+}

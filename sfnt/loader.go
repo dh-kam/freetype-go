@@ -1,8 +1,11 @@
 package sfnt
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"sync"
 
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/cff"
@@ -15,7 +18,14 @@ import (
 	"github.com/dh-kam/freetype-go/var"
 )
 
-const tagTTCF = 0x74746366
+const (
+	tagTTCF = 0x74746366
+	tagLoca = 0x6c6f6361
+	tagGlyf = 0x676c7966
+
+	maxRetainedGlyphBuf = 16384
+	maxRetainedFlagBuf  = 4096
+)
 
 const (
 	outlineTagHasScanMode = 0x04
@@ -196,7 +206,7 @@ func (l *loader) LoadFaceIndex(stream api.Stream, faceIndex int) (api.Face, erro
 	if err := f.scaleCVT(); err != nil {
 		return nil, fmt.Errorf("failed to apply CVT variations: %w", err)
 	}
-	vm.CVT = f.scaledCVT
+	copyIntoVMcvt(vm, f.scaledCVT)
 
 	// Run fpgm once at load time to populate functions/instructions
 	if len(f.fpgm) > 0 {
@@ -204,7 +214,10 @@ func (l *loader) LoadFaceIndex(stream api.Stream, faceIndex int) (api.Face, erro
 		vm.IP = 0
 		vm.Functions = f.funcs
 		vm.Instructions = f.instrs
-		_ = vm.Run()
+		f.fpgmErr = vm.Run()
+		if f.fpgmErr == nil {
+			copy(f.scaledCVT, vm.CVT[:len(f.scaledCVT)])
+		}
 	}
 
 	// Run prep
@@ -252,14 +265,14 @@ func (l *loader) LoadFaceIndex(stream api.Stream, faceIndex int) (api.Face, erro
 	// Parse 'GDEF' table before GSUB/GPOS so lookup flags can use glyph classes
 	// and mark filtering data.
 	if gdefStream, err := f.GetTable("GDEF"); err == nil {
-		if data, err := readStreamData(gdefStream); err == nil {
+		if data, err := readStreamView(gdefStream); err == nil {
 			f.gdef, _ = layout.ParseGDEF(data)
 		}
 	}
 
 	// Parse 'GSUB' table
 	if gsubStream, err := f.GetTable("GSUB"); err == nil {
-		if data, err := readStreamData(gsubStream); err == nil {
+		if data, err := readStreamView(gsubStream); err == nil {
 			f.gsub, _ = layout.ParseGSUB(data)
 			if f.gsub != nil {
 				f.gsub.GDEF = f.gdef
@@ -269,11 +282,18 @@ func (l *loader) LoadFaceIndex(stream api.Stream, faceIndex int) (api.Face, erro
 
 	// Parse 'GPOS' table
 	if gposStream, err := f.GetTable("GPOS"); err == nil {
-		if data, err := readStreamData(gposStream); err == nil {
+		if data, err := readStreamView(gposStream); err == nil {
 			f.gpos, _ = layout.ParseGPOS(data)
 			if f.gpos != nil {
 				f.gpos.GDEF = f.gdef
 			}
+		}
+	}
+
+	// Parse legacy TrueType 'kern' table (used when GPOS has no active 'kern' feature)
+	if kernStream, err := f.GetTable("kern"); err == nil {
+		if data, err := readStreamView(kernStream); err == nil {
+			f.kern, _ = parseKern(data)
 		}
 	}
 
@@ -439,6 +459,7 @@ func sfntDirectoryOffset(stream api.Stream, faceIndex int) (int64, error) {
 
 // Face implements api.Face for SFNT fonts.
 type Face struct {
+	mu              sync.Mutex
 	stream          api.Stream
 	directoryOffset int64
 	tables          map[uint32]Table
@@ -471,6 +492,7 @@ type Face struct {
 	gdef            *layout.GDEF
 	gsub            *layout.GSUB
 	gpos            *layout.GPOS
+	kern            *KernTable
 	fpgm            []byte
 	prep            []byte
 	cvt             []int32
@@ -478,25 +500,67 @@ type Face struct {
 	funcs           map[int32][]byte
 	instrs          map[int32][]byte
 	prepGS          truetype.GraphicsState
+	prepStorage     []int32
+	prepTwilight    truetype.Zone
 	hasPrepGS       bool
+	fpgmErr         error
+	prepErr         error
 	sys             api.FreetypeSystem
+	glyphRenderer   api.GlyphRenderer
 	cff             *cff.CFF
 	glyphSlot       *GlyphSlot
 	xPPEM           int
 	yPPEM           int
 	xScale          int32
 	yScale          int32
+	xScale266       int32
+	yScale266       int32
 	pointSize       int32
 	varEngine       *ftvar.VariationEngine
 	sbix            *SbixTable
 	cblc            *CBLCTable
 	cbdt            *CBDTTable
 	loadedMetrics   map[int]glyphMetrics26Dot6
+	locaBuf         [8]byte
+	hdrBuf          [10]byte
+	simpleBuf       []byte
+	flagBuf         []byte
 }
 
 // UsesCFFOutlines reports whether this SFNT face renders glyph outlines from CFF/CFF2 data.
 func (f *Face) UsesCFFOutlines() bool {
 	return f != nil && f.cff != nil
+}
+
+// SetGlyphRenderer installs a polymorphic api.GlyphRenderer strategy on this face,
+// overriding any renderer configured on the parent FreetypeSystem. Pass nil to
+// fall back to the system renderer or default FreeType pipeline.
+func (f *Face) SetGlyphRenderer(r api.GlyphRenderer) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.glyphRenderer = r
+	f.loadedMetrics = nil
+}
+
+// GlyphRenderer returns the active polymorphic api.GlyphRenderer for this face
+// (face override first, then FreetypeSystem provider, or nil for default FreeType).
+func (f *Face) GlyphRenderer() api.GlyphRenderer {
+	if f == nil {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.activeGlyphRendererLocked()
+}
+
+func (f *Face) activeGlyphRendererLocked() api.GlyphRenderer {
+	if f.glyphRenderer != nil {
+		return f.glyphRenderer
+	}
+	return api.GetGlyphRenderer(f.sys)
 }
 
 type GlyphSlot struct {
@@ -591,6 +655,10 @@ func (f *Face) GetTable(tagStr string) (api.Stream, error) {
 	if !ok {
 		return nil, fmt.Errorf("table %s not found", tagStr)
 	}
+	streamSize := f.stream.Size()
+	if streamSize < 0 || int64(table.Offset) > streamSize || int64(table.Length) > streamSize-int64(table.Offset) {
+		return nil, fmt.Errorf("table %s range [%d,%d) exceeds stream size %d", tagStr, table.Offset, uint64(table.Offset)+uint64(table.Length), streamSize)
+	}
 
 	return &tableStream{
 		base:   f.stream,
@@ -617,13 +685,29 @@ func (f *Face) GetGlyphName(glyphIndex int) (string, bool) {
 	if f.cff != nil {
 		return f.cff.GlyphName(glyphIndex)
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.post.GlyphName(glyphIndex)
+}
+
+func (f *Face) tableRange(tag uint32) (int64, int64, error) {
+	table, ok := f.tables[tag]
+	if !ok {
+		return 0, 0, fmt.Errorf("table %s not found", tagToString(tag))
+	}
+	streamSize := f.stream.Size()
+	if streamSize < 0 || int64(table.Offset) > streamSize || int64(table.Length) > streamSize-int64(table.Offset) {
+		return 0, 0, fmt.Errorf("table %s range [%d,%d) exceeds stream size %d", tagToString(tag), table.Offset, uint64(table.Offset)+uint64(table.Length), streamSize)
+	}
+	return int64(table.Offset), int64(table.Length), nil
 }
 
 func (f *Face) recomputeSizeMetrics() {
 	f.pointSize = int32(f.yPPEM)
 	f.xScale = f.computeScale(f.xPPEM)
 	f.yScale = f.computeScale(f.yPPEM)
+	f.xScale266 = f.computeScale266(f.xPPEM)
+	f.yScale266 = f.computeScale266(f.yPPEM)
 }
 
 func (f *Face) computeScale(ppem int) int32 {
@@ -632,6 +716,14 @@ func (f *Face) computeScale(ppem int) int32 {
 		return 1 << 16
 	}
 	return ftmath.DivFix(int32(ppem), int32(unitsPerEm))
+}
+
+func (f *Face) computeScale266(ppem int) int32 {
+	unitsPerEm := f.GetUnitsPerEm()
+	if unitsPerEm == 0 || ppem <= 0 {
+		return 0
+	}
+	return ftmath.DivFix(int32(ppem<<6), int32(unitsPerEm))
 }
 
 func (f *Face) scaleCVT() error {
@@ -647,14 +739,72 @@ func (f *Face) scaleCVT() error {
 		}
 	}
 	f.scaledCVT = make([]int32, len(f.cvt))
+	cvtScale := f.yScale266 >> 6
 	for i, v := range cvt {
-		f.scaledCVT[i] = f.scaleFUnitsY(v)
+		if f.yScale266 != 0 {
+			f.scaledCVT[i] = ftmath.MulFix(v<<6, cvtScale)
+		} else {
+			f.scaledCVT[i] = f.scaleFUnitsY(v)
+		}
 	}
 	return nil
 }
 
+func copyIntoVMcvt(vm *truetype.ExecutionEnv, src []int32) {
+	if cap(vm.CVT) < len(src) {
+		vm.CVT = make([]int32, len(src))
+	} else {
+		vm.CVT = vm.CVT[:len(src)]
+	}
+	copy(vm.CVT, src)
+}
+
+func cloneTwilightZone(src truetype.Zone) truetype.Zone {
+	var dst truetype.Zone
+	if len(src.Points) > 0 {
+		dst.Points = append([]api.Vector(nil), src.Points...)
+	}
+	if len(src.OriginalPoints) > 0 {
+		dst.OriginalPoints = append([]api.Vector(nil), src.OriginalPoints...)
+	}
+	if len(src.TouchedX) > 0 {
+		dst.TouchedX = append([]bool(nil), src.TouchedX...)
+	}
+	if len(src.TouchedY) > 0 {
+		dst.TouchedY = append([]bool(nil), src.TouchedY...)
+	}
+	if len(src.Tags) > 0 {
+		dst.Tags = append([]byte(nil), src.Tags...)
+	}
+	return dst
+}
+
+func copyIntoTwilightZone(dst *truetype.Zone, src truetype.Zone) {
+	if dst == nil {
+		return
+	}
+	if len(src.Points) > 0 {
+		copy(dst.Points, src.Points)
+	}
+	if len(src.OriginalPoints) > 0 {
+		copy(dst.OriginalPoints, src.OriginalPoints)
+	}
+	if len(src.TouchedX) > 0 {
+		copy(dst.TouchedX, src.TouchedX)
+	}
+	if len(src.TouchedY) > 0 {
+		copy(dst.TouchedY, src.TouchedY)
+	}
+	if len(src.Tags) > 0 {
+		copy(dst.Tags, src.Tags)
+	}
+}
+
 func (f *Face) runPrep() error {
 	f.hasPrepGS = false
+	f.prepStorage = nil
+	f.prepTwilight = truetype.Zone{}
+	f.prepErr = nil
 	if len(f.prep) == 0 {
 		return nil
 	}
@@ -672,20 +822,32 @@ func (f *Face) runPrep() error {
 	vm.IP = 0
 	vm.Functions = f.funcs
 	vm.Instructions = f.instrs
-	vm.CVT = f.scaledCVT
+	copyIntoVMcvt(vm, f.scaledCVT)
 	if err := vm.Run(); err != nil {
+		f.prepErr = err
 		return err
 	}
+	copy(f.scaledCVT, vm.CVT[:len(f.scaledCVT)])
 	f.prepGS = *vm.GS
+	if len(vm.Storage) > 0 {
+		f.prepStorage = append([]int32(nil), vm.Storage...)
+	}
+	f.prepTwilight = cloneTwilightZone(vm.Zones[0])
 	f.hasPrepGS = true
 	return nil
 }
 
 func (f *Face) scaleFUnitsX(v int32) int32 {
+	if f.xScale266 != 0 {
+		return ftmath.MulFix(v, f.xScale266)
+	}
 	return scaleTTFUnits(v, f.xPPEM, f.GetUnitsPerEm())
 }
 
 func (f *Face) scaleFUnitsY(v int32) int32 {
+	if f.yScale266 != 0 {
+		return ftmath.MulFix(v, f.yScale266)
+	}
 	return scaleTTFUnits(v, f.yPPEM, f.GetUnitsPerEm())
 }
 
@@ -742,9 +904,35 @@ func (f *Face) scaleOutline(outline *core.Outline) {
 	if outline == nil {
 		return
 	}
-	for i := range outline.Points {
-		outline.Points[i].X = f.scaleTTOutlineCoordX(outline.Points[i].X)
-		outline.Points[i].Y = f.scaleTTOutlineCoordY(outline.Points[i].Y)
+	unitsPerEm := f.GetUnitsPerEm()
+	xPPEM := f.xPPEM
+	yPPEM := f.yPPEM
+	xScale266 := f.xScale266
+	if xScale266 == 0 && unitsPerEm > 0 && xPPEM > 0 {
+		xScale266 = ftmath.DivFix(int32(xPPEM<<6), int32(unitsPerEm))
+	}
+	yScale266 := f.yScale266
+	if yScale266 == 0 && unitsPerEm > 0 && yPPEM > 0 {
+		yScale266 = ftmath.DivFix(int32(yPPEM<<6), int32(unitsPerEm))
+	}
+	pts := outline.Points
+	for i := range pts {
+		px := pts[i].X
+		if xScale266 != 0 {
+			if px&63 == 0 {
+				pts[i].X = ftmath.MulFix(px>>6, xScale266)
+			} else {
+				pts[i].X = scaleFractionalTTOutlineCoord(px, xPPEM, unitsPerEm)
+			}
+		}
+		py := pts[i].Y
+		if yScale266 != 0 {
+			if py&63 == 0 {
+				pts[i].Y = ftmath.MulFix(py>>6, yScale266)
+			} else {
+				pts[i].Y = scaleFractionalTTOutlineCoord(py, yPPEM, unitsPerEm)
+			}
+		}
 	}
 }
 
@@ -791,11 +979,22 @@ func (f *Face) scaleCFFOutline(outline *core.Outline) {
 	// OpenType CFF glyph coordinates are already in the SFNT design space.
 	// FreeType scales them with head.unitsPerEm; applying the CFF FontMatrix
 	// here double-scales fonts whose Top DICT matrix is 1/unitsPerEm.
+	unitsPerEm := f.GetUnitsPerEm()
 	xScale := f.computeCFFSizeScale(f.xPPEM)
 	yScale := f.computeCFFSizeScale(f.yPPEM)
 	for i := range outline.Points {
-		outline.Points[i].X = ftmath.MulFix(cffDesignUnit(outline.Points[i].X), xScale)
-		outline.Points[i].Y = ftmath.MulFix(cffDesignUnit(outline.Points[i].Y), yScale)
+		px := outline.Points[i].X
+		py := outline.Points[i].Y
+		if px&63 != 0 && unitsPerEm > 0 && f.xPPEM > 0 {
+			outline.Points[i].X = scaleFractionalTTOutlineCoord(px, f.xPPEM, unitsPerEm)
+		} else {
+			outline.Points[i].X = ftmath.MulFix(cffDesignUnit(px), xScale)
+		}
+		if py&63 != 0 && unitsPerEm > 0 && f.yPPEM > 0 {
+			outline.Points[i].Y = scaleFractionalTTOutlineCoord(py, f.yPPEM, unitsPerEm)
+		} else {
+			outline.Points[i].Y = ftmath.MulFix(cffDesignUnit(py), yScale)
+		}
 	}
 }
 
@@ -833,20 +1032,24 @@ func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadF
 	if outline == nil || len(instructions) == 0 {
 		return nil
 	}
+	if f.hasPrepGS && (f.prepGS.InstructControl&0x01) != 0 {
+		return nil
+	}
 
 	points := make([]api.Vector, len(outline.Points))
 	copy(points, outline.Points)
 
-	cvt := make([]int32, len(f.scaledCVT))
-	copy(cvt, f.scaledCVT)
-
 	vm := f.getVM()
 	defer vm.Free()
 	if f.hasPrepGS {
-		*vm.GS = f.prepGS
+		if f.prepGS.InstructControl&0x02 == 0 {
+			*vm.GS = f.prepGS
+		} else {
+			vm.GS.InstructControl = f.prepGS.InstructControl
+		}
 	}
 	f.configureVM(vm, loadFlags)
-	vm.GS.BackwardCompatibility = vm.InterpreterVersion >= 40 && useMinimalSubpixelHinting(loadFlags)
+	vm.GS.BackwardCompatibility = vm.InterpreterVersion >= 40 && useMinimalSubpixelHinting(loadFlags) && (vm.GS.InstructControl&0x04 == 0)
 	if vm.GS.BackwardCompatibility {
 		vm.GS.ProjVector = api.Vector{X: 0x4000, Y: 0}
 		vm.GS.FreeVector = vm.GS.ProjVector
@@ -855,7 +1058,11 @@ func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadF
 
 	vm.Functions = f.funcs
 	vm.Instructions = f.instrs
-	vm.CVT = cvt
+	copyIntoVMcvt(vm, f.scaledCVT)
+	if len(f.prepStorage) > 0 {
+		copy(vm.Storage, f.prepStorage)
+	}
+	copyIntoTwilightZone(&vm.Zones[0], f.prepTwilight)
 	vm.Zones[1] = truetype.Zone{
 		Points:                 points,
 		OriginalPoints:         make([]api.Vector, len(outline.Points)),
@@ -888,7 +1095,7 @@ func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadF
 	if len(vm.Zones[1].Tags) == len(outline.Tags) {
 		copy(outline.Tags, vm.Zones[1].Tags)
 	}
-	copy(f.scaledCVT, cvt)
+	copy(f.scaledCVT, vm.CVT[:len(f.scaledCVT)])
 	return nil
 }
 
@@ -902,6 +1109,8 @@ func applyScanModeTag(tags []byte, scanControl bool, scanType int32) {
 
 // SetVariationNormalizedCoordinates sets normalized variation coordinates in [-1, 1].
 func (f *Face) SetVariationNormalizedCoordinates(coords []float32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.varEngine == nil {
 		return errors.New("font has no variation axes")
 	}
@@ -912,6 +1121,8 @@ func (f *Face) SetVariationNormalizedCoordinates(coords []float32) error {
 
 // SetVariationDesignCoordinates sets design-space variation coordinates.
 func (f *Face) SetVariationDesignCoordinates(coords []ftvar.Fixed) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.varEngine == nil {
 		return errors.New("font has no variation axes")
 	}
@@ -1029,6 +1240,8 @@ func clampUint16Metric(value int32) uint16 {
 }
 
 func (f *Face) SetPixelSizes(width, height int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if width < 0 || height < 0 {
 		return errors.New("pixel size must be non-negative")
 	}
@@ -1067,6 +1280,12 @@ func (f *Face) GetGlyphIndex(char rune) (int, error) {
 }
 
 func (f *Face) GetGlyphMetrics(glyphIndex int) (advance int32, lsb int32, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.getGlyphMetricsLocked(glyphIndex)
+}
+
+func (f *Face) getGlyphMetricsLocked(glyphIndex int) (advance int32, lsb int32, err error) {
 	if glyphIndex < 0 || glyphIndex >= f.GetNumGlyphs() {
 		return 0, 0, fmt.Errorf("glyph index %d out of range", glyphIndex)
 	}
@@ -1084,8 +1303,16 @@ func (f *Face) getGlyphMetricsFUnits(glyphIndex int) (advance int32, lsb int32, 
 	if glyphIndex < 0 || glyphIndex >= f.GetNumGlyphs() {
 		return 0, 0, fmt.Errorf("glyph index %d out of range", glyphIndex)
 	}
-	if metricsGlyphIndex, ok := f.compositeMetricsGlyphIndex(glyphIndex, make(map[int]bool)); ok {
+	var active activeGlyphSet
+	if metricsGlyphIndex, ok := f.compositeMetricsGlyphIndex(glyphIndex, &active); ok {
 		glyphIndex = metricsGlyphIndex
+	}
+	return f.getGlyphMetricsFUnitsDirect(glyphIndex)
+}
+
+func (f *Face) getGlyphMetricsFUnitsDirect(glyphIndex int) (advance int32, lsb int32, err error) {
+	if glyphIndex < 0 || glyphIndex >= f.GetNumGlyphs() {
+		return 0, 0, fmt.Errorf("glyph index %d out of range", glyphIndex)
 	}
 
 	numHMetrics := int(f.hhea.NumberOfHMetrics)
@@ -1120,39 +1347,165 @@ func (f *Face) getGlyphMetricsFUnits(glyphIndex int) (advance int32, lsb int32, 
 	return advance, lsb, nil
 }
 
-func (f *Face) compositeMetricsGlyphIndex(glyphIndex int, active map[int]bool) (int, bool) {
+type activeGlyphSet struct {
+	small    [8]int
+	count    int
+	overflow map[int]bool
+}
+
+func (a *activeGlyphSet) enter(glyphIndex int) bool {
+	for i := 0; i < a.count; i++ {
+		if a.small[i] == glyphIndex {
+			return false
+		}
+	}
+	if a.overflow != nil && a.overflow[glyphIndex] {
+		return false
+	}
+	if a.count < len(a.small) {
+		a.small[a.count] = glyphIndex
+		a.count++
+		return true
+	}
+	if a.overflow == nil {
+		a.overflow = make(map[int]bool)
+	}
+	a.overflow[glyphIndex] = true
+	return true
+}
+
+func (a *activeGlyphSet) leave(glyphIndex int) {
+	if a.overflow != nil {
+		if a.overflow[glyphIndex] {
+			delete(a.overflow, glyphIndex)
+			return
+		}
+	}
+	for i := a.count - 1; i >= 0; i-- {
+		if a.small[i] == glyphIndex {
+			a.small[i] = a.small[a.count-1]
+			a.count--
+			return
+		}
+	}
+}
+
+func (f *Face) readLocaRange(glyphIndex int) (absOffset int64, length int64, err error) {
+	if glyphIndex < 0 || glyphIndex >= f.GetNumGlyphs() {
+		return 0, 0, fmt.Errorf("glyph index %d out of range", glyphIndex)
+	}
+	locaBase, locaLen, err := f.tableRange(tagLoca)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	var offset, glyphLen uint32
+	if f.head.IndexToLocFormat == 0 {
+		relOff := int64(glyphIndex * 2)
+		if relOff < 0 || relOff+4 > locaLen {
+			return 0, 0, io.EOF
+		}
+		var b []byte
+		if bs, ok := f.stream.(bytesStream); ok {
+			if raw := bs.Bytes(); raw != nil {
+				b = raw[locaBase+relOff : locaBase+relOff+4]
+			}
+		}
+		if b == nil {
+			if err := readExactAt(f.stream, f.locaBuf[:4], locaBase+relOff); err != nil {
+				return 0, 0, err
+			}
+			b = f.locaBuf[:4]
+		}
+		o1 := binary.BigEndian.Uint16(b[0:2])
+		o2 := binary.BigEndian.Uint16(b[2:4])
+		if o2 < o1 {
+			return 0, 0, fmt.Errorf("loca offsets are not monotonic for glyph %d", glyphIndex)
+		}
+		offset = uint32(o1) * 2
+		glyphLen = uint32(o2)*2 - offset
+	} else if f.head.IndexToLocFormat == 1 {
+		relOff := int64(glyphIndex * 4)
+		if relOff < 0 || relOff+8 > locaLen {
+			return 0, 0, io.EOF
+		}
+		var b []byte
+		if bs, ok := f.stream.(bytesStream); ok {
+			if raw := bs.Bytes(); raw != nil {
+				b = raw[locaBase+relOff : locaBase+relOff+8]
+			}
+		}
+		if b == nil {
+			if err := readExactAt(f.stream, f.locaBuf[:8], locaBase+relOff); err != nil {
+				return 0, 0, err
+			}
+			b = f.locaBuf[:8]
+		}
+		o1 := binary.BigEndian.Uint32(b[0:4])
+		o2 := binary.BigEndian.Uint32(b[4:8])
+		if o2 < o1 {
+			return 0, 0, fmt.Errorf("loca offsets are not monotonic for glyph %d", glyphIndex)
+		}
+		offset = o1
+		glyphLen = o2 - offset
+	} else {
+		return 0, 0, fmt.Errorf("unsupported indexToLocFormat %d", f.head.IndexToLocFormat)
+	}
+
+	glyfBase, glyfLen, err := f.tableRange(tagGlyf)
+	if err != nil {
+		return 0, 0, err
+	}
+	if int64(offset) > glyfLen || int64(glyphLen) > glyfLen-int64(offset) {
+		return 0, 0, fmt.Errorf("glyph %d range [%d,%d) exceeds glyf table length %d", glyphIndex, offset, offset+glyphLen, glyfLen)
+	}
+	return glyfBase + int64(offset), int64(glyphLen), nil
+}
+
+func (f *Face) compositeMetricsGlyphIndex(glyphIndex int, active *activeGlyphSet) (int, bool) {
 	if glyphIndex < 0 || glyphIndex >= f.GetNumGlyphs() {
 		return 0, false
 	}
-	if active[glyphIndex] {
+	if !active.enter(glyphIndex) {
 		return 0, false
 	}
-	active[glyphIndex] = true
-	defer delete(active, glyphIndex)
+	defer active.leave(glyphIndex)
 
-	glyphStream, err := f.glyphDataStream(glyphIndex)
-	if err != nil || glyphStream == nil || glyphStream.Size() < glyphHeaderSize {
-		return 0, false
-	}
-	numberOfContours, err := readInt16(glyphStream, 0)
-	if err != nil || numberOfContours >= 0 {
+	absOffset, length, err := f.readLocaRange(glyphIndex)
+	if err != nil || length < glyphHeaderSize {
 		return 0, false
 	}
 
-	currOffset := int64(10)
+	var data []byte
+	if bs, ok := f.stream.(bytesStream); ok {
+		if raw := bs.Bytes(); raw != nil && absOffset >= 0 && absOffset+length <= int64(len(raw)) {
+			data = raw[absOffset : absOffset+length]
+		}
+	}
+	if data == nil {
+		if err := readExactAt(f.stream, f.hdrBuf[:2], absOffset); err != nil {
+			return 0, false
+		}
+		if int16(binary.BigEndian.Uint16(f.hdrBuf[:2])) >= 0 {
+			return 0, false
+		}
+		data = make([]byte, int(length))
+		if err := readExactAt(f.stream, data, absOffset); err != nil {
+			return 0, false
+		}
+	} else if int16(binary.BigEndian.Uint16(data[0:2])) >= 0 {
+		return 0, false
+	}
+
+	currOffset := 10
 	selectedGlyph := -1
 	for {
-		flags, err := readUint16(glyphStream, currOffset)
-		if err != nil {
+		if currOffset+4 > len(data) {
 			return 0, false
 		}
-		currOffset += 2
-
-		subGlyphIndex, err := readUint16(glyphStream, currOffset)
-		if err != nil {
-			return 0, false
-		}
-		currOffset += 2
+		flags := binary.BigEndian.Uint16(data[currOffset : currOffset+2])
+		subGlyphIndex := binary.BigEndian.Uint16(data[currOffset+2 : currOffset+4])
+		currOffset += 4
 
 		if flags&ARG_1_AND_2_ARE_WORDS != 0 {
 			currOffset += 4
@@ -1186,85 +1539,80 @@ func (f *Face) compositeMetricsGlyphIndex(glyphIndex int, active map[int]bool) (
 	return selectedGlyph, true
 }
 
-func (f *Face) glyphDataStream(glyphIndex int) (api.Stream, error) {
-	if glyphIndex < 0 || glyphIndex >= f.GetNumGlyphs() {
-		return nil, fmt.Errorf("glyph index %d out of range", glyphIndex)
-	}
-	locaStream, err := f.GetTable("loca")
-	if err != nil {
-		return nil, err
-	}
-
-	var offset, length uint32
-	if f.head.IndexToLocFormat == 0 {
-		o1, err := readUint16(locaStream, int64(glyphIndex*2))
-		if err != nil {
-			return nil, err
-		}
-		o2, err := readUint16(locaStream, int64((glyphIndex+1)*2))
-		if err != nil {
-			return nil, err
-		}
-		if o2 < o1 {
-			return nil, fmt.Errorf("loca offsets are not monotonic for glyph %d", glyphIndex)
-		}
-		offset = uint32(o1) * 2
-		length = uint32(o2)*2 - offset
-	} else if f.head.IndexToLocFormat == 1 {
-		o1, err := readUint32(locaStream, int64(glyphIndex*4))
-		if err != nil {
-			return nil, err
-		}
-		o2, err := readUint32(locaStream, int64((glyphIndex+1)*4))
-		if err != nil {
-			return nil, err
-		}
-		if o2 < o1 {
-			return nil, fmt.Errorf("loca offsets are not monotonic for glyph %d", glyphIndex)
-		}
-		offset = o1
-		length = o2 - offset
-	} else {
-		return nil, fmt.Errorf("unsupported indexToLocFormat %d", f.head.IndexToLocFormat)
-	}
-
-	glyfStream, err := f.GetTable("glyf")
-	if err != nil {
-		return nil, err
-	}
-	if int64(offset) > glyfStream.Size() || int64(length) > glyfStream.Size()-int64(offset) {
-		return nil, fmt.Errorf("glyph %d range [%d,%d) exceeds glyf table length %d", glyphIndex, offset, offset+length, glyfStream.Size())
-	}
-	return &tableStream{
-		base:   glyfStream,
-		offset: int64(offset),
-		length: int64(length),
-	}, nil
+// ShapedPosition holds separate advance and placement offsets in 26.6 fixed-point pixels.
+type ShapedPosition struct {
+	XAdvance     int32
+	YAdvance     int32
+	XPlacement   int32
+	YPlacement   int32
+	GPOSXAdvance int32
+	GPOSYAdvance int32
 }
 
 func (f *Face) Shape(text string) ([]int, []api.Vector) {
+	glyphs, detailed := f.ShapeDetailed(text)
+	positions := make([]api.Vector, len(detailed))
+	for i, p := range detailed {
+		positions[i] = api.Vector{
+			X: p.XAdvance + p.XPlacement,
+			Y: p.YAdvance + p.YPlacement,
+		}
+	}
+	return glyphs, positions
+}
+
+// ShapeDetailed shapes horizontal text using default-on OpenType GSUB/GPOS features
+// and returns separate glyph advances and placement offsets in 26.6 fixed-point pixels.
+func (f *Face) ShapeDetailed(text string) ([]int, []ShapedPosition) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	glyphs := make([]int, 0, len(text))
 	for _, r := range text {
 		gid, _ := f.GetGlyphIndex(r)
 		glyphs = append(glyphs, gid)
 	}
 
+	scriptTag := layout.DetectOpenTypeScriptTag(text)
+
 	if f.gsub != nil {
-		glyphs = f.gsub.Substitute(glyphs)
+		glyphs = f.gsub.SubstituteDefaultForScript(glyphs, scriptTag)
 	}
 
-	positions := make([]api.Vector, len(glyphs))
+	positions := make([]ShapedPosition, len(glyphs))
 	// Basic positioning using hmtx
 	for i, gid := range glyphs {
-		advance, _, _ := f.GetGlyphMetrics(gid)
-		positions[i].X = advance
+		advance, _, _ := f.getGlyphMetricsLocked(gid)
+		positions[i].XAdvance = advance
 	}
 
 	if f.gpos != nil {
-		adjustments := f.gpos.Position(glyphs)
+		adjustments := f.gpos.PositionDefaultDetailedForScript(glyphs, scriptTag)
 		for i := range positions {
-			positions[i].X += f.scaleFUnitsX(adjustments[i].X)
-			positions[i].Y += f.scaleFUnitsY(adjustments[i].Y)
+			if i >= len(adjustments) {
+				break
+			}
+			gposXAdv := f.scaleFUnitsX(adjustments[i].XAdvance)
+			gposYAdv := f.scaleFUnitsY(adjustments[i].YAdvance)
+			positions[i].GPOSXAdvance = gposXAdv
+			positions[i].GPOSYAdvance = gposYAdv
+			positions[i].XAdvance += gposXAdv
+			positions[i].YAdvance += gposYAdv
+			positions[i].XPlacement += f.scaleFUnitsX(adjustments[i].XPlacement)
+			positions[i].YPlacement += f.scaleFUnitsY(adjustments[i].YPlacement)
+		}
+	}
+
+	// Fall back to legacy TrueType 'kern' table only when GPOS does not provide
+	// an active horizontal 'kern' feature for the detected script.
+	if f.kern != nil && (f.gpos == nil || !f.gpos.HasKernFeatureForScript(scriptTag)) {
+		for i := 0; i+1 < len(glyphs); i++ {
+			kernFU := f.kern.Pair(glyphs[i], glyphs[i+1])
+			if kernFU != 0 {
+				kern26 := f.scaleFUnitsX(kernFU)
+				positions[i].GPOSXAdvance += kern26
+				positions[i].XAdvance += kern26
+			}
 		}
 	}
 
@@ -1293,9 +1641,10 @@ const (
 )
 
 type glyphLoadContext struct {
-	active         map[int]bool
+	active         activeGlyphSet
 	depth          int
 	componentCount int
+	compScratch    []byte
 }
 
 type glyphBBox struct {
@@ -1317,9 +1666,149 @@ type glyphLoadResult struct {
 	metricPointEnd   int
 	metrics          glyphMetrics26Dot6
 	hasMetrics       bool
+	hasBytecodeHints bool
 }
 
 func (f *Face) LoadGlyph(glyphIndex int, loadFlags int) (api.GlyphSlot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.loadGlyphLocked(glyphIndex, loadFlags, 0, 0)
+}
+
+// LoadGlyphWithSubpixel loads and optionally rasterizes a glyph with explicit
+// 26.6 subpixel phase offsets when a subpixel-capable GlyphRenderer (such as
+// Canvas2DRenderer) is active.
+func (f *Face) LoadGlyphWithSubpixel(glyphIndex int, loadFlags int, subpixelX26, subpixelY26 int32) (api.GlyphSlot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.loadGlyphLocked(glyphIndex, loadFlags, subpixelX26, subpixelY26)
+}
+
+func roundFloatToInt32(v float64) int32 {
+	if v >= 0 {
+		return int32(v + 0.5)
+	}
+	return int32(v - 0.5)
+}
+
+func (f *Face) cffHintDataLocked(glyphIndex int, glyphHints cff.GlyphHints) (stdHW26 int32, hasHints bool, hintData *api.CFFHintData) {
+	if f.cff == nil || len(f.cff.FontDicts) == 0 {
+		return 0, false, nil
+	}
+	fdIdx := 0
+	if f.cff.FDSelect != nil {
+		if idx, err := f.cff.FDSelect.FDIndex(glyphIndex); err == nil && idx >= 0 && idx < len(f.cff.FontDicts) {
+			fdIdx = idx
+		}
+	}
+	priv := f.cff.FontDicts[fdIdx].PrivateDict.Dict
+	if priv == nil {
+		return 0, false, nil
+	}
+	// Standard CFF Private DICT vertical hinting keys:
+	//   6    = BlueValues (delta-encoded pairs; pair 0 is bottom/baseline, rest are top)
+	//   7    = OtherBlues (delta-encoded bottom pairs)
+	//   10   = StdHW
+	//   3081 = 12<<8|9  BlueScale (default 0.039625)
+	//   3082 = 12<<8|10 BlueShift (default 7)
+	//   3083 = 12<<8|11 BlueFuzz  (default 1)
+	//   3084 = 12<<8|12 StemSnapH
+	if len(priv[6]) > 0 || len(priv[7]) > 0 || len(priv[3084]) > 0 {
+		hasHints = true
+	}
+	if vals := priv[10]; len(vals) > 0 && vals[0] > 0 {
+		stdHW26 = f.scaleFUnitsY(roundFloatToInt32(vals[0]))
+		hasHints = true
+	}
+	if !hasHints && len(glyphHints.HStems) == 0 {
+		return stdHW26, false, nil
+	}
+
+	blueScale := 0.039625
+	if vals := priv[3081]; len(vals) > 0 && vals[0] > 0 {
+		blueScale = vals[0]
+	}
+	blueShiftFU := 7.0
+	if vals := priv[3082]; len(vals) > 0 && vals[0] >= 0 {
+		blueShiftFU = vals[0]
+	}
+	blueFuzzFU := 1.0
+	if vals := priv[3083]; len(vals) > 0 && vals[0] >= 0 {
+		blueFuzzFU = vals[0]
+	}
+
+	upm := float64(f.head.UnitsPerEm)
+	if upm <= 0 {
+		upm = 1000
+	}
+	suppressOvershoot := (float64(f.yPPEM) / upm) < blueScale
+
+	var zones []api.CFFBlueZone
+	appendBlues := func(vals []float64, allBottom bool) {
+		var cur float64
+		for i := 0; i+1 < len(vals); i += 2 {
+			cur += vals[i]
+			lo := cur
+			cur += vals[i+1]
+			hi := cur
+			isBottom := allBottom || i == 0
+			var flatFU, overshootFU float64
+			if isBottom {
+				overshootFU = lo
+				flatFU = hi
+			} else {
+				flatFU = lo
+				overshootFU = hi
+			}
+			zones = append(zones, api.CFFBlueZone{
+				Flat26:      f.scaleFUnitsY(roundFloatToInt32(flatFU)),
+				Overshoot26: f.scaleFUnitsY(roundFloatToInt32(overshootFU)),
+				IsBottom:    isBottom,
+			})
+		}
+	}
+	appendBlues(priv[6], false)
+	appendBlues(priv[7], true)
+
+	hStems := make([]api.CFFHStem, 0, len(glyphHints.HStems))
+	for _, hs := range glyphHints.HStems {
+		var ghostKind int8
+		if hs.DY == -20 {
+			ghostKind = -20
+		} else if hs.DY == -21 {
+			ghostKind = -21
+		}
+		hStems = append(hStems, api.CFFHStem{
+			Bottom26:  f.scaleFUnitsY(roundFloatToInt32(hs.Y)),
+			Top26:     f.scaleFUnitsY(roundFloatToInt32(hs.Y + hs.DY)),
+			GhostKind: ghostKind,
+		})
+	}
+
+	var masks []api.CFFHintMaskSpan
+	if len(glyphHints.HintMasks) > 0 {
+		masks = make([]api.CFFHintMaskSpan, len(glyphHints.HintMasks))
+		for i, m := range glyphHints.HintMasks {
+			masks[i] = api.CFFHintMaskSpan{
+				PointStart: m.PointStart,
+				Mask:       m.Mask,
+			}
+		}
+	}
+
+	hintData = &api.CFFHintData{
+		BlueZones:         zones,
+		HStems:            hStems,
+		HintMasks:         masks,
+		StdHW26:           stdHW26,
+		BlueFuzz26:        f.scaleFUnitsY(roundFloatToInt32(blueFuzzFU)),
+		BlueShift26:       f.scaleFUnitsY(roundFloatToInt32(blueShiftFU)),
+		SuppressOvershoot: suppressOvershoot,
+	}
+	return stdHW26, hasHints, hintData
+}
+
+func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpixelY26 int32) (api.GlyphSlot, error) {
 	var imagePayload []byte
 
 	if loadFlags&(api.LoadNoBitmap|api.LoadNoScale) == 0 {
@@ -1348,9 +1837,11 @@ func (f *Face) LoadGlyph(glyphIndex int, loadFlags int) (api.GlyphSlot, error) {
 		}
 	}
 
+	renderer := f.activeGlyphRendererLocked()
+
 	if f.cff != nil {
 		f.syncCFFVariationCoordinates()
-		outline, err := f.cff.LoadGlyphOutlineAt(glyphIndex, f.normalizedVariationCoordinates64())
+		outline, glyphHints, err := f.cff.LoadGlyphOutlineWithHintsAt(glyphIndex, f.normalizedVariationCoordinates64())
 		if err != nil {
 			if decodedImage != nil {
 				slot := &GlyphSlot{image: decodedImage}
@@ -1362,7 +1853,25 @@ func (f *Face) LoadGlyph(glyphIndex int, loadFlags int) (api.GlyphSlot, error) {
 		if loadFlags&api.LoadNoScale == 0 {
 			f.scaleCFFOutline(outline)
 		}
-		bitmap, err := f.renderGlyphBitmap(outline, loadFlags)
+		stdHW26, hasCFFHints, cffHintData := f.cffHintDataLocked(glyphIndex, glyphHints)
+		req := api.RenderRequest{
+			PointCount:   realPointCount(outline),
+			Mode:         renderModeForLoadFlags(loadFlags),
+			LoadFlags:    loadFlags,
+			SubpixelX26:  subpixelX26,
+			SubpixelY26:  subpixelY26,
+			PPEM:         int32(f.yPPEM),
+			StdHW26:      stdHW26,
+			IsCFF:        true,
+			HasFontHints: hasCFFHints,
+			CFFHints:     cffHintData,
+		}
+		if renderer != nil && loadFlags&api.LoadNoScale == 0 {
+			if err := renderer.HintOutline(outline, req); err != nil {
+				return nil, err
+			}
+		}
+		bitmap, err := f.renderGlyphBitmapWithRequest(outline, req, renderer)
 		if err != nil {
 			return nil, err
 		}
@@ -1375,11 +1884,50 @@ func (f *Face) LoadGlyph(glyphIndex int, loadFlags int) (api.GlyphSlot, error) {
 		if syntheticVertAdvance == 0 {
 			f.applyCFFVerticalSlotMetrics(glyphIndex, loadFlags, &slotMetrics)
 		}
-		slot := &GlyphSlot{outline: outline, bitmap: bitmap, image: decodedImage, slotMetrics: slotMetrics, hasSlotMetrics: hasSlotMetrics}
+		if shouldGridFitSlotMetrics(loadFlags) {
+			if renderer == nil || !renderer.SupportsSubpixelPositioning() {
+				slotMetrics.HoriAdvance = roundToPixel26Dot6(slotMetrics.HoriAdvance)
+			}
+			slotMetrics.VertAdvance = roundToPixel26Dot6(slotMetrics.VertAdvance)
+			if hasMetrics {
+				metrics.advance = slotMetrics.HoriAdvance
+			}
+		}
+		slot := &GlyphSlot{
+			outline:        outline,
+			bitmap:         bitmap,
+			image:          decodedImage,
+			metrics:        metrics,
+			hasMetrics:     hasMetrics,
+			slotMetrics:    slotMetrics,
+			hasSlotMetrics: hasSlotMetrics,
+		}
+		if hasMetrics && loadFlags&api.LoadNoScale == 0 {
+			f.rememberLoadedMetrics(glyphIndex, metrics)
+		}
 		f.glyphSlot = slot
 		return slot, nil
 	}
-	result, err := f.loadGlyphInternal(glyphIndex, loadFlags)
+
+	forceCanvas2DLight := renderer != nil && renderer.Profile() == api.RenderProfileCanvas2D &&
+		shouldHintGlyph(loadFlags) && loadFlags&(api.LoadForceAutohint|api.LoadTargetLight) != 0
+
+	if !forceCanvas2DLight && loadFlags&api.LoadPedantic != 0 && shouldHintGlyph(loadFlags) {
+		if f.fpgmErr != nil {
+			return nil, fmt.Errorf("pedantic fpgm execution failed: %w", f.fpgmErr)
+		}
+		if f.prepErr != nil {
+			return nil, fmt.Errorf("pedantic prep execution failed: %w", f.prepErr)
+		}
+	}
+
+	internalLoadFlags := loadFlags
+	if forceCanvas2DLight {
+		// Bypass native TrueType bytecode when light/auto hinting is explicitly requested.
+		internalLoadFlags |= api.LoadNoHinting
+	}
+
+	result, err := f.loadGlyphInternal(glyphIndex, internalLoadFlags)
 	if err != nil {
 		if decodedImage != nil {
 			slot := &GlyphSlot{image: decodedImage}
@@ -1394,20 +1942,60 @@ func (f *Face) LoadGlyph(glyphIndex int, loadFlags int) (api.GlyphSlot, error) {
 			result.hasMetrics = true
 		}
 	}
+	hasNativeTTHints := !forceCanvas2DLight && (result.hasBytecodeHints || len(f.fpgm) > 0 || len(f.prep) > 0)
+	useCanvas2DLight := renderer != nil && renderer.Profile() == api.RenderProfileCanvas2D && shouldHintGlyph(loadFlags) && !hasNativeTTHints
+
 	slotMetrics, hasSlotMetrics := glyphSlotMetricsFromOutline(result.outline, result.realPointCount, result.metrics, result.hasMetrics, 0)
 	if !f.hasExplicitVerticalMetrics() {
 		f.applySyntheticVerticalSlotMetrics(loadFlags, &slotMetrics)
 	}
-	if shouldGridFitSlotMetrics(loadFlags) {
+	if !useCanvas2DLight && shouldGridFitSlotMetrics(loadFlags) {
 		gridFitSlotMetricsFromOutline(result.outline, result.realPointCount, &slotMetrics)
+		if renderer != nil && renderer.SupportsSubpixelPositioning() {
+			if linearMetrics, ok := f.glyphMetricsForLoadFlags(glyphIndex, loadFlags); ok {
+				slotMetrics.HoriAdvance = linearMetrics.advance
+			}
+		} else {
+			slotMetrics.HoriAdvance = roundToPixel26Dot6(slotMetrics.HoriAdvance)
+		}
 		if result.hasMetrics {
-			result.metrics.advance = roundToPixel26Dot6(slotMetrics.HoriAdvance)
+			result.metrics.advance = slotMetrics.HoriAdvance
 			result.metrics.lsb = slotMetrics.HoriBearingX
-			slotMetrics.HoriAdvance = result.metrics.advance
 		}
 	}
 	outline := stripGlyphPhantomsAndApplyOrigin(result.outline, result.realPointCount)
-	bitmap, err := f.renderGlyphBitmap(outline, loadFlags)
+	req := api.RenderRequest{
+		PointCount:   realPointCount(outline),
+		Mode:         renderModeForLoadFlags(loadFlags),
+		LoadFlags:    loadFlags,
+		SubpixelX26:  subpixelX26,
+		SubpixelY26:  subpixelY26,
+		PPEM:         int32(f.yPPEM),
+		IsCFF:        false,
+		HasFontHints: hasNativeTTHints,
+	}
+	if renderer != nil && loadFlags&api.LoadNoScale == 0 {
+		if err := renderer.HintOutline(outline, req); err != nil {
+			return nil, err
+		}
+	}
+	if useCanvas2DLight {
+		if minX, minY, maxX, maxY, ok := outlineBounds(outline, realPointCount(outline)); ok {
+			slotMetrics.Width = maxX - minX
+			slotMetrics.Height = maxY - minY
+			slotMetrics.HoriBearingY = maxY
+		}
+		if shouldGridFitSlotMetrics(loadFlags) {
+			if !renderer.SupportsSubpixelPositioning() {
+				slotMetrics.HoriAdvance = roundToPixel26Dot6(slotMetrics.HoriAdvance)
+			}
+			slotMetrics.VertAdvance = roundToPixel26Dot6(slotMetrics.VertAdvance)
+			if result.hasMetrics {
+				result.metrics.advance = slotMetrics.HoriAdvance
+			}
+		}
+	}
+	bitmap, err := f.renderGlyphBitmapWithRequest(outline, req, renderer)
 	if err != nil {
 		return nil, err
 	}
@@ -1449,12 +2037,26 @@ func embeddedBitmapRequestPPEM(ppem int) uint16 {
 }
 
 func (f *Face) renderGlyphBitmap(outline *core.Outline, loadFlags int) (api.Bitmap, error) {
-	if loadFlags&api.LoadRender == 0 {
+	req := api.RenderRequest{
+		PointCount: realPointCount(outline),
+		Mode:       renderModeForLoadFlags(loadFlags),
+		LoadFlags:  loadFlags,
+		PPEM:       int32(f.yPPEM),
+		IsCFF:      f.cff != nil,
+	}
+	return f.renderGlyphBitmapWithRequest(outline, req, f.activeGlyphRendererLocked())
+}
+
+func (f *Face) renderGlyphBitmapWithRequest(outline *core.Outline, req api.RenderRequest, renderer api.GlyphRenderer) (api.Bitmap, error) {
+	if req.LoadFlags&api.LoadRender == 0 {
 		return nil, nil
 	}
 
-	mode := renderModeForLoadFlags(loadFlags)
-	renderOutline, bitmap, _, ok := core.PrepareBitmapForOutline(outline, realPointCount(outline), mode)
+	if renderer != nil {
+		return renderer.RenderOutline(outline, req)
+	}
+
+	renderOutline, bitmap, _, ok := core.PrepareBitmapForOutline(outline, req.PointCount, req.Mode)
 	if !ok {
 		return nil, nil
 	}
@@ -1677,139 +2279,110 @@ func ceil26Dot6(v int32) int32 {
 	return -floor26Dot6(-v)
 }
 
-func (f *Face) loadGlyphInternal(glyphIndex int, loadFlags int) (*glyphLoadResult, error) {
-	return f.loadGlyphInternalWithContext(glyphIndex, loadFlags, &glyphLoadContext{
-		active: make(map[int]bool),
-	})
+func (f *Face) loadGlyphInternal(glyphIndex int, loadFlags int) (glyphLoadResult, error) {
+	var ctx glyphLoadContext
+	return f.loadGlyphInternalWithContext(glyphIndex, loadFlags, &ctx)
 }
 
-func (f *Face) loadGlyphInternalWithContext(glyphIndex int, loadFlags int, ctx *glyphLoadContext) (*glyphLoadResult, error) {
+func (f *Face) loadGlyphInternalWithContext(glyphIndex int, loadFlags int, ctx *glyphLoadContext) (glyphLoadResult, error) {
 	if glyphIndex < 0 || glyphIndex >= f.GetNumGlyphs() {
-		return nil, fmt.Errorf("glyph index %d out of range", glyphIndex)
+		return glyphLoadResult{}, fmt.Errorf("glyph index %d out of range", glyphIndex)
 	}
 	if ctx == nil {
-		ctx = &glyphLoadContext{active: make(map[int]bool)}
-	}
-	if ctx.active == nil {
-		ctx.active = make(map[int]bool)
+		ctx = &glyphLoadContext{}
 	}
 	if ctx.depth > maxCompositeGlyphDepth {
-		return nil, fmt.Errorf("composite glyph depth exceeded at glyph %d", glyphIndex)
+		return glyphLoadResult{}, fmt.Errorf("composite glyph depth exceeded at glyph %d", glyphIndex)
 	}
-	if ctx.active[glyphIndex] {
-		return nil, fmt.Errorf("composite glyph cycle references glyph %d", glyphIndex)
+	if !ctx.active.enter(glyphIndex) {
+		return glyphLoadResult{}, fmt.Errorf("composite glyph cycle references glyph %d", glyphIndex)
 	}
-	ctx.active[glyphIndex] = true
-	defer delete(ctx.active, glyphIndex)
+	defer ctx.active.leave(glyphIndex)
 
-	locaStream, err := f.GetTable("loca")
+	absOffset, length, err := f.readLocaRange(glyphIndex)
 	if err != nil {
-		return nil, err
+		return glyphLoadResult{}, err
 	}
-
-	var offset, length uint32
-	if f.head.IndexToLocFormat == 0 {
-		// Short format (uint16)
-		o1, err := readUint16(locaStream, int64(glyphIndex*2))
-		if err != nil {
-			return nil, err
-		}
-		o2, err := readUint16(locaStream, int64((glyphIndex+1)*2))
-		if err != nil {
-			return nil, err
-		}
-		if o2 < o1 {
-			return nil, fmt.Errorf("loca offsets are not monotonic for glyph %d", glyphIndex)
-		}
-		offset = uint32(o1) * 2
-		length = uint32(o2)*2 - offset
-	} else if f.head.IndexToLocFormat == 1 {
-		// Long format (uint32)
-		o1, err := readUint32(locaStream, int64(glyphIndex*4))
-		if err != nil {
-			return nil, err
-		}
-		o2, err := readUint32(locaStream, int64((glyphIndex+1)*4))
-		if err != nil {
-			return nil, err
-		}
-		if o2 < o1 {
-			return nil, fmt.Errorf("loca offsets are not monotonic for glyph %d", glyphIndex)
-		}
-		offset = o1
-		length = o2 - offset
-	} else {
-		return nil, fmt.Errorf("unsupported indexToLocFormat %d", f.head.IndexToLocFormat)
-	}
-
-	glyfStream, err := f.GetTable("glyf")
-	if err != nil {
-		return nil, err
-	}
-	if int64(offset) > glyfStream.Size() || int64(length) > glyfStream.Size()-int64(offset) {
-		return nil, fmt.Errorf("glyph %d range [%d,%d) exceeds glyf table length %d", glyphIndex, offset, offset+length, glyfStream.Size())
-	}
-
 	if length == 0 {
 		// Empty glyph
-		return &glyphLoadResult{outline: &core.Outline{}}, nil
-	}
-
-	return f.parseGlyph(glyfStream, int64(offset), int64(length), glyphIndex, loadFlags, ctx)
-}
-
-func (f *Face) parseGlyph(s api.Stream, offset int64, length int64, glyphIndex int, loadFlags int, ctx *glyphLoadContext) (*glyphLoadResult, error) {
-	if offset < 0 || length < 0 || offset > s.Size() || length > s.Size()-offset {
-		return nil, fmt.Errorf("glyph %d range [%d,%d) exceeds stream length %d", glyphIndex, offset, offset+length, s.Size())
+		return glyphLoadResult{outline: &core.Outline{}}, nil
 	}
 	if length < glyphHeaderSize {
-		return nil, fmt.Errorf("glyph %d is too short: %d bytes", glyphIndex, length)
+		return glyphLoadResult{}, fmt.Errorf("glyph %d is too short: %d bytes", glyphIndex, length)
 	}
 
-	glyphStream := &tableStream{
-		base:   s,
-		offset: offset,
-		length: length,
+	var data []byte
+	compScratchBase := -1
+	if bs, ok := f.stream.(bytesStream); ok {
+		if raw := bs.Bytes(); raw != nil && absOffset >= 0 && absOffset+length <= int64(len(raw)) {
+			data = raw[absOffset : absOffset+length]
+		}
+	}
+	if data == nil {
+		// Peek header to distinguish simple vs composite without retaining composite bytes in f.simpleBuf.
+		if err := readExactAt(f.stream, f.hdrBuf[:], absOffset); err != nil {
+			return glyphLoadResult{}, err
+		}
+		if int16(binary.BigEndian.Uint16(f.hdrBuf[0:2])) >= 0 {
+			n := int(length)
+			if cap(f.simpleBuf) < n {
+				f.simpleBuf = make([]byte, n)
+			} else {
+				f.simpleBuf = f.simpleBuf[:n]
+			}
+			copy(f.simpleBuf[:10], f.hdrBuf[:])
+			if n > 10 {
+				if err := readExactAt(f.stream, f.simpleBuf[10:n], absOffset+10); err != nil {
+					return glyphLoadResult{}, err
+				}
+			}
+			data = f.simpleBuf
+			defer func() {
+				if cap(f.simpleBuf) > maxRetainedGlyphBuf {
+					f.simpleBuf = nil
+				}
+			}()
+		} else {
+			n := int(length)
+			compScratchBase = len(ctx.compScratch)
+			if cap(ctx.compScratch)-compScratchBase < n {
+				grown := make([]byte, compScratchBase+n)
+				copy(grown, ctx.compScratch)
+				ctx.compScratch = grown
+			} else {
+				ctx.compScratch = ctx.compScratch[:compScratchBase+n]
+			}
+			buf := ctx.compScratch[compScratchBase : compScratchBase+n]
+			copy(buf[:10], f.hdrBuf[:])
+			if n > 10 {
+				if err := readExactAt(f.stream, buf[10:n], absOffset+10); err != nil {
+					ctx.compScratch = ctx.compScratch[:compScratchBase]
+					return glyphLoadResult{}, err
+				}
+			}
+			data = buf
+			defer func() {
+				ctx.compScratch = ctx.compScratch[:compScratchBase]
+			}()
+		}
 	}
 
-	numberOfContours, err := readInt16(glyphStream, 0)
-	if err != nil {
-		return nil, err
-	}
-	bbox, err := readGlyphBBox(glyphStream, 0)
-	if err != nil {
-		return nil, err
+	numberOfContours := int16(binary.BigEndian.Uint16(data[0:2]))
+	bbox := glyphBBox{
+		xMin: int32(int16(binary.BigEndian.Uint16(data[2:4]))),
+		yMin: int32(int16(binary.BigEndian.Uint16(data[4:6]))),
+		xMax: int32(int16(binary.BigEndian.Uint16(data[6:8]))),
+		yMax: int32(int16(binary.BigEndian.Uint16(data[8:10]))),
 	}
 
 	if numberOfContours >= 0 {
-		return f.parseSimpleGlyph(glyphStream, 0, numberOfContours, glyphIndex, loadFlags, bbox)
-	} else {
-		return f.parseCompositeGlyph(glyphStream, 0, glyphIndex, loadFlags, ctx, bbox)
+		return f.parseSimpleGlyphBytes(data, numberOfContours, glyphIndex, loadFlags, bbox)
 	}
+	return f.parseCompositeGlyphBytes(data, glyphIndex, loadFlags, ctx, bbox)
 }
 
-func readGlyphBBox(s api.Stream, offset int64) (glyphBBox, error) {
-	xMin, err := readInt16(s, offset+2)
-	if err != nil {
-		return glyphBBox{}, err
-	}
-	yMin, err := readInt16(s, offset+4)
-	if err != nil {
-		return glyphBBox{}, err
-	}
-	xMax, err := readInt16(s, offset+6)
-	if err != nil {
-		return glyphBBox{}, err
-	}
-	yMax, err := readInt16(s, offset+8)
-	if err != nil {
-		return glyphBBox{}, err
-	}
-	return glyphBBox{xMin: int32(xMin), yMin: int32(yMin), xMax: int32(xMax), yMax: int32(yMax)}, nil
-}
-
-func (f *Face) getPhantomPoints(glyphIndex int, bbox glyphBBox, loadFlags int) []api.Vector {
-	points := f.getPhantomPointsFUnits(glyphIndex, bbox)
+func (f *Face) getPhantomPoints(glyphIndex int, bbox glyphBBox, loadFlags int) [4]api.Vector {
+	points := f.getPhantomPointsFUnits(glyphIndex, bbox, false)
 	if loadFlags&api.LoadNoScale != 0 {
 		return points
 	}
@@ -1820,8 +2393,14 @@ func (f *Face) getPhantomPoints(glyphIndex int, bbox glyphBBox, loadFlags int) [
 	return points
 }
 
-func (f *Face) getPhantomPointsFUnits(glyphIndex int, bbox glyphBBox) []api.Vector {
-	advance, lsb, err := f.getGlyphMetricsFUnits(glyphIndex)
+func (f *Face) getPhantomPointsFUnits(glyphIndex int, bbox glyphBBox, knownSimple bool) [4]api.Vector {
+	var advance, lsb int32
+	var err error
+	if knownSimple {
+		advance, lsb, err = f.getGlyphMetricsFUnitsDirect(glyphIndex)
+	} else {
+		advance, lsb, err = f.getGlyphMetricsFUnits(glyphIndex)
+	}
 	if err != nil {
 		advance = 0
 		lsb = bbox.xMin
@@ -1841,7 +2420,7 @@ func (f *Face) getPhantomPointsFUnits(glyphIndex int, bbox glyphBBox) []api.Vect
 		topOrigin = bbox.yMax + topSideBearing
 	}
 
-	return []api.Vector{
+	return [4]api.Vector{
 		{X: leftOrigin << 6, Y: 0},
 		{X: (leftOrigin + advance) << 6, Y: 0},
 		{X: verticalOriginX, Y: topOrigin << 6},
@@ -1902,190 +2481,187 @@ func (f *Face) glyphVariationDeltas(glyphIndex int, points []api.Vector, contour
 	return f.varEngine.GetGlyphDeltas(glyphIndex, points, contours)
 }
 
-func (f *Face) parseSimpleGlyph(s api.Stream, offset int64, numberOfContours int16, glyphIndex int, loadFlags int, bbox glyphBBox) (*glyphLoadResult, error) {
+func (f *Face) parseSimpleGlyphBytes(data []byte, numberOfContours int16, glyphIndex int, loadFlags int, bbox glyphBBox) (glyphLoadResult, error) {
 	if numberOfContours <= 0 {
-		return &glyphLoadResult{outline: &core.Outline{}}, nil
+		return glyphLoadResult{outline: &core.Outline{}}, nil
 	}
-	headerSize := int64(10) // numberOfContours + 4 * int16 bounding box
-
-	endPtsOfContours := make([]uint16, numberOfContours)
-	for i := 0; i < int(numberOfContours); i++ {
-		val, err := readUint16(s, offset+headerSize+int64(i*2))
-		if err != nil {
-			return nil, err
-		}
-		endPtsOfContours[i] = val
+	nContours := int(numberOfContours)
+	instrLenOff := 10 + nContours*2
+	if instrLenOff+2 > len(data) {
+		return glyphLoadResult{}, io.EOF
 	}
 
-	lastPointIndex := int(endPtsOfContours[numberOfContours-1])
+	lastPointIndex := int(binary.BigEndian.Uint16(data[instrLenOff-2 : instrLenOff]))
 	numPoints := lastPointIndex + 1
 
-	instructionLengthOffset := offset + headerSize + int64(numberOfContours)*2
-	instructionLength, err := readUint16(s, instructionLengthOffset)
-	if err != nil {
-		return nil, err
+	instructionLength := int(binary.BigEndian.Uint16(data[instrLenOff : instrLenOff+2]))
+	flagsOffset := instrLenOff + 2 + instructionLength
+	if flagsOffset > len(data) {
+		return glyphLoadResult{}, io.EOF
 	}
 
-	// Read instructions
-	instructions := make([]byte, instructionLength)
-	if instructionLength > 0 {
-		if err := readExactAt(s, instructions, instructionLengthOffset+2); err != nil {
-			return nil, err
+	if cap(f.flagBuf) < numPoints {
+		f.flagBuf = make([]byte, numPoints)
+	}
+	flags := f.flagBuf[:numPoints]
+	defer func() {
+		if cap(f.flagBuf) > maxRetainedFlagBuf {
+			f.flagBuf = nil
 		}
-	}
+	}()
 
-	flagsOffset := instructionLengthOffset + 2 + int64(instructionLength)
-
-	flags := make([]byte, numPoints)
 	currOffset := flagsOffset
 	for i := 0; i < numPoints; {
-		flag, err := readByte(s, currOffset)
-		if err != nil {
-			return nil, err
+		if currOffset >= len(data) {
+			return glyphLoadResult{}, io.EOF
 		}
+		flag := data[currOffset]
 		currOffset++
 		flags[i] = flag
 		i++
 		if flag&0x08 != 0 { // Repeat flag
-			repeatCount, err := readByte(s, currOffset)
-			if err != nil {
-				return nil, err
+			if currOffset >= len(data) {
+				return glyphLoadResult{}, io.EOF
 			}
+			repeatCount := int(data[currOffset])
 			currOffset++
-			for j := 0; j < int(repeatCount) && i < numPoints; j++ {
+			for j := 0; j < repeatCount && i < numPoints; j++ {
 				flags[i] = flag
 				i++
 			}
 		}
 	}
 
-	xCoords := make([]int32, numPoints)
-	var lastX int32 = 0
-	for i := 0; i < numPoints; i++ {
-		flag := flags[i]
-		if flag&0x02 != 0 { // X Short Vector
-			val, err := readByte(s, currOffset)
-			if err != nil {
-				return nil, err
-			}
-			currOffset++
-			if flag&0x10 != 0 { // X Is Same or Positive X Short Vector
-				lastX += int32(val)
-			} else {
-				lastX -= int32(val)
-			}
-		} else {
-			if flag&0x10 != 0 { // X Is Same
-				// lastX remains same
-			} else {
-				val, err := readInt16(s, currOffset)
-				if err != nil {
-					return nil, err
-				}
-				currOffset += 2
-				lastX += int32(val)
-			}
-		}
-		xCoords[i] = lastX
-	}
-
-	yCoords := make([]int32, numPoints)
-	var lastY int32 = 0
-	for i := 0; i < numPoints; i++ {
-		flag := flags[i]
-		if flag&0x04 != 0 { // Y Short Vector
-			val, err := readByte(s, currOffset)
-			if err != nil {
-				return nil, err
-			}
-			currOffset++
-			if flag&0x20 != 0 { // Y Is Same or Positive Y Short Vector
-				lastY += int32(val)
-			} else {
-				lastY -= int32(val)
-			}
-		} else {
-			if flag&0x20 != 0 { // Y Is Same
-				// lastY remains same
-			} else {
-				val, err := readInt16(s, currOffset)
-				if err != nil {
-					return nil, err
-				}
-				currOffset += 2
-				lastY += int32(val)
-			}
-		}
-		yCoords[i] = lastY
-	}
-
-	// Convert to api.Outline
 	outline := &core.Outline{
-		Points:   make([]api.Vector, numPoints),
-		Tags:     make([]byte, numPoints),
-		Contours: make([]int, numberOfContours),
+		Points:   make([]api.Vector, numPoints+4),
+		Tags:     make([]byte, numPoints+4),
+		Contours: make([]int, nContours),
 	}
 	if numPoints > 0 && flags[0]&OVERLAP_SIMPLE != 0 {
 		outline.Flags |= core.OutlineOverlap
 	}
+	for i := 0; i < nContours; i++ {
+		off := 10 + i*2
+		outline.Contours[i] = int(binary.BigEndian.Uint16(data[off : off+2]))
+	}
 
+	pts := outline.Points
+	tags := outline.Tags
+	var lastX int32
 	for i := 0; i < numPoints; i++ {
-		// TrueType units are converted to 26.6 fixed point (shifted by 6)
-		outline.Points[i] = api.Vector{X: xCoords[i] << 6, Y: yCoords[i] << 6}
-		outline.Tags[i] = flags[i] & 0x01 // Bit 0 is onCurve
+		flag := flags[i]
+		tags[i] = flag & 0x01 // Bit 0 is onCurve
+		if flag&0x02 != 0 {   // X Short Vector
+			if currOffset >= len(data) {
+				return glyphLoadResult{}, io.EOF
+			}
+			val := int32(data[currOffset])
+			currOffset++
+			if flag&0x10 != 0 {
+				lastX += val
+			} else {
+				lastX -= val
+			}
+		} else if flag&0x10 == 0 {
+			if currOffset+2 > len(data) {
+				return glyphLoadResult{}, io.EOF
+			}
+			val := int16(binary.BigEndian.Uint16(data[currOffset : currOffset+2]))
+			currOffset += 2
+			lastX += int32(val)
+		}
+		pts[i].X = lastX << 6
 	}
 
-	for i := 0; i < int(numberOfContours); i++ {
-		outline.Contours[i] = int(endPtsOfContours[i])
+	var lastY int32
+	for i := 0; i < numPoints; i++ {
+		flag := flags[i]
+		if flag&0x04 != 0 { // Y Short Vector
+			if currOffset >= len(data) {
+				return glyphLoadResult{}, io.EOF
+			}
+			val := int32(data[currOffset])
+			currOffset++
+			if flag&0x20 != 0 {
+				lastY += val
+			} else {
+				lastY -= val
+			}
+		} else if flag&0x20 == 0 {
+			if currOffset+2 > len(data) {
+				return glyphLoadResult{}, io.EOF
+			}
+			val := int16(binary.BigEndian.Uint16(data[currOffset : currOffset+2]))
+			currOffset += 2
+			lastY += int32(val)
+		}
+		pts[i].Y = lastY << 6
 	}
 
-	// Append phantom points
-	phantomPoints := f.getPhantomPointsFUnits(glyphIndex, bbox)
-	outline.Points = append(outline.Points, phantomPoints...)
-	outline.Tags = append(outline.Tags, 0, 0, 0, 0)
+	// Populate phantom points directly in the preallocated tail.
+	phantomPoints := f.getPhantomPointsFUnits(glyphIndex, bbox, true)
+	copy(pts[numPoints:numPoints+4], phantomPoints[:])
 
-	if err := f.applyGlyphVariation(glyphIndex, outline); err != nil {
-		return nil, err
+	if f.varEngine != nil {
+		if err := f.applyGlyphVariation(glyphIndex, outline); err != nil {
+			return glyphLoadResult{}, err
+		}
 	}
-	unscaledOriginalPoints := copyTTOrusPoints(outline)
+
+	runHinting := instructionLength > 0 && shouldHintGlyph(loadFlags)
+	var unscaledOriginalPoints []api.Vector
+	if runHinting {
+		unscaledOriginalPoints = copyTTOrusPoints(outline)
+	}
 	if loadFlags&api.LoadNoScale == 0 {
 		f.scaleOutline(outline)
 	}
 
-	if len(instructions) > 0 && shouldHintGlyph(loadFlags) {
-		_ = f.runGlyphProgram(outline, instructions, loadFlags, unscaledOriginalPoints)
+	if runHinting {
+		instructions := data[instrLenOff+2 : flagsOffset]
+		if err := f.runGlyphProgram(outline, instructions, loadFlags, unscaledOriginalPoints); err != nil && loadFlags&api.LoadPedantic != 0 {
+			return glyphLoadResult{}, err
+		}
 	}
 
-	result := &glyphLoadResult{
+	result := glyphLoadResult{
 		outline:          outline,
 		realPointCount:   numPoints,
 		metricPointStart: 0,
 		metricPointEnd:   numPoints,
+		hasBytecodeHints: instructionLength > 0,
 	}
-	updateGlyphMetricsFromPhantoms(result)
+	updateGlyphMetricsFromPhantoms(&result)
 	return result, nil
 }
 
-func (f *Face) parseCompositeGlyph(s api.Stream, offset int64, glyphIndex int, loadFlags int, ctx *glyphLoadContext, bbox glyphBBox) (*glyphLoadResult, error) {
-	currOffset := offset + 10 // skip header (numberOfContours + bounding box)
+func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags int, ctx *glyphLoadContext, bbox glyphBBox) (glyphLoadResult, error) {
+	currOffset := 10 // skip header (numberOfContours + bounding box)
 
 	if ctx == nil {
-		ctx = &glyphLoadContext{active: make(map[int]bool)}
+		ctx = &glyphLoadContext{}
 	}
 
-	componentTotal, err := countCompositeGlyphComponents(s, currOffset)
-	if err != nil {
-		return nil, err
-	}
-	variationPoints := make([]api.Vector, componentTotal+4)
-	componentDeltas, err := f.glyphVariationDeltas(glyphIndex, variationPoints, nil)
-	if err != nil {
-		return nil, err
+	var componentTotal int
+	var componentDeltas []api.Vector
+	var componentHasHints bool
+	if f.varEngine != nil {
+		var err error
+		componentTotal, err = countCompositeGlyphComponentsBytes(data, currOffset)
+		if err != nil {
+			return glyphLoadResult{}, err
+		}
+		variationPoints := make([]api.Vector, componentTotal+4)
+		componentDeltas, err = f.glyphVariationDeltas(glyphIndex, variationPoints, nil)
+		if err != nil {
+			return glyphLoadResult{}, err
+		}
 	}
 
 	var finalOutline *core.Outline
 	var instructions []byte
-	var metricPhantoms []api.Vector
+	var metricPhantoms [4]api.Vector
+	hasMetricPhantoms := false
 	metricPointStart := -1
 	metricPointEnd := -1
 	componentIndex := 0
@@ -2093,46 +2669,31 @@ func (f *Face) parseCompositeGlyph(s api.Stream, offset int64, glyphIndex int, l
 	for {
 		ctx.componentCount++
 		if ctx.componentCount > maxCompositeGlyphComponents {
-			return nil, fmt.Errorf("composite glyph component limit exceeded at glyph %d", glyphIndex)
+			return glyphLoadResult{}, fmt.Errorf("composite glyph component limit exceeded at glyph %d", glyphIndex)
 		}
 
-		flags, err := readUint16(s, currOffset)
-		if err != nil {
-			return nil, err
+		if currOffset+4 > len(data) {
+			return glyphLoadResult{}, io.EOF
 		}
-		currOffset += 2
-
-		subGlyphIndex, err := readUint16(s, currOffset)
-		if err != nil {
-			return nil, err
-		}
-		currOffset += 2
+		flags := binary.BigEndian.Uint16(data[currOffset : currOffset+2])
+		subGlyphIndex := binary.BigEndian.Uint16(data[currOffset+2 : currOffset+4])
+		currOffset += 4
 
 		var arg1, arg2 int32
 		if flags&ARG_1_AND_2_ARE_WORDS != 0 {
-			v1, err := readInt16(s, currOffset)
-			if err != nil {
-				return nil, err
+			if currOffset+4 > len(data) {
+				return glyphLoadResult{}, io.EOF
 			}
-			currOffset += 2
-			v2, err := readInt16(s, currOffset)
-			if err != nil {
-				return nil, err
-			}
-			currOffset += 2
-			arg1 = int32(v1)
-			arg2 = int32(v2)
+			arg1 = int32(int16(binary.BigEndian.Uint16(data[currOffset : currOffset+2])))
+			arg2 = int32(int16(binary.BigEndian.Uint16(data[currOffset+2 : currOffset+4])))
+			currOffset += 4
 		} else {
-			v1, err := readByte(s, currOffset)
-			if err != nil {
-				return nil, err
+			if currOffset+2 > len(data) {
+				return glyphLoadResult{}, io.EOF
 			}
-			currOffset++
-			v2, err := readByte(s, currOffset)
-			if err != nil {
-				return nil, err
-			}
-			currOffset++
+			v1 := data[currOffset]
+			v2 := data[currOffset+1]
+			currOffset += 2
 			if flags&ARGS_ARE_XY_VALUES != 0 {
 				arg1 = int32(int8(v1))
 				arg2 = int32(int8(v2))
@@ -2145,62 +2706,41 @@ func (f *Face) parseCompositeGlyph(s api.Stream, offset int64, glyphIndex int, l
 		var xx, xy, yx, yy int32
 		xx = 1 << 14 // 1.0 in 2.14
 		yy = 1 << 14
-		xy = 0
-		yx = 0
 
 		if flags&WE_HAVE_A_SCALE != 0 {
-			scale, err := readInt16(s, currOffset)
-			if err != nil {
-				return nil, err
+			if currOffset+2 > len(data) {
+				return glyphLoadResult{}, io.EOF
 			}
+			scale := int32(int16(binary.BigEndian.Uint16(data[currOffset : currOffset+2])))
 			currOffset += 2
-			xx = int32(scale)
-			yy = int32(scale)
+			xx = scale
+			yy = scale
 		} else if flags&WE_HAVE_AN_X_AND_Y_SCALE != 0 {
-			xscale, err := readInt16(s, currOffset)
-			if err != nil {
-				return nil, err
+			if currOffset+4 > len(data) {
+				return glyphLoadResult{}, io.EOF
 			}
-			currOffset += 2
-			yscale, err := readInt16(s, currOffset)
-			if err != nil {
-				return nil, err
-			}
-			currOffset += 2
-			xx = int32(xscale)
-			yy = int32(yscale)
+			xx = int32(int16(binary.BigEndian.Uint16(data[currOffset : currOffset+2])))
+			yy = int32(int16(binary.BigEndian.Uint16(data[currOffset+2 : currOffset+4])))
+			currOffset += 4
 		} else if flags&WE_HAVE_A_TWO_BY_TWO != 0 {
-			xscale, err := readInt16(s, currOffset)
-			if err != nil {
-				return nil, err
+			if currOffset+8 > len(data) {
+				return glyphLoadResult{}, io.EOF
 			}
-			currOffset += 2
-			scale01, err := readInt16(s, currOffset)
-			if err != nil {
-				return nil, err
-			}
-			currOffset += 2
-			scale10, err := readInt16(s, currOffset)
-			if err != nil {
-				return nil, err
-			}
-			currOffset += 2
-			yscale, err := readInt16(s, currOffset)
-			if err != nil {
-				return nil, err
-			}
-			currOffset += 2
-			xx = int32(xscale)
-			xy = int32(scale01)
-			yx = int32(scale10)
-			yy = int32(yscale)
+			xx = int32(int16(binary.BigEndian.Uint16(data[currOffset : currOffset+2])))
+			xy = int32(int16(binary.BigEndian.Uint16(data[currOffset+2 : currOffset+4])))
+			yx = int32(int16(binary.BigEndian.Uint16(data[currOffset+4 : currOffset+6])))
+			yy = int32(int16(binary.BigEndian.Uint16(data[currOffset+6 : currOffset+8])))
+			currOffset += 8
 		}
 
 		ctx.depth++
 		subResult, err := f.loadGlyphInternalWithContext(int(subGlyphIndex), loadFlags, ctx)
 		ctx.depth--
 		if err != nil {
-			return nil, err
+			return glyphLoadResult{}, err
+		}
+		if subResult.hasBytecodeHints {
+			componentHasHints = true
 		}
 		subOutline := subResult.outline
 		if subOutline == nil {
@@ -2215,27 +2755,34 @@ func (f *Face) parseCompositeGlyph(s api.Stream, offset int64, glyphIndex int, l
 			dy = f.scaleFUnitsYForLoadFlags(arg2, loadFlags)
 		}
 
-		for i := range subOutline.Points {
-			x := subOutline.Points[i].X
-			y := subOutline.Points[i].Y
-
-			// (x * xx + y * xy) >> 14
-			nx := int32((int64(x)*int64(xx) + int64(y)*int64(xy)) >> 14)
-			ny := int32((int64(x)*int64(yx) + int64(y)*int64(yy)) >> 14)
-
-			subOutline.Points[i].X = nx + dx
-			subOutline.Points[i].Y = ny + dy
+		subPts := subOutline.Points
+		if xx == 1<<14 && yy == 1<<14 && xy == 0 && yx == 0 {
+			if dx != 0 || dy != 0 {
+				for i := range subPts {
+					subPts[i].X += dx
+					subPts[i].Y += dy
+				}
+			}
+		} else {
+			for i := range subPts {
+				x := subPts[i].X
+				y := subPts[i].Y
+				nx := int32((int64(x)*int64(xx) + int64(y)*int64(xy)) >> 14)
+				ny := int32((int64(x)*int64(yx) + int64(y)*int64(yy)) >> 14)
+				subPts[i].X = nx + dx
+				subPts[i].Y = ny + dy
+			}
 		}
 
 		if flags&ARGS_ARE_XY_VALUES == 0 {
-			if finalOutline != nil && int(arg1) < len(finalOutline.Points) && int(arg2) < len(subOutline.Points) {
+			if finalOutline != nil && int(arg1) < len(finalOutline.Points) && int(arg2) < len(subPts) {
 				p1 := finalOutline.Points[arg1]
-				p2 := subOutline.Points[arg2]
+				p2 := subPts[arg2]
 				matchDx := p1.X - p2.X
 				matchDy := p1.Y - p2.Y
-				for i := range subOutline.Points {
-					subOutline.Points[i].X += matchDx
-					subOutline.Points[i].Y += matchDy
+				for i := range subPts {
+					subPts[i].X += matchDx
+					subPts[i].Y += matchDy
 				}
 			}
 		}
@@ -2243,9 +2790,11 @@ func (f *Face) parseCompositeGlyph(s api.Stream, offset int64, glyphIndex int, l
 			delta := componentDeltas[componentIndex]
 			vdx := f.scale26Dot6XForLoadFlags(delta.X, loadFlags)
 			vdy := f.scale26Dot6YForLoadFlags(delta.Y, loadFlags)
-			for i := range subOutline.Points {
-				subOutline.Points[i].X += vdx
-				subOutline.Points[i].Y += vdy
+			if vdx != 0 || vdy != 0 {
+				for i := range subPts {
+					subPts[i].X += vdx
+					subPts[i].Y += vdy
+				}
 			}
 		}
 
@@ -2256,6 +2805,7 @@ func (f *Face) parseCompositeGlyph(s api.Stream, offset int64, glyphIndex int, l
 		if flags&USE_MY_METRICS != 0 && subResult.hasMetrics {
 			if hasComponentMetricPhantoms {
 				metricPhantoms = componentMetricPhantoms
+				hasMetricPhantoms = true
 				metricPointStart = mergePointStart + subResult.metricPointStart
 				metricPointEnd = mergePointStart + subResult.metricPointEnd
 			}
@@ -2284,15 +2834,15 @@ func (f *Face) parseCompositeGlyph(s api.Stream, offset int64, glyphIndex int, l
 
 		if flags&MORE_COMPONENTS == 0 {
 			if flags&WE_HAVE_INSTRUCTIONS != 0 {
-				numInstr, err := readUint16(s, currOffset)
-				if err != nil {
-					return nil, err
+				if currOffset+2 > len(data) {
+					return glyphLoadResult{}, io.EOF
 				}
+				numInstr := int(binary.BigEndian.Uint16(data[currOffset : currOffset+2]))
 				currOffset += 2
-				instructions = make([]byte, numInstr)
-				if err := readExactAt(s, instructions, currOffset); err != nil {
-					return nil, err
+				if currOffset+numInstr > len(data) {
+					return glyphLoadResult{}, io.EOF
 				}
+				instructions = data[currOffset : currOffset+numInstr]
 			}
 			break
 		}
@@ -2305,8 +2855,10 @@ func (f *Face) parseCompositeGlyph(s api.Stream, offset int64, glyphIndex int, l
 
 	// Append phantom points for the composite glyph
 	finalRealPointCount := realPointCount(finalOutline)
-	phantomPoints := metricPhantoms
-	if len(phantomPoints) != 4 {
+	var phantomPoints [4]api.Vector
+	if hasMetricPhantoms {
+		phantomPoints = metricPhantoms
+	} else {
 		phantomPoints = f.getPhantomPoints(glyphIndex, bbox, loadFlags)
 		metricPointStart = 0
 		metricPointEnd = finalRealPointCount
@@ -2318,36 +2870,35 @@ func (f *Face) parseCompositeGlyph(s api.Stream, offset int64, glyphIndex int, l
 			phantomPoints[i].Y += f.scale26Dot6YForLoadFlags(delta.Y, loadFlags)
 		}
 	}
-	finalOutline.Points = append(finalOutline.Points, phantomPoints...)
+	finalOutline.Points = append(finalOutline.Points, phantomPoints[:]...)
 	finalOutline.Tags = append(finalOutline.Tags, 0, 0, 0, 0)
 
 	if len(instructions) > 0 && shouldHintGlyph(loadFlags) {
-		_ = f.runGlyphProgram(finalOutline, instructions, loadFlags, nil)
+		if err := f.runGlyphProgram(finalOutline, instructions, loadFlags, nil); err != nil && loadFlags&api.LoadPedantic != 0 {
+			return glyphLoadResult{}, err
+		}
 	}
 
-	result := &glyphLoadResult{
+	result := glyphLoadResult{
 		outline:          finalOutline,
 		realPointCount:   finalRealPointCount,
 		metricPointStart: metricPointStart,
 		metricPointEnd:   metricPointEnd,
+		hasBytecodeHints: componentHasHints || len(instructions) > 0,
 	}
-	updateGlyphMetricsFromPhantoms(result)
+	updateGlyphMetricsFromPhantoms(&result)
 	return result, nil
 }
 
-func countCompositeGlyphComponents(s api.Stream, offset int64) (int, error) {
+func countCompositeGlyphComponentsBytes(data []byte, offset int) (int, error) {
 	count := 0
 	currOffset := offset
 	for {
-		flags, err := readUint16(s, currOffset)
-		if err != nil {
-			return 0, err
+		if currOffset+4 > len(data) {
+			return 0, io.EOF
 		}
-		currOffset += 2
-		if _, err := readUint16(s, currOffset); err != nil {
-			return 0, err
-		}
-		currOffset += 2
+		flags := binary.BigEndian.Uint16(data[currOffset : currOffset+2])
+		currOffset += 4
 
 		if flags&ARG_1_AND_2_ARE_WORDS != 0 {
 			currOffset += 4
@@ -2432,16 +2983,16 @@ func clampRealPointCount(n int, outline *core.Outline) int {
 	return n
 }
 
-func copyGlyphPhantoms(outline *core.Outline, realPointCount int) ([]api.Vector, bool) {
+func copyGlyphPhantoms(outline *core.Outline, realPointCount int) ([4]api.Vector, bool) {
+	var phantoms [4]api.Vector
 	if outline == nil {
-		return nil, false
+		return phantoms, false
 	}
 	realPointCount = clampRealPointCount(realPointCount, outline)
 	if len(outline.Points)-realPointCount < 4 {
-		return nil, false
+		return phantoms, false
 	}
-	phantoms := make([]api.Vector, 4)
-	copy(phantoms, outline.Points[realPointCount:realPointCount+4])
+	copy(phantoms[:], outline.Points[realPointCount:realPointCount+4])
 	return phantoms, true
 }
 
@@ -2481,6 +3032,8 @@ func outlineMinXRange(outline *core.Outline, start, end int) (int32, bool) {
 }
 
 func (f *Face) GetGlyphSlot() api.GlyphSlot {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.glyphSlot
 }
 

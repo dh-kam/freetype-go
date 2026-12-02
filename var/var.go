@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 
 	"github.com/dh-kam/freetype-go/api"
@@ -356,25 +357,51 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 	if startOffset == endOffset {
 		return deltas, nil // No variation for this glyph
 	}
+	if endOffset < startOffset {
+		return nil, fmt.Errorf("gvar glyph %d offsets are not monotonic", glyphIndex)
+	}
 
 	s := ve.Gvar.Stream
+	if int64(startOffset) < 0 || int64(startOffset) > s.Size() {
+		return nil, errors.New("gvar glyph variation data out of bounds")
+	}
+	glyphEnd := int64(endOffset)
+	if glyphEnd > s.Size() {
+		glyphEnd = s.Size()
+	}
+	glyphDataLen := glyphEnd - int64(startOffset)
+	if glyphDataLen < 4 || !hasRange(s, int64(startOffset), glyphDataLen) {
+		return nil, errors.New("gvar glyph variation data out of bounds")
+	}
 	numPoints := len(points)
 
-	tupleVariationCount, _ := readUint16(s, int64(startOffset))
-	dataOffset, _ := readUint16(s, int64(startOffset)+2)
+	tupleVariationCount, err := readUint16(s, int64(startOffset))
+	if err != nil {
+		return nil, err
+	}
+	dataOffset, err := readUint16(s, int64(startOffset)+2)
+	if err != nil {
+		return nil, err
+	}
 
 	count := tupleVariationCount & 0x0FFF
 	sharedDataOffset := int64(startOffset) + int64(dataOffset)
+	if sharedDataOffset < int64(startOffset)+4 || sharedDataOffset > glyphEnd {
+		return nil, errors.New("gvar serialized data offset out of bounds")
+	}
 
 	currHeaderOffset := int64(startOffset) + 4
 	currDataOffset := sharedDataOffset
 	var sharedPointIndices []int
 	if tupleVariationCount&0x8000 != 0 {
-		points, next, err := ve.unpackPointIndices(s, currDataOffset, numPoints)
+		unpackedPoints, next, err := ve.unpackPointIndices(s, currDataOffset, numPoints)
 		if err != nil {
 			return nil, err
 		}
-		sharedPointIndices = points
+		if next > glyphEnd {
+			return nil, errors.New("gvar shared point numbers exceed glyph variation data")
+		}
+		sharedPointIndices = unpackedPoints
 		currDataOffset = next
 	}
 
@@ -382,8 +409,17 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 	deltasY := make([]float32, numPoints)
 
 	for i := 0; i < int(count); i++ {
-		variationDataSize, _ := readUint16(s, currHeaderOffset)
-		tupleIndex, _ := readUint16(s, currHeaderOffset+2)
+		if currHeaderOffset+4 > sharedDataOffset {
+			return nil, errors.New("gvar tuple variation header out of bounds")
+		}
+		variationDataSize, err := readUint16(s, currHeaderOffset)
+		if err != nil {
+			return nil, err
+		}
+		tupleIndex, err := readUint16(s, currHeaderOffset+2)
+		if err != nil {
+			return nil, err
+		}
 		currHeaderOffset += 4
 
 		var peakTuple []float32
@@ -391,32 +427,54 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 		var intermediateEnd []float32
 
 		if tupleIndex&0x8000 != 0 { // EMBEDDED_PEAK_TUPLE
+			tupleBytes := int64(ve.Gvar.AxisCount) * 2
+			if currHeaderOffset+tupleBytes > sharedDataOffset {
+				return nil, errors.New("gvar embedded peak tuple out of bounds")
+			}
 			peakTuple = make([]float32, ve.Gvar.AxisCount)
 			for j := 0; j < ve.Gvar.AxisCount; j++ {
-				v, _ := readInt16(s, currHeaderOffset)
+				v, err := readInt16(s, currHeaderOffset)
+				if err != nil {
+					return nil, err
+				}
 				peakTuple[j] = float32(v) / 16384.0
 				currHeaderOffset += 2
 			}
 		} else {
 			sharedIndex := tupleIndex & 0x0FFF
-			if int(sharedIndex) < len(ve.SharedTuples) {
-				peakTuple = ve.SharedTuples[sharedIndex]
+			if int(sharedIndex) >= len(ve.SharedTuples) {
+				return nil, errors.New("gvar shared tuple index out of range")
 			}
+			peakTuple = ve.SharedTuples[sharedIndex]
 		}
 
 		if tupleIndex&0x4000 != 0 { // INTERMEDIATE_REGION
+			regionBytes := int64(ve.Gvar.AxisCount) * 4
+			if currHeaderOffset+regionBytes > sharedDataOffset {
+				return nil, errors.New("gvar intermediate region out of bounds")
+			}
 			intermediateStart = make([]float32, ve.Gvar.AxisCount)
 			for j := 0; j < ve.Gvar.AxisCount; j++ {
-				v, _ := readInt16(s, currHeaderOffset)
+				v, err := readInt16(s, currHeaderOffset)
+				if err != nil {
+					return nil, err
+				}
 				intermediateStart[j] = float32(v) / 16384.0
 				currHeaderOffset += 2
 			}
 			intermediateEnd = make([]float32, ve.Gvar.AxisCount)
 			for j := 0; j < ve.Gvar.AxisCount; j++ {
-				v, _ := readInt16(s, currHeaderOffset)
+				v, err := readInt16(s, currHeaderOffset)
+				if err != nil {
+					return nil, err
+				}
 				intermediateEnd[j] = float32(v) / 16384.0
 				currHeaderOffset += 2
 			}
+		}
+
+		if currDataOffset+int64(variationDataSize) > glyphEnd {
+			return nil, errors.New("gvar tuple variation data exceeds glyph bounds")
 		}
 
 		scalar := ve.calculateScalar(peakTuple, intermediateStart, intermediateEnd)
@@ -426,14 +484,15 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 		}
 
 		tupleDataOffset := currDataOffset
+		tupleEnd := tupleDataOffset + int64(variationDataSize)
 		tupleDeltasX, tupleDeltasY, touched, nextDataOffset, err := ve.unpackDeltas(s, tupleDataOffset, numPoints, tupleIndex, sharedPointIndices)
 		if err != nil {
 			return nil, err
 		}
-		currDataOffset = nextDataOffset
-		if tupleEnd := tupleDataOffset + int64(variationDataSize); tupleEnd > currDataOffset {
-			currDataOffset = tupleEnd
+		if nextDataOffset > tupleEnd {
+			return nil, errors.New("gvar unpacked tuple deltas exceed variationDataSize")
 		}
+		currDataOffset = tupleEnd
 
 		interpolateUntouchedDeltas(points, contours, tupleDeltasX, tupleDeltasY, touched)
 		for j := 0; j < numPoints; j++ {
@@ -663,50 +722,106 @@ func ParseFvar(s api.Stream) (*FvarTable, error) {
 }
 
 func ParseGvar(s api.Stream) (*GvarTable, error) {
-	if s.Size() < 20 {
+	if !hasRange(s, 0, 20) {
 		return nil, errors.New("gvar table too short")
 	}
-	major, _ := readUint16(s, 0)
-	minor, _ := readUint16(s, 2)
+	major, err := readUint16(s, 0)
+	if err != nil {
+		return nil, err
+	}
+	minor, err := readUint16(s, 2)
+	if err != nil {
+		return nil, err
+	}
 	if major != 1 || minor != 0 {
 		return nil, fmt.Errorf("unsupported gvar version: %d.%d", major, minor)
 	}
-	axisCount, _ := readUint16(s, 4)
-	sharedTupleCount, _ := readUint16(s, 6)
-	sharedTuplesOffset, _ := readUint32(s, 8)
-	glyphCount, _ := readUint16(s, 12)
-	flags, _ := readUint16(s, 14)
-	glyphDataArrayOffset, _ := readUint32(s, 16)
+	axisCount, err := readUint16(s, 4)
+	if err != nil {
+		return nil, err
+	}
+	sharedTupleCount, err := readUint16(s, 6)
+	if err != nil {
+		return nil, err
+	}
+	sharedTuplesOffset, err := readUint32(s, 8)
+	if err != nil {
+		return nil, err
+	}
+	glyphCount, err := readUint16(s, 12)
+	if err != nil {
+		return nil, err
+	}
+	flags, err := readUint16(s, 14)
+	if err != nil {
+		return nil, err
+	}
+	glyphDataArrayOffset, err := readUint32(s, 16)
+	if err != nil {
+		return nil, err
+	}
+
+	offsetSize := int64(2)
+	if flags&0x0001 != 0 {
+		offsetSize = 4
+	}
+	offsetCount := int(glyphCount) + 1
+	if !hasRange(s, 20, int64(offsetCount)*offsetSize) {
+		return nil, errors.New("gvar glyph offset array out of bounds")
+	}
+	if sharedTupleCount > 0 {
+		sharedBytes := int64(sharedTupleCount) * int64(axisCount) * 2
+		if !hasRange(s, int64(sharedTuplesOffset), sharedBytes) {
+			return nil, errors.New("gvar shared tuples out of bounds")
+		}
+	}
 
 	gvar := &GvarTable{
 		Stream:           s,
 		Flags:            flags,
-		GlyphDataOffsets: make([]uint32, glyphCount+1),
+		GlyphDataOffsets: make([]uint32, offsetCount),
 		AxisCount:        int(axisCount),
 	}
 	if sharedTupleCount > 0 {
-		gvar.SharedTuples = make([][]float32, sharedTupleCount)
+		gvar.SharedTuples = make([][]float32, int(sharedTupleCount))
 		for i := 0; i < int(sharedTupleCount); i++ {
-			gvar.SharedTuples[i] = make([]float32, axisCount)
+			gvar.SharedTuples[i] = make([]float32, int(axisCount))
 			for j := 0; j < int(axisCount); j++ {
-				v, _ := readInt16(s, int64(sharedTuplesOffset)+int64(i)*int64(axisCount)*2+int64(j)*2)
+				v, err := readInt16(s, int64(sharedTuplesOffset)+int64(i)*int64(axisCount)*2+int64(j)*2)
+				if err != nil {
+					return nil, err
+				}
 				gvar.SharedTuples[i][j] = float32(v) / 16384.0
 			}
 		}
 	}
-	offsetSize := 2
-	if flags&0x0001 != 0 {
-		offsetSize = 4
+	if int64(glyphDataArrayOffset) > s.Size() {
+		return nil, errors.New("gvar glyph data array offset out of bounds")
 	}
-	for i := 0; i <= int(glyphCount); i++ {
-		off := int64(20) + int64(i*offsetSize)
+	streamSize := uint64(s.Size())
+	for i := 0; i < offsetCount; i++ {
+		off := int64(20) + int64(i)*offsetSize
+		var absOff uint64
 		if offsetSize == 2 {
-			v, _ := readUint16(s, off)
-			gvar.GlyphDataOffsets[i] = glyphDataArrayOffset + uint32(v)*2
+			v, err := readUint16(s, off)
+			if err != nil {
+				return nil, err
+			}
+			absOff = uint64(glyphDataArrayOffset) + uint64(v)*2
 		} else {
-			v, _ := readUint32(s, off)
-			gvar.GlyphDataOffsets[i] = glyphDataArrayOffset + v
+			v, err := readUint32(s, off)
+			if err != nil {
+				return nil, err
+			}
+			absOff = uint64(glyphDataArrayOffset) + uint64(v)
 		}
+		if absOff > 0xFFFFFFFF || (i < offsetCount-1 && absOff > streamSize) {
+			return nil, errors.New("gvar glyph data offset out of bounds")
+		}
+		if i > 0 && uint32(absOff) < gvar.GlyphDataOffsets[i-1] {
+			return nil, errors.New("gvar glyph data offsets are not monotonic")
+		}
+		gvar.GlyphDataOffsets[i] = uint32(absOff)
 	}
 	return gvar, nil
 }
@@ -1703,15 +1818,33 @@ func roundVariationDelta(delta float32) int32 {
 }
 
 func readUint16(s api.Stream, off int64) (uint16, error) {
+	if off < 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
 	var buf [2]byte
-	_, err := s.ReadAt(buf[:], off)
-	return binary.BigEndian.Uint16(buf[:]), err
+	n, err := s.ReadAt(buf[:], off)
+	if n != len(buf) {
+		if err != nil && err != io.EOF {
+			return 0, err
+		}
+		return 0, io.ErrUnexpectedEOF
+	}
+	return binary.BigEndian.Uint16(buf[:]), nil
 }
 
 func readUint32(s api.Stream, off int64) (uint32, error) {
+	if off < 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
 	var buf [4]byte
-	_, err := s.ReadAt(buf[:], off)
-	return binary.BigEndian.Uint32(buf[:]), err
+	n, err := s.ReadAt(buf[:], off)
+	if n != len(buf) {
+		if err != nil && err != io.EOF {
+			return 0, err
+		}
+		return 0, io.ErrUnexpectedEOF
+	}
+	return binary.BigEndian.Uint32(buf[:]), nil
 }
 
 func readInt16(s api.Stream, off int64) (int16, error) {
@@ -1725,10 +1858,16 @@ func readInt32S(s api.Stream, off int64) int32 {
 }
 
 func readByte(s api.Stream, off int64) (byte, error) {
+	if off < 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
 	var buf [1]byte
-	_, err := s.ReadAt(buf[:], off)
-	if err != nil {
-		return 0, err
+	n, err := s.ReadAt(buf[:], off)
+	if n != 1 {
+		if err != nil && err != io.EOF {
+			return 0, err
+		}
+		return 0, io.ErrUnexpectedEOF
 	}
 	return buf[0], nil
 }

@@ -117,13 +117,22 @@ type ExecutionEnv struct {
 	iupYCalled bool
 }
 
+const (
+	defaultPoolCVTElements     = 4096
+	defaultPoolStorageElements = 4096
+	maxPooledTwilightPoints    = 1024
+	maxPooledStorageElements   = 16384
+	maxPooledCVTElements       = 16384
+	maxPooledStackElements     = 16384
+)
+
 var contextPool = sync.Pool{
 	New: func() interface{} {
 		return &ExecutionEnv{
 			GS:           &GraphicsState{},
 			Stack:        make([]int32, defaultMaxStackElements),
-			Storage:      make([]int32, 4096),
-			CVT:          make([]int32, 4096),
+			Storage:      make([]int32, defaultPoolStorageElements),
+			CVT:          make([]int32, defaultPoolCVTElements),
 			CallStack:    make([]CallRecord, 0, 128),
 			Functions:    make(map[int32][]byte),
 			Instructions: make(map[int32][]byte),
@@ -138,8 +147,31 @@ func NewContext(sys api.FreetypeSystem) *ExecutionEnv {
 	return e
 }
 
-// Free returns the context to the pool.
+// Free clears external references, drops oversized buffers, and returns the context to the pool.
 func (e *ExecutionEnv) Free() {
+	if e == nil {
+		return
+	}
+	e.Code = nil
+	e.Functions = nil
+	e.Instructions = nil
+	e.System = nil
+	e.pendingErr = nil
+	e.CallStack = e.CallStack[:0]
+	e.Zones[1] = Zone{}
+
+	if cap(e.Zones[0].Points) > maxPooledTwilightPoints {
+		e.Zones[0] = Zone{}
+	}
+	if cap(e.Stack) > maxPooledStackElements {
+		e.Stack = nil
+	}
+	if cap(e.Storage) > maxPooledStorageElements {
+		e.Storage = nil
+	}
+	if cap(e.CVT) > maxPooledCVTElements {
+		e.CVT = nil
+	}
 	contextPool.Put(e)
 }
 
@@ -167,13 +199,28 @@ func (e *ExecutionEnv) Reset(sys api.FreetypeSystem) {
 	e.GS.DualVector = api.Vector{X: 0x4000, Y: 0}
 
 	e.StackTop = 0
-	if len(e.Stack) != defaultMaxStackElements {
-		if cap(e.Stack) >= defaultMaxStackElements {
-			e.Stack = e.Stack[:defaultMaxStackElements]
-		} else {
-			e.Stack = make([]int32, defaultMaxStackElements)
-		}
+	if cap(e.Stack) >= defaultMaxStackElements {
+		e.Stack = e.Stack[:defaultMaxStackElements]
+	} else {
+		e.Stack = make([]int32, defaultMaxStackElements)
 	}
+	clear(e.Stack)
+
+	if cap(e.Storage) >= defaultPoolStorageElements {
+		e.Storage = e.Storage[:defaultPoolStorageElements]
+	} else {
+		e.Storage = make([]int32, defaultPoolStorageElements)
+	}
+	clear(e.Storage)
+
+	if cap(e.CVT) >= defaultPoolCVTElements {
+		e.CVT = e.CVT[:defaultPoolCVTElements]
+	} else {
+		e.CVT = make([]int32, defaultPoolCVTElements)
+	}
+	clear(e.CVT)
+
+	e.Code = nil
 	e.IP = 0
 	e.CallStack = e.CallStack[:0]
 	e.Functions = make(map[int32][]byte)
@@ -202,7 +249,7 @@ func (e *ExecutionEnv) Reset(sys api.FreetypeSystem) {
 	e.RP1 = 0
 	e.RP2 = 0
 	e.System = sys
-	e.Zones[1].UnscaledOriginalPoints = nil
+	e.Zones[1] = Zone{}
 
 	// Clear Zone 0 (Twilight Zone)
 	for i := range e.Zones[0].Points {

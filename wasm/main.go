@@ -3,8 +3,14 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
+	"strings"
 	"syscall/js"
+	"time"
+	"unicode"
+	"unicode/utf16"
 
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
@@ -13,32 +19,1127 @@ import (
 	"github.com/dh-kam/freetype-go/sfnt"
 )
 
+const (
+	maxWASMFontBytes  = 128 << 20
+	maxWASMPixelSize  = 4096
+	maxTextRunes      = 12000
+	maxCanvasWidth    = 4096
+	maxCanvasHeight   = 8192
+	maxCanvasPixels   = 16_000_000
+	defaultCanvasPadX = 24
+	defaultCanvasPadY = 24
+)
+
+type loadedFontEntry struct {
+	face           *sfnt.Face
+	meta           fontMetadata
+	pixelSize      int
+	renderProfile  api.RenderProfile
+	subpixelLayout bool
+	ascender       int16
+	descender      int16
+	lineGap        int16
+	unitsPerEm     uint16
+}
+
+type fontMetadata struct {
+	id            string
+	family        string
+	subfamily     string
+	fullName      string
+	version       string
+	format        string
+	container     string
+	numFaces      int
+	faceIndex     int
+	numGlyphs     int
+	unitsPerEm    int
+	ascender      int
+	descender     int
+	lineGap       int
+	hasGSUB       bool
+	hasGPOS       bool
+	hasCOLR       bool
+	hasVariations bool
+	hasBasicLatin bool
+	isIconFont    bool
+	sampleGlyphs  string
+	byteLength    int
+}
+
+var loadedFonts = make(map[string]*loadedFontEntry)
+
 func main() {
 	fmt.Println("FreeType-Go WASM Loaded")
 
-	// Expose a JS function: renderGlyph(fontData, charCode, size)
+	// Legacy single-glyph API (backward compatible)
 	js.Global().Set("renderGlyph", js.FuncOf(renderGlyph))
+
+	// Multi-font registry & multi-line/paragraph rendering APIs
+	js.Global().Set("loadFont", js.FuncOf(loadFont))
+	js.Global().Set("unloadFont", js.FuncOf(unloadFont))
+	js.Global().Set("renderText", js.FuncOf(renderText))
 
 	// Keep the Go program running
 	select {}
 }
 
-func renderGlyph(this js.Value, args []js.Value) interface{} {
+func detectContainer(data []byte) string {
+	if len(data) < 4 {
+		return "Unknown"
+	}
+	sig := binary.BigEndian.Uint32(data[0:4])
+	switch sig {
+	case 0x774f4646: // "wOFF"
+		return "WOFF"
+	case 0x774f4632: // "wOF2"
+		return "WOFF2"
+	case 0x74746366: // "ttcf"
+		return "TTC"
+	case 0x4f54544f: // "OTTO"
+		return "OTF"
+	case 0x00010000, 0x74727565: // TrueType / 'true'
+		return "TTF"
+	default:
+		return "SFNT"
+	}
+}
+
+func readTableBytes(face *sfnt.Face, tag string, maxBytes int) ([]byte, bool) {
+	s, err := face.GetTable(tag)
+	if err != nil || s == nil {
+		return nil, false
+	}
+	size := s.Size()
+	if size <= 0 || size > int64(maxBytes) {
+		return nil, false
+	}
+	buf := make([]byte, int(size))
+	n, err := s.ReadAt(buf, 0)
+	if err != nil && n != len(buf) {
+		return nil, false
+	}
+	return buf[:n], true
+}
+
+func parseHheaMetrics(face *sfnt.Face) (ascender, descender, lineGap int16) {
+	data, ok := readTableBytes(face, "hhea", 64)
+	if !ok || len(data) < 10 {
+		return 0, 0, 0
+	}
+	ascender = int16(binary.BigEndian.Uint16(data[4:6]))
+	descender = int16(binary.BigEndian.Uint16(data[6:8]))
+	lineGap = int16(binary.BigEndian.Uint16(data[8:10]))
+	return ascender, descender, lineGap
+}
+
+func parseNameTable(face *sfnt.Face) (family, subfamily, fullName, version string) {
+	data, ok := readTableBytes(face, "name", 2<<20)
+	if !ok || len(data) < 6 {
+		return "", "", "", ""
+	}
+	count := int(binary.BigEndian.Uint16(data[2:4]))
+	stringOffset := int(binary.BigEndian.Uint16(data[4:6]))
+	if stringOffset > len(data) || 6+count*12 > len(data) {
+		return "", "", "", ""
+	}
+
+	best := make(map[uint16]struct {
+		score int
+		value string
+	})
+
+	for i := 0; i < count; i++ {
+		recOff := 6 + i*12
+		platformID := binary.BigEndian.Uint16(data[recOff : recOff+2])
+		encodingID := binary.BigEndian.Uint16(data[recOff+2 : recOff+4])
+		languageID := binary.BigEndian.Uint16(data[recOff+4 : recOff+6])
+		nameID := binary.BigEndian.Uint16(data[recOff+6 : recOff+8])
+		length := int(binary.BigEndian.Uint16(data[recOff+8 : recOff+10]))
+		offset := int(binary.BigEndian.Uint16(data[recOff+10 : recOff+12]))
+
+		switch nameID {
+		case 1, 2, 4, 5, 16, 17:
+		default:
+			continue
+		}
+
+		start := stringOffset + offset
+		end := start + length
+		if start < 0 || end > len(data) || start >= end {
+			continue
+		}
+		raw := data[start:end]
+
+		var decoded string
+		var score int
+		switch {
+		case platformID == 3 && (encodingID == 1 || encodingID == 10):
+			decoded = decodeUTF16BE(raw)
+			score = 30
+			if languageID == 0x0409 {
+				score = 40
+			}
+		case platformID == 0:
+			decoded = decodeUTF16BE(raw)
+			score = 25
+		case platformID == 1 && encodingID == 0:
+			decoded = decodeMacASCII(raw)
+			score = 15
+			if languageID == 0 {
+				score = 20
+			}
+		default:
+			continue
+		}
+		decoded = strings.TrimSpace(strings.ReplaceAll(decoded, "\x00", ""))
+		if decoded == "" {
+			continue
+		}
+		if prev, exists := best[nameID]; !exists || score > prev.score {
+			best[nameID] = struct {
+				score int
+				value string
+			}{score: score, value: decoded}
+		}
+	}
+
+	family = best[16].value
+	if family == "" {
+		family = best[1].value
+	}
+	subfamily = best[17].value
+	if subfamily == "" {
+		subfamily = best[2].value
+	}
+	fullName = best[4].value
+	version = best[5].value
+	return family, subfamily, fullName, version
+}
+
+func decodeUTF16BE(raw []byte) string {
+	n := len(raw) / 2
+	if n == 0 {
+		return ""
+	}
+	u16 := make([]uint16, n)
+	for i := 0; i < n; i++ {
+		u16[i] = binary.BigEndian.Uint16(raw[i*2 : i*2+2])
+	}
+	return string(utf16.Decode(u16))
+}
+
+func decodeMacASCII(raw []byte) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, c := range raw {
+		if c >= 0x20 && c < 0x7f {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func hasTable(face *sfnt.Face, tag string) bool {
+	_, err := face.GetTable(tag)
+	return err == nil
+}
+
+func newConfiguredSystem(profile api.RenderProfile) api.FreetypeSystem {
+	r := raster.NewSmoothRasterizer()
+	r.SetFreeTypeFillRule(true)
+	sys := core.NewSystemWithServices(nil, r, nil)
+	sys.SetGlyphRenderer(raster.NewGlyphRenderer(profile))
+	return sys
+}
+
+func parseRenderProfile(raw string) api.RenderProfile {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(api.RenderProfileCanvas2D), "canvas", "browser":
+		return api.RenderProfileCanvas2D
+	default:
+		return api.RenderProfileFreeType
+	}
+}
+
+func probeFontSpecimen(face *sfnt.Face) (hasBasicLatin bool, isIconFont bool, sampleGlyphs string) {
+	latinMapped := 0
+	for r := 'A'; r <= 'Z'; r++ {
+		if gid, err := face.GetGlyphIndex(r); err == nil && gid != 0 {
+			latinMapped++
+		}
+	}
+	for r := 'a'; r <= 'z'; r++ {
+		if gid, err := face.GetGlyphIndex(r); err == nil && gid != 0 {
+			latinMapped++
+		}
+	}
+	hasBasicLatin = latinMapped >= 10
+
+	spaceGID, spaceErr := face.GetGlyphIndex(' ')
+	spaceMapped := spaceErr == nil && spaceGID != 0
+
+	// Probe Private Use Area icon ranges (e.g. FontAwesome U+F000..U+F8FF, Nerd Fonts U+E000..U+EFFF).
+	const maxSample = 20
+	seenGID := make(map[int]bool, maxSample*2)
+	puaRunes := make([]rune, 0, maxSample)
+	collectRange := func(dst *[]rune, start, end rune, limit int) {
+		for r := start; r <= end && len(*dst) < limit; r++ {
+			gid, err := face.GetGlyphIndex(r)
+			if err != nil || gid == 0 || seenGID[gid] {
+				continue
+			}
+			seenGID[gid] = true
+			*dst = append(*dst, r)
+		}
+	}
+	collectRange(&puaRunes, 0xF000, 0xF8FF, maxSample)
+	if len(puaRunes) < maxSample {
+		collectRange(&puaRunes, 0xE000, 0xEFFF, maxSample)
+	}
+
+	// Icon fonts either lack basic Latin coverage (e.g. FontAwesome 4, FA Regular/Brands)
+	// or leave ASCII space unmapped while populating PUA icon ranges (e.g. FA6 Solid).
+	isIconFont = !hasBasicLatin || (!spaceMapped && len(puaRunes) >= 8)
+
+	var chosen []rune
+	if len(puaRunes) >= 8 {
+		chosen = puaRunes
+	} else {
+		seenGID = make(map[int]bool, maxSample*2)
+		candidates := []rune("AaBbCcGg0123456789가나다라마바사永漢")
+		for _, r := range candidates {
+			if len(chosen) >= maxSample {
+				break
+			}
+			gid, err := face.GetGlyphIndex(r)
+			if err != nil || gid == 0 || seenGID[gid] {
+				continue
+			}
+			seenGID[gid] = true
+			chosen = append(chosen, r)
+		}
+		if len(chosen) < maxSample {
+			collectRange(&chosen, 0x2190, 0x27BF, maxSample)
+		}
+		if len(chosen) < maxSample {
+			collectRange(&chosen, 0x0021, 0x007E, maxSample)
+		}
+		if len(chosen) < maxSample {
+			chosen = append(chosen, puaRunes...)
+			if len(chosen) > maxSample {
+				chosen = chosen[:maxSample]
+			}
+		}
+	}
+
+	if len(chosen) == 0 {
+		return hasBasicLatin, isIconFont, ""
+	}
+
+	var b strings.Builder
+	for i, r := range chosen {
+		if i > 0 {
+			if i%10 == 0 {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
+		}
+		b.WriteRune(r)
+	}
+	return hasBasicLatin, isIconFont, b.String()
+}
+
+func loadFont(this js.Value, args []js.Value) (ret interface{}) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = fmt.Sprintf("Error: internal failure: %v", r)
+		}
+	}()
+
+	if len(args) < 2 {
+		return "Error: loadFont requires (fontId, fontData[, faceIndex])"
+	}
+	if args[0].Type() != js.TypeString {
+		return "Error: fontId must be a string"
+	}
+	fontID := args[0].String()
+	if fontID == "" {
+		return "Error: fontId cannot be empty"
+	}
+
+	jsData := args[1]
+	if jsData.Type() != js.TypeObject || jsData.Get("byteLength").IsUndefined() {
+		return "Error: fontData must be a Uint8Array"
+	}
+	dataLen := jsData.Length()
+	if dataLen <= 0 || dataLen > maxWASMFontBytes {
+		return fmt.Sprintf("Error: invalid fontData length %d", dataLen)
+	}
+
+	faceIndex := 0
+	if len(args) >= 3 && !args[2].IsUndefined() && !args[2].IsNull() {
+		if args[2].Type() != js.TypeNumber {
+			return "Error: faceIndex must be a number"
+		}
+		faceIndex = args[2].Int()
+		if faceIndex < 0 {
+			return fmt.Sprintf("Error: invalid faceIndex %d", faceIndex)
+		}
+	}
+
+	fontData := make([]byte, dataLen)
+	js.CopyBytesToGo(fontData, jsData)
+	container := detectContainer(fontData)
+
+	var stream api.Stream = core.NewMemoryStream(fontData)
+	stream, err := helper.DecodeWOFFIfNeeded(stream)
+	if err != nil {
+		return fmt.Sprintf("Error: decode WOFF container failed: %v", err)
+	}
+
+	numFaces, err := sfnt.NumFaces(stream)
+	if err != nil {
+		numFaces = 1
+	}
+
+	sys := newConfiguredSystem(api.RenderProfileFreeType)
+	apiFace, err := sfnt.LoadFaceIndex(sys, stream, faceIndex)
+	if err != nil {
+		return fmt.Sprintf("Error: %v", err)
+	}
+	sfntFace, ok := apiFace.(*sfnt.Face)
+	if !ok {
+		return "Error: unexpected face implementation"
+	}
+
+	family, subfamily, fullName, version := parseNameTable(sfntFace)
+	ascender, descender, lineGap := parseHheaMetrics(sfntFace)
+	hasBasicLatin, isIconFont, sampleGlyphs := probeFontSpecimen(sfntFace)
+	outlineFormat := "TrueType"
+	if sfntFace.UsesCFFOutlines() {
+		outlineFormat = "OpenType CFF"
+	}
+
+	meta := fontMetadata{
+		id:            fontID,
+		family:        family,
+		subfamily:     subfamily,
+		fullName:      fullName,
+		version:       version,
+		format:        outlineFormat,
+		container:     container,
+		numFaces:      numFaces,
+		faceIndex:     faceIndex,
+		numGlyphs:     sfntFace.GetNumGlyphs(),
+		unitsPerEm:    int(sfntFace.GetUnitsPerEm()),
+		ascender:      int(ascender),
+		descender:     int(descender),
+		lineGap:       int(lineGap),
+		hasGSUB:       hasTable(sfntFace, "GSUB"),
+		hasGPOS:       hasTable(sfntFace, "GPOS"),
+		hasCOLR:       hasTable(sfntFace, "COLR"),
+		hasVariations: hasTable(sfntFace, "fvar"),
+		hasBasicLatin: hasBasicLatin,
+		isIconFont:    isIconFont,
+		sampleGlyphs:  sampleGlyphs,
+		byteLength:    dataLen,
+	}
+
+	loadedFonts[fontID] = &loadedFontEntry{
+		face:          sfntFace,
+		meta:          meta,
+		pixelSize:     0,
+		renderProfile: api.RenderProfileFreeType,
+		ascender:      ascender,
+		descender:     descender,
+		lineGap:       lineGap,
+		unitsPerEm:    sfntFace.GetUnitsPerEm(),
+	}
+
+	return map[string]interface{}{
+		"id":            meta.id,
+		"family":        meta.family,
+		"subfamily":     meta.subfamily,
+		"fullName":      meta.fullName,
+		"version":       meta.version,
+		"format":        meta.format,
+		"container":     meta.container,
+		"numFaces":      meta.numFaces,
+		"faceIndex":     meta.faceIndex,
+		"numGlyphs":     meta.numGlyphs,
+		"unitsPerEm":    meta.unitsPerEm,
+		"ascender":      meta.ascender,
+		"descender":     meta.descender,
+		"lineGap":       meta.lineGap,
+		"hasGSUB":       meta.hasGSUB,
+		"hasGPOS":       meta.hasGPOS,
+		"hasCOLR":       meta.hasCOLR,
+		"hasVariations": meta.hasVariations,
+		"hasBasicLatin": meta.hasBasicLatin,
+		"isIconFont":    meta.isIconFont,
+		"sampleGlyphs":  meta.sampleGlyphs,
+		"byteLength":    meta.byteLength,
+	}
+}
+
+func unloadFont(this js.Value, args []js.Value) interface{} {
+	if len(args) < 1 || args[0].Type() != js.TypeString {
+		return false
+	}
+	id := args[0].String()
+	_, existed := loadedFonts[id]
+	delete(loadedFonts, id)
+	return existed
+}
+
+type cachedGlyphBitmap struct {
+	width   int
+	height  int
+	left    int
+	top     int
+	advance int32 // 26.6
+	pixels  []byte
+}
+
+type placedGlyph struct {
+	bmp *cachedGlyphBitmap
+	x   int
+	y   int
+}
+
+func isBreakableCJK(r rune) bool {
+	return unicode.In(r, unicode.Han, unicode.Hangul, unicode.Hiragana, unicode.Katakana)
+}
+
+func renderText(this js.Value, args []js.Value) (ret interface{}) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = fmt.Sprintf("Error: internal failure: %v", r)
+		}
+	}()
+
+	startTime := time.Now()
+
+	if len(args) < 3 {
+		return "Error: renderText requires (fontId, text, size[, maxWidth, lineHeightRatio])"
+	}
+	if args[0].Type() != js.TypeString {
+		return "Error: fontId must be a string"
+	}
+	if args[1].Type() != js.TypeString {
+		return "Error: text must be a string"
+	}
+	if args[2].Type() != js.TypeNumber {
+		return "Error: size must be a number"
+	}
+
+	fontID := args[0].String()
+	entry, ok := loadedFonts[fontID]
+	if !ok || entry == nil || entry.face == nil {
+		return fmt.Sprintf("Error: font %q is not loaded", fontID)
+	}
+
+	rawText := args[1].String()
+	size := args[2].Int()
+	if size <= 0 || size > maxWASMPixelSize {
+		return fmt.Sprintf("Error: pixel size %d must be in [1, %d]", size, maxWASMPixelSize)
+	}
+
+	maxWidth := 900
+	if len(args) >= 4 && args[3].Type() == js.TypeNumber {
+		maxWidth = args[3].Int()
+	}
+	if maxWidth < 0 {
+		maxWidth = 0
+	}
+	if maxWidth > maxCanvasWidth {
+		maxWidth = maxCanvasWidth
+	}
+
+	lineHeightRatio := 1.4
+	if len(args) >= 5 && args[4].Type() == js.TypeNumber {
+		v := args[4].Float()
+		if v >= 0.8 && v <= 3.0 {
+			lineHeightRatio = v
+		}
+	}
+
+	profile := api.RenderProfileFreeType
+	if len(args) >= 6 && args[5].Type() == js.TypeString {
+		profile = parseRenderProfile(args[5].String())
+	}
+
+	subpixelLayout := false
+	if profile == api.RenderProfileCanvas2D && len(args) >= 7 && args[6].Type() == js.TypeBoolean {
+		subpixelLayout = args[6].Bool()
+	}
+
+	// Normalize line endings and tabs.
+	normalized := strings.ReplaceAll(rawText, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	normalized = strings.ReplaceAll(normalized, "\t", "    ")
+
+	runeCount := 0
+	for range normalized {
+		runeCount++
+		if runeCount > maxTextRunes {
+			return fmt.Sprintf("Error: text exceeds maximum length of %d characters", maxTextRunes)
+		}
+	}
+	if len(normalized) == 0 {
+		return "Error: enter text to render"
+	}
+
+	face := entry.face
+	if entry.renderProfile != profile || entry.subpixelLayout != subpixelLayout || face.GlyphRenderer() == nil {
+		r := raster.NewGlyphRenderer(profile)
+		if c2d, ok := r.(*raster.Canvas2DRenderer); ok {
+			c2d.SetSubpixelPositioning(subpixelLayout)
+		}
+		face.SetGlyphRenderer(r)
+		entry.renderProfile = profile
+		entry.subpixelLayout = subpixelLayout
+	}
+	renderer := face.GlyphRenderer()
+	if renderer == nil {
+		r := raster.NewGlyphRenderer(profile)
+		if c2d, ok := r.(*raster.Canvas2DRenderer); ok {
+			c2d.SetSubpixelPositioning(subpixelLayout)
+		}
+		renderer = r
+		face.SetGlyphRenderer(renderer)
+		entry.renderProfile = profile
+		entry.subpixelLayout = subpixelLayout
+	}
+
+	if entry.pixelSize != size {
+		if err := face.SetPixelSizes(size, size); err != nil {
+			return fmt.Sprintf("Error: invalid pixel size: %v", err)
+		}
+		entry.pixelSize = size
+	}
+
+	// Compute baseline metrics in pixels.
+	upm := float64(entry.unitsPerEm)
+	if upm <= 0 {
+		upm = 1000
+	}
+	ascenderPx := int(math.Ceil(float64(entry.ascender) * float64(size) / upm))
+	descenderPx := int(math.Floor(float64(entry.descender) * float64(size) / upm))
+	if ascenderPx <= 0 {
+		ascenderPx = int(math.Ceil(float64(size) * 0.82))
+	}
+	if descenderPx >= 0 {
+		descenderPx = -int(math.Ceil(float64(size) * 0.22))
+	}
+	lineStepPx := int(math.Round(float64(size) * lineHeightRatio))
+	if lineStepPx < 1 {
+		lineStepPx = 1
+	}
+
+	spaceGID, spaceErr := face.GetGlyphIndex(' ')
+	spaceUnmapped := spaceErr != nil || spaceGID == 0
+	nbspGID, nbspErr := face.GetGlyphIndex('\u00a0')
+	nbspUnmapped := nbspErr != nil || nbspGID == 0
+	useSubpixelAdvances := renderer.SupportsSubpixelPositioning()
+	fallbackSpaceAdv266 := fallbackSpaceAdvance266(size)
+	if !useSubpixelAdvances {
+		fallbackSpaceAdv266 = roundToPixel26Dot6(fallbackSpaceAdv266)
+	}
+	isUnmappedSpace := func(r rune) bool {
+		return (r == ' ' && spaceUnmapped) || (r == '\u00a0' && nbspUnmapped)
+	}
+
+	// Per-call caches for glyph advances and rasterized bitmaps.
+	runeAdvanceCache := make(map[rune]int32, 96)
+	runeAdvance := func(r rune) int32 {
+		if adv, ok := runeAdvanceCache[r]; ok {
+			return adv
+		}
+		if isUnmappedSpace(r) {
+			runeAdvanceCache[r] = fallbackSpaceAdv266
+			return fallbackSpaceAdv266
+		}
+		gid, err := face.GetGlyphIndex(r)
+		if err != nil {
+			adv := int32(size<<6) / 2
+			runeAdvanceCache[r] = adv
+			return adv
+		}
+		adv, _, err := face.GetGlyphMetrics(gid)
+		if err != nil {
+			adv = int32(size<<6) / 2
+		} else if !useSubpixelAdvances {
+			adv = roundToPixel26Dot6(adv)
+		}
+		runeAdvanceCache[r] = adv
+		return adv
+	}
+
+	// Wrap paragraphs into lines.
+	usableWidthPx := maxWidth - defaultCanvasPadX*2
+	if maxWidth > 0 && usableWidthPx < size {
+		usableWidthPx = size
+	}
+	usableWidth266 := int32(usableWidthPx) << 6
+
+	paragraphs := strings.Split(normalized, "\n")
+	lines := make([]string, 0, len(paragraphs))
+	for _, para := range paragraphs {
+		if para == "" {
+			lines = append(lines, "")
+			continue
+		}
+		if maxWidth == 0 {
+			lines = append(lines, para)
+			continue
+		}
+		wrapped := wrapParagraph(para, usableWidth266, runeAdvance)
+		lines = append(lines, wrapped...)
+	}
+
+	type glyphCacheKey struct {
+		gid    int
+		subX26 int32
+	}
+	glyphCache := make(map[glyphCacheKey]*cachedGlyphBitmap, 96)
+	uniqueGlyphIDs := make(map[int]struct{}, 96)
+	loadRasterGlyph := func(gid int, subX26 int32) *cachedGlyphBitmap {
+		key := glyphCacheKey{gid: gid, subX26: subX26}
+		if cached, ok := glyphCache[key]; ok {
+			return cached
+		}
+		uniqueGlyphIDs[gid] = struct{}{}
+		res := &cachedGlyphBitmap{}
+		slot, err := face.LoadGlyphWithSubpixel(gid, api.LoadDefault|api.LoadRender, subX26, 0)
+		if err != nil || slot == nil {
+			glyphCache[key] = res
+			return res
+		}
+		if metrics, ok := api.GetGlyphSlotMetrics(slot); ok {
+			res.advance = metrics.HoriAdvance
+		}
+		if img := slot.GetImage(); img != nil && img.Width > 0 && img.Height > 0 && len(img.Pixels) >= img.Width*img.Height*4 {
+			res.width = img.Width
+			res.height = img.Height
+			res.left = 0
+			res.top = img.Height
+			res.pixels = make([]byte, img.Width*img.Height)
+			for y := 0; y < img.Height; y++ {
+				for x := 0; x < img.Width; x++ {
+					res.pixels[y*img.Width+x] = img.Pixels[(y*img.Width+x)*4+3]
+				}
+			}
+		} else if bmp := slot.GetBitmap(); bmp != nil && bmp.GetWidth() > 0 && bmp.GetRows() > 0 {
+			w := bmp.GetWidth()
+			h := bmp.GetRows()
+			pitch := bmp.GetPitch()
+			src := bmp.GetBuffer()
+			left, top, hasPlacement := api.GetBitmapPlacement(bmp)
+			if !hasPlacement {
+				left = 0
+				top = h
+			}
+			res.width = w
+			res.height = h
+			res.left = left
+			res.top = top
+			res.pixels = make([]byte, w*h)
+			if cb, ok := bmp.(*core.Bitmap); ok && bmp.GetPixelMode() == api.MODE_MONO {
+				for y := 0; y < h; y++ {
+					for x := 0; x < w; x++ {
+						if cb.MonoPixel(x, y) {
+							res.pixels[y*w+x] = 255
+						}
+					}
+				}
+			} else if pitch >= w && len(src) >= (h-1)*pitch+w {
+				for y := 0; y < h; y++ {
+					copy(res.pixels[y*w:(y+1)*w], src[y*pitch:y*pitch+w])
+				}
+			}
+		}
+		glyphCache[key] = res
+		return res
+	}
+
+	// Shape and position all lines.
+	placed := make([]placedGlyph, 0, runeCount)
+	totalGlyphs := 0
+	missingGlyphs := 0
+
+	minX := 0
+	minY := 0
+	maxX := 0
+	maxY := ascenderPx - descenderPx
+	hasInk := false
+
+	for lineIdx, line := range lines {
+		baselineY := ascenderPx + lineIdx*lineStepPx
+		lineBottom := baselineY - descenderPx
+		if lineBottom > maxY {
+			maxY = lineBottom
+		}
+		if line == "" {
+			continue
+		}
+
+		// Track missing visible glyphs before shaping.
+		for _, r := range line {
+			if r == ' ' || r == '\u00a0' {
+				continue
+			}
+			if gid, err := face.GetGlyphIndex(r); err != nil || gid == 0 {
+				missingGlyphs++
+			}
+		}
+
+		var penX266, penY266 int32
+		placeSegment := func(seg string) {
+			if seg == "" {
+				return
+			}
+			gids, positions := face.ShapeDetailed(seg)
+			for i, gid := range gids {
+				var pos sfnt.ShapedPosition
+				if i < len(positions) {
+					pos = positions[i]
+				}
+
+				drawXPx, subX26 := renderer.QuantizeSubpixelOffset(penX266 + pos.XPlacement)
+				drawYPx := baselineY - int((penY266+pos.YPlacement+32)>>6)
+
+				gb := loadRasterGlyph(gid, subX26)
+				totalGlyphs++
+
+				var advX266 int32
+				if useSubpixelAdvances {
+					advX266 = gb.advance + pos.GPOSXAdvance
+					if gb.advance == 0 && pos.XAdvance != 0 {
+						advX266 = pos.XAdvance
+					}
+				} else {
+					advX266 = gb.advance + roundToPixel26Dot6(pos.GPOSXAdvance)
+					if gb.advance == 0 && pos.XAdvance != 0 {
+						advX266 = roundToPixel26Dot6(pos.XAdvance)
+					}
+				}
+
+				if gb.width > 0 && gb.height > 0 {
+					gx := drawXPx + gb.left
+					gy := drawYPx - gb.top
+					placed = append(placed, placedGlyph{bmp: gb, x: gx, y: gy})
+					if !hasInk {
+						minX = gx
+						minY = gy
+						maxX = gx + gb.width
+						if gy+gb.height > maxY {
+							maxY = gy + gb.height
+						}
+						hasInk = true
+					} else {
+						if gx < minX {
+							minX = gx
+						}
+						if gy < minY {
+							minY = gy
+						}
+						if gx+gb.width > maxX {
+							maxX = gx + gb.width
+						}
+						if gy+gb.height > maxY {
+							maxY = gy + gb.height
+						}
+					}
+				}
+
+				penX266 += advX266
+				penY266 += pos.YAdvance
+			}
+		}
+
+		if spaceUnmapped || nbspUnmapped {
+			segStart := 0
+			for idx, r := range line {
+				if isUnmappedSpace(r) {
+					if idx > segStart {
+						placeSegment(line[segStart:idx])
+					}
+					penX266 += fallbackSpaceAdv266
+					segStart = idx + len(string(r))
+				}
+			}
+			if segStart < len(line) {
+				placeSegment(line[segStart:])
+			}
+		} else {
+			placeSegment(line)
+		}
+
+		penEndPx := int((penX266 + 32) >> 6)
+		if penEndPx > maxX {
+			maxX = penEndPx
+		}
+	}
+
+	if minX > 0 {
+		minX = 0
+	}
+	if minY > 0 {
+		minY = 0
+	}
+
+	contentW := maxX - minX
+	contentH := maxY - minY
+	if contentW < size/2 {
+		contentW = size / 2
+	}
+	if contentH < size {
+		contentH = size
+	}
+
+	outWidth := contentW + defaultCanvasPadX*2
+	outHeight := contentH + defaultCanvasPadY*2
+	if outWidth > maxCanvasWidth {
+		outWidth = maxCanvasWidth
+	}
+	if outHeight > maxCanvasHeight {
+		outHeight = maxCanvasHeight
+	}
+	if int64(outWidth)*int64(outHeight) > maxCanvasPixels {
+		outHeight = maxCanvasPixels / outWidth
+		if outHeight < 1 {
+			outHeight = 1
+		}
+	}
+
+	offsetX := defaultCanvasPadX - minX
+	offsetY := defaultCanvasPadY - minY
+	outPixels := make([]byte, outWidth*outHeight)
+
+	for _, pg := range placed {
+		dstX0 := pg.x + offsetX
+		dstY0 := pg.y + offsetY
+		gb := pg.bmp
+		for row := 0; row < gb.height; row++ {
+			dy := dstY0 + row
+			if dy < 0 || dy >= outHeight {
+				continue
+			}
+			srcRowOff := row * gb.width
+			dstRowOff := dy * outWidth
+			for col := 0; col < gb.width; col++ {
+				dx := dstX0 + col
+				if dx < 0 || dx >= outWidth {
+					continue
+				}
+				srcA := gb.pixels[srcRowOff+col]
+				if srcA == 0 {
+					continue
+				}
+				dstIdx := dstRowOff + dx
+				dstA := outPixels[dstIdx]
+				if dstA == 0 {
+					outPixels[dstIdx] = srcA
+				} else if srcA == 255 {
+					outPixels[dstIdx] = 255
+				} else {
+					// Porter-Duff source-over alpha composition
+					blended := int(srcA) + int(dstA) - (int(srcA)*int(dstA)+127)/255
+					if blended > 255 {
+						blended = 255
+					}
+					outPixels[dstIdx] = byte(blended)
+				}
+			}
+		}
+	}
+
+	dst := js.Global().Get("Uint8Array").New(len(outPixels))
+	js.CopyBytesToJS(dst, outPixels)
+
+	jsLines := js.Global().Get("Array").New(len(lines))
+	jsBaselines := js.Global().Get("Array").New(len(lines))
+	for i, line := range lines {
+		jsLines.SetIndex(i, line)
+		jsBaselines.SetIndex(i, offsetY+ascenderPx+i*lineStepPx)
+	}
+
+	elapsedMs := float64(time.Since(startTime).Microseconds()) / 1000.0
+
+	return map[string]interface{}{
+		"width":         outWidth,
+		"height":        outHeight,
+		"pixels":        dst,
+		"lineCount":     len(lines),
+		"glyphCount":    totalGlyphs,
+		"uniqueGlyphs":  len(uniqueGlyphIDs),
+		"missingGlyphs": missingGlyphs,
+		"renderMs":      math.Round(elapsedMs*100) / 100,
+		"renderProfile": string(renderer.Profile()),
+		"lines":         jsLines,
+		"originX":       offsetX,
+		"baselines":     jsBaselines,
+		"ascenderPx":    ascenderPx,
+		"descenderPx":   descenderPx,
+		"lineStepPx":    lineStepPx,
+	}
+}
+
+func fallbackSpaceAdvance266(size int) int32 {
+	adv := int32(math.Round(float64(size) * 0.25 * 64.0))
+	if adv < 64 {
+		adv = 64
+	}
+	return adv
+}
+
+func roundToPixel26Dot6(v int32) int32 {
+	if v >= 0 {
+		return (v + 32) &^ 63
+	}
+	return -((-v + 32) &^ 63)
+}
+
+func wrapParagraph(para string, maxWidth266 int32, runeAdvance func(rune) int32) []string {
+	runes := []rune(para)
+	if len(runes) == 0 {
+		return []string{""}
+	}
+
+	var lines []string
+	var curLine []rune
+	var curWidth int32
+
+	flushLine := func() {
+		// Trim trailing spaces on wrapped lines
+		end := len(curLine)
+		for end > 0 && curLine[end-1] == ' ' {
+			end--
+		}
+		lines = append(lines, string(curLine[:end]))
+		curLine = curLine[:0]
+		curWidth = 0
+	}
+
+	i := 0
+	for i < len(runes) {
+		r := runes[i]
+		if r == ' ' {
+			adv := runeAdvance(r)
+			if len(curLine) == 0 {
+				// Keep leading spaces only on the very first line of a paragraph (indentation)
+				if len(lines) == 0 {
+					curLine = append(curLine, r)
+					curWidth += adv
+				}
+				i++
+				continue
+			}
+			if curWidth+adv <= maxWidth266 {
+				curLine = append(curLine, r)
+				curWidth += adv
+			} else {
+				flushLine()
+			}
+			i++
+			continue
+		}
+
+		if isBreakableCJK(r) {
+			adv := runeAdvance(r)
+			if len(curLine) > 0 && curWidth+adv > maxWidth266 {
+				flushLine()
+			}
+			curLine = append(curLine, r)
+			curWidth += adv
+			i++
+			continue
+		}
+
+		// Collect a non-space, non-CJK word token.
+		start := i
+		var wordWidth int32
+		for i < len(runes) && runes[i] != ' ' && !isBreakableCJK(runes[i]) {
+			wordWidth += runeAdvance(runes[i])
+			i++
+		}
+		word := runes[start:i]
+
+		if len(curLine) > 0 && curWidth+wordWidth > maxWidth266 {
+			flushLine()
+		}
+
+		if wordWidth <= maxWidth266 {
+			curLine = append(curLine, word...)
+			curWidth += wordWidth
+		} else {
+			// Single word exceeds maxWidth: break cleanly by character.
+			for _, wr := range word {
+				adv := runeAdvance(wr)
+				if len(curLine) > 0 && curWidth+adv > maxWidth266 {
+					flushLine()
+				}
+				curLine = append(curLine, wr)
+				curWidth += adv
+			}
+		}
+	}
+
+	if len(curLine) > 0 || len(lines) == 0 {
+		flushLine()
+	}
+	return lines
+}
+
+func renderGlyph(this js.Value, args []js.Value) (ret interface{}) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = fmt.Sprintf("Error: internal failure: %v", r)
+		}
+	}()
+
 	if len(args) < 3 {
 		return "Error: missing arguments"
 	}
 
-	// 1. Get font data from JS Uint8Array
+	// 1. Validate and copy font data from JS Uint8Array
 	jsData := args[0]
-	fontData := make([]byte, jsData.Length())
-	js.CopyBytesToGo(fontData, jsData)
+	if jsData.Type() != js.TypeObject || jsData.Get("byteLength").IsUndefined() {
+		return "Error: fontData must be a Uint8Array"
+	}
+	dataLen := jsData.Length()
+	if dataLen <= 0 || dataLen > maxWASMFontBytes {
+		return fmt.Sprintf("Error: invalid fontData length %d", dataLen)
+	}
+	if args[1].Type() != js.TypeNumber || args[2].Type() != js.TypeNumber {
+		return "Error: charCode and size must be numbers"
+	}
 
 	charCode := args[1].Int()
 	size := args[2].Int()
+	if charCode < 0 {
+		return fmt.Sprintf("Error: invalid character code %d", charCode)
+	}
+	if size <= 0 || size > maxWASMPixelSize {
+		return fmt.Sprintf("Error: pixel size %d must be in [1, %d]", size, maxWASMPixelSize)
+	}
+
 	faceIndex := 0
 	if len(args) >= 4 {
+		if args[3].Type() != js.TypeNumber {
+			return "Error: faceIndex must be a number"
+		}
 		faceIndex = args[3].Int()
+		if faceIndex < 0 {
+			return fmt.Sprintf("Error: invalid faceIndex %d", faceIndex)
+		}
 	}
+
+	fontData := make([]byte, dataLen)
+	js.CopyBytesToGo(fontData, jsData)
 
 	// 2. Load Font
 	var stream api.Stream = core.NewMemoryStream(fontData)
@@ -46,7 +1147,7 @@ func renderGlyph(this js.Value, args []js.Value) interface{} {
 	if err != nil {
 		return fmt.Sprintf("Error: decode WOFF container failed: %v", err)
 	}
-	sys := core.NewSystem()
+	sys := newConfiguredSystem(api.RenderProfileFreeType)
 	face, err := sfnt.LoadFaceIndex(sys, stream, faceIndex)
 	if err != nil {
 		return fmt.Sprintf("Error: %v", err)
@@ -61,29 +1162,63 @@ func renderGlyph(this js.Value, args []js.Value) interface{} {
 		return fmt.Sprintf("Error: glyph not found for %c", charCode)
 	}
 
-	// 4. Load and Hint
-	slot, err := face.LoadGlyph(glyphIndex, api.LoadDefault)
+	// 4. Load, Hint, and Rasterize with proper Y-up -> Y-down placement
+	slot, err := face.LoadGlyph(glyphIndex, api.LoadDefault|api.LoadRender)
 	if err != nil {
 		return fmt.Sprintf("Error: load glyph failed: %v", err)
 	}
 
-	outline := slot.GetOutline()
+	const pad = 8
+	outWidth := size/2 + pad*2
+	if outWidth < 16 {
+		outWidth = 16
+	}
+	outHeight := size + pad*2
+	outPixels := make([]byte, outWidth*outHeight)
 
-	outline.Translate(0, int32(size)<<6)
+	if img := slot.GetImage(); img != nil && img.Width > 0 && img.Height > 0 && len(img.Pixels) >= img.Width*img.Height*4 {
+		outWidth = img.Width + pad*2
+		outHeight = img.Height + pad*2
+		outPixels = make([]byte, outWidth*outHeight)
+		for y := 0; y < img.Height; y++ {
+			for x := 0; x < img.Width; x++ {
+				srcIdx := (y*img.Width + x) * 4
+				outPixels[(y+pad)*outWidth+(x+pad)] = img.Pixels[srcIdx+3]
+			}
+		}
+	} else if bmp := slot.GetBitmap(); bmp != nil && bmp.GetWidth() > 0 && bmp.GetRows() > 0 {
+		w := bmp.GetWidth()
+		h := bmp.GetRows()
+		pitch := bmp.GetPitch()
+		src := bmp.GetBuffer()
+		outWidth = w + pad*2
+		outHeight = h + pad*2
+		outPixels = make([]byte, outWidth*outHeight)
 
-	// 5. Render
-	bitmap := core.NewBitmap(size+10, size+10)
-	rast := raster.NewSmoothRasterizer()
-	rast.Render(outline, bitmap)
+		if cb, ok := bmp.(*core.Bitmap); ok && bmp.GetPixelMode() == api.MODE_MONO {
+			for y := 0; y < h; y++ {
+				for x := 0; x < w; x++ {
+					if cb.MonoPixel(x, y) {
+						outPixels[(y+pad)*outWidth+(x+pad)] = 255
+					}
+				}
+			}
+		} else if pitch >= w && len(src) >= (h-1)*pitch+w {
+			for y := 0; y < h; y++ {
+				rowSrc := src[y*pitch : y*pitch+w]
+				rowDst := outPixels[(y+pad)*outWidth+pad : (y+pad)*outWidth+pad+w]
+				copy(rowDst, rowSrc)
+			}
+		}
+	}
 
-	// 6. Return as JS Uint8Array
-	buf := bitmap.GetBuffer()
-	dst := js.Global().Get("Uint8Array").New(len(buf))
-	js.CopyBytesToJS(dst, buf)
+	// 5. Return as JS Uint8Array
+	dst := js.Global().Get("Uint8Array").New(len(outPixels))
+	js.CopyBytesToJS(dst, outPixels)
 
 	return map[string]interface{}{
-		"width":  bitmap.GetWidth(),
-		"height": bitmap.GetRows(),
+		"width":  outWidth,
+		"height": outHeight,
 		"pixels": dst,
 	}
 }

@@ -3,14 +3,17 @@ package cache
 import (
 	"container/list"
 	"errors"
+	"reflect"
 	"sync"
 
 	"github.com/dh-kam/freetype-go/api"
+	"github.com/dh-kam/freetype-go/core"
 )
 
 var (
 	ErrNilFace          = errors.New("nil face")
 	ErrNilFaceRequester = errors.New("nil face requester")
+	ErrNilSize          = errors.New("nil size")
 )
 
 // FaceID is a unique identifier for a font face.
@@ -38,6 +41,14 @@ type Size struct {
 	Face    api.Face
 }
 
+// Activate applies this Size's pixel dimensions to its underlying Face.
+func (s *Size) Activate() error {
+	if s == nil || s.Face == nil {
+		return ErrNilFace
+	}
+	return s.Face.SetPixelSizes(s.Request.Width, s.Request.Height)
+}
+
 // Glyph represents a cached glyph object.
 type Glyph struct {
 	Outline    api.Outline
@@ -50,6 +61,14 @@ type Glyph struct {
 
 // FaceRequester lazily resolves a face for a cache manager.
 type FaceRequester func(id FaceID) (api.Face, error)
+
+func isComparableKey(k interface{}) bool {
+	if k == nil {
+		return true
+	}
+	t := reflect.TypeOf(k)
+	return t != nil && t.Comparable()
+}
 
 // Cache is a generic LRU cache.
 type Cache struct {
@@ -73,6 +92,9 @@ func NewCache(capacity int) *Cache {
 }
 
 func (c *Cache) Get(key interface{}) (interface{}, bool) {
+	if !isComparableKey(key) {
+		return nil, false
+	}
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
@@ -84,6 +106,9 @@ func (c *Cache) Get(key interface{}) (interface{}, bool) {
 }
 
 func (c *Cache) Add(key interface{}, value interface{}) {
+	if !isComparableKey(key) {
+		return
+	}
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
@@ -115,6 +140,9 @@ func (c *Cache) removeOldest() {
 }
 
 func (c *Cache) Remove(key interface{}) {
+	if !isComparableKey(key) {
+		return
+	}
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
@@ -132,16 +160,19 @@ func (c *Cache) Len() int {
 
 // Manager manages multiple caches for faces, sizes, and glyphs.
 type Manager struct {
-	faceCache  *Cache
-	sizeCache  *Cache
-	glyphCache *Cache
+	faceCache   *Cache
+	sizeCache   *Cache
+	glyphCache  *Cache
+	opMu        sync.Mutex
+	activeSizes map[api.Face]SizeRequest
 }
 
 func NewManager(faceCap, sizeCap, glyphCap int) *Manager {
 	return &Manager{
-		faceCache:  NewCache(faceCap),
-		sizeCache:  NewCache(sizeCap),
-		glyphCache: NewCache(glyphCap),
+		faceCache:   NewCache(faceCap),
+		sizeCache:   NewCache(sizeCap),
+		glyphCache:  NewCache(glyphCap),
+		activeSizes: make(map[api.Face]SizeRequest),
 	}
 }
 
@@ -165,6 +196,11 @@ func (m *Manager) LookupFaceOrLoad(id FaceID, requester FaceRequester) (api.Face
 	if requester == nil {
 		return nil, ErrNilFaceRequester
 	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if face, ok := m.LookupFace(id); ok {
+		return face, nil
+	}
 	face, err := requester(id)
 	if err != nil {
 		return nil, err
@@ -185,15 +221,47 @@ func (m *Manager) AddSize(req SizeRequest, size *Size) {
 	m.sizeCache.Add(req, size)
 }
 
-// LookupSizeOrCreate selects a face size and caches the resulting request.
-func (m *Manager) LookupSizeOrCreate(req SizeRequest, face api.Face) (*Size, error) {
-	if size, ok := m.LookupSize(req); ok {
-		return size, nil
-	}
+func (m *Manager) ensureFaceSizeLocked(face api.Face, req SizeRequest) error {
 	if face == nil {
-		return nil, ErrNilFace
+		return ErrNilFace
+	}
+	if isComparableKey(face) {
+		if active, ok := m.activeSizes[face]; ok && active.Width == req.Width && active.Height == req.Height {
+			return nil
+		}
 	}
 	if err := face.SetPixelSizes(req.Width, req.Height); err != nil {
+		return err
+	}
+	if isComparableKey(face) {
+		if m.activeSizes == nil {
+			m.activeSizes = make(map[api.Face]SizeRequest)
+		}
+		m.activeSizes[face] = req
+	}
+	return nil
+}
+
+// LookupSizeOrCreate selects a face size and caches the resulting request.
+// If another size was activated on the same face since the entry was cached,
+// LookupSizeOrCreate re-applies req's pixel dimensions automatically.
+func (m *Manager) LookupSizeOrCreate(req SizeRequest, face api.Face) (*Size, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	if size, ok := m.LookupSize(req); ok {
+		targetFace := size.Face
+		if targetFace == nil {
+			targetFace = face
+		}
+		if targetFace != nil {
+			if err := m.ensureFaceSizeLocked(targetFace, req); err != nil {
+				return nil, err
+			}
+		}
+		return size, nil
+	}
+	if err := m.ensureFaceSizeLocked(face, req); err != nil {
 		return nil, err
 	}
 	size := &Size{
@@ -216,29 +284,124 @@ func (m *Manager) AddGlyph(req GlyphRequest, glyph *Glyph) {
 	m.glyphCache.Add(req, glyph)
 }
 
+func (m *Manager) resolveSizeForGlyphLocked(sizeID interface{}, fallbackFace api.Face) (api.Face, SizeRequest, bool) {
+	switch s := sizeID.(type) {
+	case *Size:
+		if s != nil {
+			f := s.Face
+			if f == nil {
+				f = fallbackFace
+			}
+			return f, s.Request, true
+		}
+	case Size:
+		f := s.Face
+		if f == nil {
+			f = fallbackFace
+		}
+		return f, s.Request, true
+	case SizeRequest:
+		f := fallbackFace
+		if cached, ok := m.LookupSize(s); ok && f == nil {
+			f = cached.Face
+		}
+		return f, s, true
+	default:
+		if val, ok := m.sizeCache.Get(sizeID); ok {
+			if cached, ok := val.(*Size); ok && cached != nil {
+				f := cached.Face
+				if f == nil {
+					f = fallbackFace
+				}
+				return f, cached.Request, true
+			}
+		}
+	}
+	return fallbackFace, SizeRequest{}, false
+}
+
+// LookupGlyphForSize loads or returns a cached glyph for a specific cached Size,
+// guaranteeing that the Size's pixel dimensions are active on its Face before loading.
+func (m *Manager) LookupGlyphForSize(size *Size, glyphIndex int, loadFlags int) (*Glyph, error) {
+	if size == nil || size.Face == nil {
+		return nil, ErrNilSize
+	}
+	return m.LookupGlyphOrLoad(GlyphRequest{
+		SizeID:     size.Request,
+		GlyphIndex: glyphIndex,
+		LoadFlags:  loadFlags,
+	}, size.Face)
+}
+
 // LookupGlyphOrLoad returns a cached glyph or loads it from face and caches the slot data.
 func (m *Manager) LookupGlyphOrLoad(req GlyphRequest, face api.Face) (*Glyph, error) {
 	if glyph, ok := m.LookupGlyph(req); ok {
 		return glyph, nil
 	}
-	if face == nil {
+
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	if glyph, ok := m.LookupGlyph(req); ok {
+		return glyph, nil
+	}
+
+	resolvedFace, sizeReq, hasSizeReq := m.resolveSizeForGlyphLocked(req.SizeID, face)
+	if resolvedFace == nil {
 		return nil, ErrNilFace
 	}
-	slot, err := face.LoadGlyph(req.GlyphIndex, req.LoadFlags)
+	if hasSizeReq && (sizeReq.Width > 0 || sizeReq.Height > 0) {
+		if err := m.ensureFaceSizeLocked(resolvedFace, sizeReq); err != nil {
+			return nil, err
+		}
+	}
+
+	slot, err := resolvedFace.LoadGlyph(req.GlyphIndex, req.LoadFlags)
 	if err != nil {
 		return nil, err
 	}
-	glyph := glyphFromSlot(face, req.GlyphIndex, slot)
+	glyph := glyphFromSlot(resolvedFace, req.GlyphIndex, slot)
 	m.AddGlyph(req, glyph)
 	return glyph, nil
+}
+
+func cloneOutline(outline api.Outline) api.Outline {
+	if outline == nil {
+		return nil
+	}
+	if co, ok := outline.(*core.Outline); ok {
+		return co.Clone()
+	}
+	return outline
+}
+
+func cloneBitmap(bitmap api.Bitmap) api.Bitmap {
+	if bitmap == nil {
+		return nil
+	}
+	if cb, ok := bitmap.(*core.Bitmap); ok {
+		return cb.Clone()
+	}
+	return bitmap
+}
+
+func cloneImage(img *api.Image) *api.Image {
+	if img == nil {
+		return nil
+	}
+	return &api.Image{
+		Width:  img.Width,
+		Height: img.Height,
+		Pixels: append([]byte(nil), img.Pixels...),
+	}
 }
 
 func glyphFromSlot(face api.Face, glyphIndex int, slot api.GlyphSlot) *Glyph {
 	glyph := &Glyph{}
 	if slot != nil {
-		glyph.Outline = slot.GetOutline()
-		glyph.Bitmap = slot.GetBitmap()
-		glyph.Image = slot.GetImage()
+		glyph.Outline = cloneOutline(slot.GetOutline())
+		glyph.Bitmap = cloneBitmap(slot.GetBitmap())
+		glyph.Image = cloneImage(slot.GetImage())
 		if metrics, ok := api.GetGlyphSlotMetrics(slot); ok {
 			glyph.Metrics = metrics
 			glyph.HasMetrics = true

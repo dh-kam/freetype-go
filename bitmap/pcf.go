@@ -52,15 +52,55 @@ type PCFMetrics struct {
 	Desent int16
 }
 
+const (
+	maxPCFTableCount      = 4096
+	maxPCFBitmapDimension = 16384
+	maxPCFBitmapPixels    = 64 << 20
+)
+
 type PCF struct {
-	Tables  map[uint32]PCFTable
-	Metrics []PCFMetrics
-	reader  io.ReadSeeker
+	Tables   map[uint32]PCFTable
+	Metrics  []PCFMetrics
+	reader   io.ReadSeeker
+	fileSize int64
+}
+
+func (p *PCF) streamSize() (int64, error) {
+	if p.fileSize > 0 {
+		return p.fileSize, nil
+	}
+	if p.reader == nil {
+		return 0, fmt.Errorf("nil PCF reader")
+	}
+	cur, err := p.reader.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return 0, err
+	}
+	end, err := p.reader.Seek(0, io.SeekEnd)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := p.reader.Seek(cur, io.SeekStart); err != nil {
+		return 0, err
+	}
+	p.fileSize = end
+	return end, nil
 }
 
 func ParsePCF(r io.ReadSeeker) (*PCF, error) {
+	fileSize, err := r.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, err
+	}
+	if fileSize < 8 {
+		return nil, fmt.Errorf("PCF file too short")
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+
 	var magic [4]byte
-	if _, err := r.Read(magic[:]); err != nil {
+	if _, err := io.ReadFull(r, magic[:]); err != nil {
 		return nil, err
 	}
 	if magic[0] != 0x01 || magic[1] != 'p' || magic[2] != 'c' || magic[3] != 'f' {
@@ -71,10 +111,14 @@ func ParsePCF(r io.ReadSeeker) (*PCF, error) {
 	if err := binary.Read(r, binary.LittleEndian, &tableCount); err != nil {
 		return nil, err
 	}
+	if tableCount > maxPCFTableCount || uint64(tableCount)*16 > uint64(fileSize-8) {
+		return nil, fmt.Errorf("PCF table count %d exceeds file bounds", tableCount)
+	}
 
 	pcf := &PCF{
-		Tables: make(map[uint32]PCFTable),
-		reader: r,
+		Tables:   make(map[uint32]PCFTable),
+		reader:   r,
+		fileSize: fileSize,
 	}
 
 	for i := uint32(0); i < tableCount; i++ {
@@ -106,6 +150,17 @@ func (p *PCF) parseMetrics() error {
 	if !ok {
 		return fmt.Errorf("no metrics table")
 	}
+	fileSize, err := p.streamSize()
+	if err != nil {
+		return err
+	}
+	if uint64(table.Offset) > uint64(fileSize) {
+		return fmt.Errorf("PCF metrics offset %d exceeds file size %d", table.Offset, fileSize)
+	}
+	avail := uint64(fileSize) - uint64(table.Offset)
+	if avail < 6 {
+		return fmt.Errorf("PCF metrics table too short: %d", avail)
+	}
 
 	if _, err := p.reader.Seek(int64(table.Offset), io.SeekStart); err != nil {
 		return err
@@ -128,7 +183,10 @@ func (p *PCF) parseMetrics() error {
 			return err
 		}
 		count = uint32(c16)
-		p.Metrics = make([]PCFMetrics, count)
+		if uint64(count)*5 > avail-6 {
+			return fmt.Errorf("PCF compressed metrics count %d exceeds available bytes %d", count, avail)
+		}
+		p.Metrics = make([]PCFMetrics, int(count))
 		for i := uint32(0); i < count; i++ {
 			var b [5]byte
 			if _, err := io.ReadFull(p.reader, b[:]); err != nil {
@@ -143,10 +201,16 @@ func (p *PCF) parseMetrics() error {
 			}
 		}
 	} else {
+		if avail < 8 {
+			return fmt.Errorf("PCF uncompressed metrics table too short: %d", avail)
+		}
 		if err := binary.Read(p.reader, order, &count); err != nil {
 			return err
 		}
-		p.Metrics = make([]PCFMetrics, count)
+		if uint64(count)*12 > avail-8 {
+			return fmt.Errorf("PCF metrics count %d exceeds available bytes %d", count, avail)
+		}
+		p.Metrics = make([]PCFMetrics, int(count))
 		for i := uint32(0); i < count; i++ {
 			var m struct {
 				Left, Right, Width, Ascent, Descent, Attr int16
@@ -172,9 +236,19 @@ func (p *PCF) GetBitmaps() ([]api.Bitmap, error) {
 	if !ok {
 		return nil, fmt.Errorf("no bitmaps table found")
 	}
-
 	if len(p.Metrics) == 0 {
 		return nil, fmt.Errorf("metrics required for bitmap extraction")
+	}
+	fileSize, err := p.streamSize()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(table.Offset) > uint64(fileSize) {
+		return nil, fmt.Errorf("PCF bitmaps offset %d exceeds file size %d", table.Offset, fileSize)
+	}
+	avail := uint64(fileSize) - uint64(table.Offset)
+	if avail < 8 {
+		return nil, fmt.Errorf("PCF bitmaps table too short: %d", avail)
 	}
 
 	if _, err := p.reader.Seek(int64(table.Offset), io.SeekStart); err != nil {
@@ -196,11 +270,15 @@ func (p *PCF) GetBitmaps() ([]api.Bitmap, error) {
 		return nil, err
 	}
 
-	if uint64(glyphCount) > uint64(len(p.Metrics)) {
-		return nil, fmt.Errorf("bitmap glyph count %d exceeds metrics count %d", glyphCount, len(p.Metrics))
+	if uint64(glyphCount) != uint64(len(p.Metrics)) {
+		return nil, fmt.Errorf("bitmap glyph count %d does not match metrics count %d", glyphCount, len(p.Metrics))
+	}
+	headerBytes := uint64(24) + uint64(glyphCount)*4
+	if headerBytes > avail {
+		return nil, fmt.Errorf("bitmap offset table for %d glyphs exceeds available bytes %d", glyphCount, avail)
 	}
 
-	offsets := make([]uint32, glyphCount)
+	offsets := make([]uint32, int(glyphCount))
 	for i := uint32(0); i < glyphCount; i++ {
 		if err := binary.Read(p.reader, order, &offsets[i]); err != nil {
 			return nil, err
@@ -217,25 +295,34 @@ func (p *PCF) GetBitmaps() ([]api.Bitmap, error) {
 	glyphPadIndex := int(format & PCF_GLYPH_PAD_MASK)
 	glyphPad := 1 << glyphPadIndex
 	bitmapSize := bitmapSizes[glyphPadIndex]
-	if bitmapSize > table.Size {
-		return nil, fmt.Errorf("bitmap data size %d exceeds table size %d", bitmapSize, table.Size)
+	if uint64(bitmapSize) > avail-headerBytes {
+		return nil, fmt.Errorf("bitmap data size %d exceeds remaining bytes %d", bitmapSize, avail-headerBytes)
 	}
 
-	bitmapData := make([]byte, bitmapSize)
+	bitmapData := make([]byte, int(bitmapSize))
 	if _, err := io.ReadFull(p.reader, bitmapData); err != nil {
 		return nil, err
 	}
 
-	bitmaps := make([]api.Bitmap, glyphCount)
+	bitmaps := make([]api.Bitmap, int(glyphCount))
 	for i := uint32(0); i < glyphCount; i++ {
 		m := p.Metrics[i]
-		w := int(m.Right - m.Left)
-		h := int(m.Ascent + m.Desent)
+		w := int(m.Right) - int(m.Left)
+		h := int(m.Ascent) + int(m.Desent)
 		if w <= 0 {
 			w = 1
 		}
 		if h <= 0 {
 			h = 1
+		}
+		if w > maxPCFBitmapDimension || h > maxPCFBitmapDimension || uint64(w)*uint64(h) > maxPCFBitmapPixels {
+			return nil, fmt.Errorf("glyph %d bitmap dimensions %dx%d exceed limits", i, w, h)
+		}
+		rowBytes := (w + 7) >> 3
+		paddedRowBytes := alignPCFRow(rowBytes, glyphPad)
+		bytesNeeded := uint64(paddedRowBytes) * uint64(h)
+		if uint64(offsets[i]) > uint64(len(bitmapData)) || bytesNeeded > uint64(len(bitmapData))-uint64(offsets[i]) {
+			return nil, fmt.Errorf("glyph %d bitmap: offset %d needs %d bytes, have %d", i, offsets[i], bytesNeeded, len(bitmapData))
 		}
 		bm := core.NewBitmap(w, h)
 		bm.SetPixelMode(api.MODE_MONO)
@@ -254,15 +341,16 @@ func unpackPCFBitmap(dst []byte, dstPitch, width, rows int, src []byte, offset u
 	}
 	rowBytes := (width + 7) >> 3
 	paddedRowBytes := alignPCFRow(rowBytes, glyphPad)
-	need := uint64(offset) + uint64(paddedRowBytes*rows)
-	if need > uint64(len(src)) {
-		return fmt.Errorf("offset %d needs %d bytes, have %d", offset, paddedRowBytes*rows, len(src))
+	bytesNeeded := uint64(paddedRowBytes) * uint64(rows)
+	if uint64(offset) > uint64(len(src)) || bytesNeeded > uint64(len(src))-uint64(offset) {
+		return fmt.Errorf("offset %d needs %d bytes, have %d", offset, bytesNeeded, len(src))
 	}
 
 	msbFirst := (format & PCF_BIT_MASK) != 0
 	start := int(offset)
 	for y := 0; y < rows; y++ {
-		row := src[start+y*paddedRowBytes : start+y*paddedRowBytes+rowBytes]
+		rowStart := start + y*paddedRowBytes
+		row := src[rowStart : rowStart+rowBytes]
 		for x := 0; x < width; x++ {
 			byteIdx := x >> 3
 			bitIdx := uint(x & 7)

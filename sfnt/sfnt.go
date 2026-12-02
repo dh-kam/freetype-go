@@ -2,10 +2,14 @@ package sfnt
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 
 	"github.com/dh-kam/freetype-go/api"
 )
+
+const maxSFNTTableStreamBytes = 256 << 20
 
 // Table represents an SFNT table record.
 type Table struct {
@@ -24,11 +28,27 @@ type OffsetTable struct {
 	RangeShift    uint16
 }
 
+// bytesStream is an optional fast-path interface implemented by in-memory streams
+// (e.g., *core.MemoryStream and *tableStream wrapping one) to allow zero-copy reads.
+type bytesStream interface {
+	Bytes() []byte
+}
+
 // tableStream implements api.Stream for a sub-range of another stream.
 type tableStream struct {
 	base   api.Stream
 	offset int64
 	length int64
+}
+
+func (s *tableStream) Bytes() []byte {
+	if bs, ok := s.base.(bytesStream); ok {
+		data := bs.Bytes()
+		if data != nil && s.offset >= 0 && s.length >= 0 && s.offset <= int64(len(data)) && s.length <= int64(len(data))-s.offset {
+			return data[s.offset : s.offset+s.length]
+		}
+	}
+	return nil
 }
 
 func (s *tableStream) ReadAt(p []byte, off int64) (n int, err error) {
@@ -66,7 +86,36 @@ func readExactAt(s api.Stream, p []byte, off int64) error {
 }
 
 func readStreamData(s api.Stream) ([]byte, error) {
-	data := make([]byte, s.Size())
+	size := s.Size()
+	if size < 0 {
+		return nil, errors.New("negative stream size")
+	}
+	if size > maxSFNTTableStreamBytes {
+		return nil, fmt.Errorf("stream size %d exceeds maximum allowed table size", size)
+	}
+	data := make([]byte, int(size))
+	if err := readExactAt(s, data, 0); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// readStreamView returns a read-only view of s, avoiding allocation when s is backed
+// by an in-memory byte slice. Callers must not mutate the returned slice.
+func readStreamView(s api.Stream) ([]byte, error) {
+	size := s.Size()
+	if size < 0 {
+		return nil, errors.New("negative stream size")
+	}
+	if size > maxSFNTTableStreamBytes {
+		return nil, fmt.Errorf("stream size %d exceeds maximum allowed table size", size)
+	}
+	if bs, ok := s.(bytesStream); ok {
+		if data := bs.Bytes(); data != nil && int64(len(data)) == size {
+			return data, nil
+		}
+	}
+	data := make([]byte, int(size))
 	if err := readExactAt(s, data, 0); err != nil {
 		return nil, err
 	}
@@ -90,6 +139,14 @@ func stringToTag(s string) uint32 {
 }
 
 func readUint16(s api.Stream, off int64) (uint16, error) {
+	if bs, ok := s.(bytesStream); ok {
+		if data := bs.Bytes(); data != nil {
+			if off < 0 || off+2 > int64(len(data)) {
+				return 0, io.EOF
+			}
+			return binary.BigEndian.Uint16(data[off : off+2]), nil
+		}
+	}
 	var buf [2]byte
 	if err := readExactAt(s, buf[:], off); err != nil {
 		return 0, err
@@ -98,6 +155,14 @@ func readUint16(s api.Stream, off int64) (uint16, error) {
 }
 
 func readUint32(s api.Stream, off int64) (uint32, error) {
+	if bs, ok := s.(bytesStream); ok {
+		if data := bs.Bytes(); data != nil {
+			if off < 0 || off+4 > int64(len(data)) {
+				return 0, io.EOF
+			}
+			return binary.BigEndian.Uint32(data[off : off+4]), nil
+		}
+	}
 	var buf [4]byte
 	if err := readExactAt(s, buf[:], off); err != nil {
 		return 0, err
@@ -116,6 +181,14 @@ func readInt32(s api.Stream, off int64) (int32, error) {
 }
 
 func readByte(s api.Stream, off int64) (byte, error) {
+	if bs, ok := s.(bytesStream); ok {
+		if data := bs.Bytes(); data != nil {
+			if off < 0 || off >= int64(len(data)) {
+				return 0, io.EOF
+			}
+			return data[off], nil
+		}
+	}
 	var buf [1]byte
 	if err := readExactAt(s, buf[:], off); err != nil {
 		return 0, err
@@ -124,6 +197,14 @@ func readByte(s api.Stream, off int64) (byte, error) {
 }
 
 func readUint64(s api.Stream, off int64) (uint64, error) {
+	if bs, ok := s.(bytesStream); ok {
+		if data := bs.Bytes(); data != nil {
+			if off < 0 || off+8 > int64(len(data)) {
+				return 0, io.EOF
+			}
+			return binary.BigEndian.Uint64(data[off : off+8]), nil
+		}
+	}
 	var buf [8]byte
 	if err := readExactAt(s, buf[:], off); err != nil {
 		return 0, err

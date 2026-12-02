@@ -490,6 +490,38 @@ func TestWOFF2RejectsNonZeroMetadataPadding(t *testing.T) {
 	}
 }
 
+func TestWOFF2AcceptsFourByteZeroPaddingWithoutMetadataOrPrivate(t *testing.T) {
+	woff2Data := testWOFF2NoTablesWithMetadataAndPrivate(t, nil, nil)
+	totalCompressedSize := binary.BigEndian.Uint32(woff2Data[20:24])
+	streamEnd := 48 + totalCompressedSize
+	alignedEnd := align4(streamEnd)
+	if alignedEnd == streamEnd {
+		t.Fatalf("expected fixture stream end %d to require 4-byte padding", streamEnd)
+	}
+
+	padded := make([]byte, alignedEnd)
+	copy(padded, woff2Data)
+	binary.BigEndian.PutUint32(padded[8:12], alignedEnd)
+
+	if _, err := DecodeWOFF2(core.NewMemoryStream(padded)); err != nil {
+		t.Fatalf("expected 4-byte zero-padded WOFF2 to decode cleanly, got: %v", err)
+	}
+
+	// Non-zero byte in the 4-byte padding must still be rejected.
+	badPad := append([]byte(nil), padded...)
+	badPad[alignedEnd-1] = 0x01
+	if _, err := DecodeWOFF2(core.NewMemoryStream(badPad)); err == nil || !strings.Contains(err.Error(), "invalid WOFF2 trailing data") {
+		t.Fatalf("expected non-zero trailing padding to fail, got: %v", err)
+	}
+
+	// Extra full 4-byte block beyond alignedEnd must still be rejected.
+	extra := append(append([]byte(nil), padded...), 0, 0, 0, 0)
+	binary.BigEndian.PutUint32(extra[8:12], uint32(len(extra)))
+	if _, err := DecodeWOFF2(core.NewMemoryStream(extra)); err == nil || !strings.Contains(err.Error(), "invalid WOFF2 trailing data") {
+		t.Fatalf("expected excess trailing zeros beyond 4-byte boundary to fail, got: %v", err)
+	}
+}
+
 func TestWOFF2ReconstructsTransformedGlyfLoca(t *testing.T) {
 	transformedGlyf := testWOFF2TransformedSimpleGlyf()
 	woff2Data := testWOFF2WithTransformedGlyfLoca(t, transformedGlyf)

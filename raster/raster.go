@@ -2,17 +2,114 @@ package raster
 
 import (
 	"os"
-	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
 )
 
-var tcellPool = sync.Pool{
+const (
+	maxPooledCells     = 65536
+	maxPooledYCells    = 8192
+	maxPooledRowWidth  = 8192
+	smallRowCellLimit  = 32
+	initialPooledCells = 2048
+	initialPooledRows  = 256
+)
+
+type cellNode struct {
+	X     int32
+	Cover int32
+	Area  int32
+	Next  int32
+}
+
+type rowCell struct {
+	X     int32
+	Cover int32
+	Area  int32
+}
+
+type workerBuffers struct {
+	cells    []cellNode
+	ycells   []int32
+	rowCover []int32
+	rowArea  []int32
+	lcdLine  []byte
+}
+
+func newWorkerBuffers() *workerBuffers {
+	ycells := make([]int32, initialPooledRows)
+	for i := range ycells {
+		ycells[i] = -1
+	}
+	return &workerBuffers{
+		cells:  make([]cellNode, initialPooledCells),
+		ycells: ycells,
+	}
+}
+
+var workerBufPool = sync.Pool{
 	New: func() interface{} {
-		return make([]TCell, 2048)
+		return newWorkerBuffers()
 	},
+}
+
+func acquireWorkerBuffers(rows int) *workerBuffers {
+	buf := workerBufPool.Get().(*workerBuffers)
+	if len(buf.ycells) < rows {
+		oldLen := len(buf.ycells)
+		newLen := oldLen * 2
+		if newLen < rows {
+			newLen = rows
+		}
+		grown := make([]int32, newLen)
+		copy(grown, buf.ycells)
+		for i := oldLen; i < newLen; i++ {
+			grown[i] = -1
+		}
+		buf.ycells = grown
+	}
+	if len(buf.cells) == 0 {
+		buf.cells = make([]cellNode, initialPooledCells)
+	}
+	return buf
+}
+
+func releaseWorkerBuffers(buf *workerBuffers, minY, maxY int) {
+	if buf == nil {
+		return
+	}
+	if minY <= maxY {
+		if minY < 0 {
+			minY = 0
+		}
+		if maxY >= len(buf.ycells) {
+			maxY = len(buf.ycells) - 1
+		}
+		for y := minY; y <= maxY; y++ {
+			buf.ycells[y] = -1
+		}
+	}
+	if cap(buf.cells) > maxPooledCells {
+		buf.cells = make([]cellNode, initialPooledCells)
+	}
+	if cap(buf.ycells) > maxPooledYCells {
+		ycells := make([]int32, initialPooledRows)
+		for i := range ycells {
+			ycells[i] = -1
+		}
+		buf.ycells = ycells
+	}
+	if cap(buf.rowCover) > maxPooledRowWidth {
+		buf.rowCover = nil
+		buf.rowArea = nil
+	}
+	if cap(buf.lcdLine) > maxPooledRowWidth {
+		buf.lcdLine = nil
+	}
+	workerBufPool.Put(buf)
 }
 
 const (
@@ -38,6 +135,13 @@ type TCell struct {
 type TWorker struct {
 	NumCells int
 	Cells    []TCell
+
+	cellNodes   []cellNode
+	ycells      []int32
+	rowCover    []int32
+	rowArea     []int32
+	touchedMinY int
+	touchedMaxY int
 
 	X, Y  int // current cell coordinates
 	Area  int // current cell area (multiplied by 2)
@@ -69,10 +173,10 @@ type Span struct {
 
 // SmoothRasterizer implements the api.Rasterizer interface.
 type SmoothRasterizer struct {
-	worker    TWorker
 	GraySpans func(y int, spans []Span)
 
-	freeTypeFillRule bool
+	lcdFilter        atomic.Int32
+	freeTypeFillRule atomic.Bool
 }
 
 // NewSmoothRasterizer creates a new instance of the smooth rasterizer.
@@ -82,12 +186,12 @@ func NewSmoothRasterizer() *SmoothRasterizer {
 
 // SetLCDFilter implements the api.Rasterizer interface.
 func (r *SmoothRasterizer) SetLCDFilter(filterType int) {
-	r.worker.LCDFilter = filterType
+	r.lcdFilter.Store(int32(filterType))
 }
 
 // SetFreeTypeFillRule enables FreeType's non-zero fill coverage rule.
 func (r *SmoothRasterizer) SetFreeTypeFillRule(enabled bool) {
-	r.freeTypeFillRule = enabled
+	r.freeTypeFillRule.Store(enabled)
 }
 
 // Render implements the api.Rasterizer interface.
@@ -100,92 +204,130 @@ func (r *SmoothRasterizer) Render(outline api.Outline, bitmap api.Bitmap) error 
 	width := bitmap.GetWidth()
 	pixelMode := bitmap.GetPixelMode()
 
-	if rows == 0 || width == 0 {
+	if rows <= 0 || width <= 0 {
 		return nil
 	}
 
-	if os.Getenv("FTGO_DEBUG_DISABLE_OVERLAP_RENDER") == "" &&
-		pixelMode == api.MODE_GRAY && r.GraySpans == nil &&
+	if pixelMode == api.MODE_GRAY && r.GraySpans == nil &&
 		core.OutlineFlags(outline)&core.OutlineOverlap != 0 &&
-		width*overlapScale <= 0x7fff {
+		width*overlapScale <= 0x7fff &&
+		os.Getenv("FTGO_DEBUG_DISABLE_OVERLAP_RENDER") == "" {
 		return r.renderOverlap(outline, bitmap)
 	}
 
-	r.worker.PixelMode = pixelMode
-	r.worker.XScale = 1
-	r.worker.YScale = 1
-	r.worker.FlipY = false
-	r.worker.FreeTypeFillRule = r.freeTypeFillRule
+	buf := acquireWorkerBuffers(rows)
+	worker := TWorker{
+		cellNodes:        buf.cells,
+		ycells:           buf.ycells,
+		rowCover:         buf.rowCover,
+		rowArea:          buf.rowArea,
+		touchedMinY:      rows,
+		touchedMaxY:      -1,
+		PixelMode:        pixelMode,
+		XScale:           1,
+		YScale:           1,
+		FreeTypeFillRule: r.freeTypeFillRule.Load(),
+		LCDFilter:        int(r.lcdFilter.Load()),
+		GraySpans:        r.GraySpans,
+		MinEx:            0,
+		MinEy:            0,
+		MaxEx:            width,
+		MaxEy:            rows,
+	}
+	defer func() {
+		buf.cells = worker.cellNodes
+		buf.ycells = worker.ycells
+		buf.rowCover = worker.rowCover
+		buf.rowArea = worker.rowArea
+		buf.lcdLine = worker.LCDLine
+		releaseWorkerBuffers(buf, worker.touchedMinY, worker.touchedMaxY)
+	}()
+
 	if _, _, ok := api.GetBitmapPlacement(bitmap); ok && pixelMode != api.MODE_LCD_V {
-		r.worker.FlipY = true
+		worker.FlipY = true
 	}
 	switch pixelMode {
 	case api.MODE_LCD:
-		r.worker.XScale = 3
-	case api.MODE_LCD_V:
-		r.worker.YScale = 3
-	}
-
-	r.worker.GraySpans = r.GraySpans
-
-	// Initialize worker bounds
-	r.worker.MinEx = 0
-	r.worker.MinEy = 0
-	r.worker.MaxEx = width
-	r.worker.MaxEy = rows
-
-	r.worker.NumCells = 0
-
-	r.worker.Cells = tcellPool.Get().([]TCell)
-	defer func() {
-		tcellPool.Put(r.worker.Cells)
-		r.worker.Cells = nil
-	}()
-
-	if pixelMode == api.MODE_LCD {
-		if len(r.worker.LCDLine) < r.worker.MaxEx+4 {
-			r.worker.LCDLine = make([]byte, r.worker.MaxEx+4)
+		worker.XScale = 3
+		need := worker.MaxEx + 4
+		if cap(buf.lcdLine) < need {
+			worker.LCDLine = make([]byte, need)
+		} else {
+			worker.LCDLine = buf.lcdLine[:need]
 		}
+	case api.MODE_LCD_V:
+		worker.YScale = 3
 	}
 
-	// Decompose outline into line segments and populate cells
-	err := r.decompose(outline)
-	if err != nil {
+	// Decompose outline into line segments and populate per-scanline cells
+	if err := decomposeOutline(&worker, outline); err != nil {
 		return err
 	}
 
-	// Sort cells by Y, then X
-	slices.SortFunc(r.worker.Cells[:r.worker.NumCells], func(a, b TCell) int {
-		if a.Y != b.Y {
-			return a.Y - b.Y
-		}
-		return a.X - b.X
-	})
+	if worker.NumCells == 0 {
+		return nil
+	}
 
-	// Sweep the cells to produce the final bitmap
-	r.worker.sweep(bitmap)
+	// Sweep per-scanline cells to produce the final bitmap
+	worker.sweep(bitmap)
 
 	return nil
 }
+
+type spanOnlyBitmap struct {
+	width int
+	rows  int
+	mode  uint8
+}
+
+func (b spanOnlyBitmap) GetRows() int         { return b.rows }
+func (b spanOnlyBitmap) GetWidth() int        { return b.width }
+func (b spanOnlyBitmap) GetPitch() int        { return b.width }
+func (b spanOnlyBitmap) GetBuffer() []byte    { return nil }
+func (b spanOnlyBitmap) GetPixelMode() uint8  { return b.mode }
+func (b spanOnlyBitmap) SetPixelMode(m uint8) {}
 
 func (r *SmoothRasterizer) renderOverlap(outline api.Outline, bitmap api.Bitmap) error {
 	rows := bitmap.GetRows()
 	width := bitmap.GetWidth()
 	buffer := bitmap.GetBuffer()
 	pitch := bitmap.GetPitch()
-	if rows == 0 || width == 0 || len(buffer) == 0 || pitch <= 0 || pitch < width || len(buffer) < (rows-1)*pitch+width {
+	if rows <= 0 || width <= 0 || len(buffer) == 0 || pitch <= 0 || pitch < width || len(buffer) < (rows-1)*pitch+width {
 		return nil
 	}
 
-	r.worker.PixelMode = api.MODE_GRAY
-	r.worker.XScale = overlapScale
-	r.worker.YScale = overlapScale
-	r.worker.FlipY = false
-	r.worker.FreeTypeFillRule = r.freeTypeFillRule
-	if _, _, ok := api.GetBitmapPlacement(bitmap); ok {
-		r.worker.FlipY = true
+	highWidth := width * overlapScale
+	highRows := rows * overlapScale
+	buf := acquireWorkerBuffers(highRows)
+	worker := TWorker{
+		cellNodes:        buf.cells,
+		ycells:           buf.ycells,
+		rowCover:         buf.rowCover,
+		rowArea:          buf.rowArea,
+		touchedMinY:      highRows,
+		touchedMaxY:      -1,
+		PixelMode:        api.MODE_GRAY,
+		XScale:           overlapScale,
+		YScale:           overlapScale,
+		FreeTypeFillRule: r.freeTypeFillRule.Load(),
+		LCDFilter:        int(r.lcdFilter.Load()),
+		MinEx:            0,
+		MinEy:            0,
+		MaxEx:            highWidth,
+		MaxEy:            highRows,
 	}
-	r.worker.GraySpans = func(y int, spans []Span) {
+	defer func() {
+		buf.cells = worker.cellNodes
+		buf.ycells = worker.ycells
+		buf.rowCover = worker.rowCover
+		buf.rowArea = worker.rowArea
+		releaseWorkerBuffers(buf, worker.touchedMinY, worker.touchedMaxY)
+	}()
+
+	if _, _, ok := api.GetBitmapPlacement(bitmap); ok {
+		worker.FlipY = true
+	}
+	worker.GraySpans = func(y int, spans []Span) {
 		dstY := y / overlapScale
 		if dstY < 0 || dstY >= rows {
 			return
@@ -208,40 +350,23 @@ func (r *SmoothRasterizer) renderOverlap(outline api.Outline, bitmap api.Bitmap)
 		}
 	}
 
-	r.worker.MinEx = 0
-	r.worker.MinEy = 0
-	r.worker.MaxEx = width * overlapScale
-	r.worker.MaxEy = rows * overlapScale
-	r.worker.NumCells = 0
-
-	r.worker.Cells = tcellPool.Get().([]TCell)
-	defer func() {
-		tcellPool.Put(r.worker.Cells)
-		r.worker.Cells = nil
-		r.worker.GraySpans = nil
-	}()
-
-	if err := r.decompose(outline); err != nil {
+	if err := decomposeOutline(&worker, outline); err != nil {
 		return err
 	}
+	if worker.NumCells == 0 {
+		return nil
+	}
 
-	slices.SortFunc(r.worker.Cells[:r.worker.NumCells], func(a, b TCell) int {
-		if a.Y != b.Y {
-			return a.Y - b.Y
-		}
-		return a.X - b.X
-	})
-	highBitmap := core.NewBitmapWithPixelMode(width*overlapScale, rows*overlapScale, api.MODE_GRAY)
-	r.worker.sweep(highBitmap)
+	worker.sweep(spanOnlyBitmap{width: highWidth, rows: highRows, mode: api.MODE_GRAY})
 	return nil
 }
 
-func (r *SmoothRasterizer) decompose(outline api.Outline) error {
+func decomposeOutline(w *TWorker, outline api.Outline) error {
 	points := outline.GetPoints()
 	tags := outline.GetTags()
 	contours := outline.GetContours()
-	xScale := int32(r.worker.XScale)
-	yScale := int32(r.worker.YScale)
+	xScale := int32(w.XScale)
+	yScale := int32(w.YScale)
 
 	first := 0
 	for _, last := range contours {
@@ -249,8 +374,8 @@ func (r *SmoothRasterizer) decompose(outline api.Outline) error {
 			continue
 		}
 
-		vStart := r.worker.outlinePoint26Dot6(points[first], xScale, yScale)
-		vLast := r.worker.outlinePoint26Dot6(points[last], xScale, yScale)
+		vStart := w.outlinePoint26Dot6(points[first], xScale, yScale)
+		vLast := w.outlinePoint26Dot6(points[last], xScale, yScale)
 		point := first
 		limit := last
 		tag := curveTag(tags[first])
@@ -271,64 +396,64 @@ func (r *SmoothRasterizer) decompose(outline api.Outline) error {
 		}
 
 		start := upscalePoint(vStart)
-		r.worker.x = start.X
-		r.worker.y = start.Y
-		r.worker.X = int(r.worker.x >> pixelBits)
-		r.worker.Y = int(r.worker.y >> pixelBits)
-		r.worker.Area = 0
-		r.worker.Cover = 0
+		w.x = start.X
+		w.y = start.Y
+		w.X = int(w.x >> pixelBits)
+		w.Y = int(w.y >> pixelBits)
+		w.Area = 0
+		w.Cover = 0
 
 		for point < limit {
 			point++
 			tag = curveTag(tags[point])
 			switch tag {
 			case curveTagOn:
-				vec := r.worker.outlinePoint26Dot6(points[point], xScale, yScale)
-				r.worker.renderLinePoint(vec)
+				vec := w.outlinePoint26Dot6(points[point], xScale, yScale)
+				w.renderLinePoint(vec)
 			case curveTagConic:
-				control := r.worker.outlinePoint26Dot6(points[point], xScale, yScale)
+				control := w.outlinePoint26Dot6(points[point], xScale, yScale)
 				for {
 					if point >= limit {
-						r.worker.renderQuadraticPoint(control, vStart)
+						w.renderQuadraticPoint(control, vStart)
 						goto closeContour
 					}
 					point++
-					vec := r.worker.outlinePoint26Dot6(points[point], xScale, yScale)
+					vec := w.outlinePoint26Dot6(points[point], xScale, yScale)
 					tag = curveTag(tags[point])
 					if tag == curveTagOn {
-						r.worker.renderQuadraticPoint(control, vec)
+						w.renderQuadraticPoint(control, vec)
 						break
 					}
 					if tag != curveTagConic {
 						goto closeContour
 					}
 					mid := midpoint(control, vec)
-					r.worker.renderQuadraticPoint(control, mid)
+					w.renderQuadraticPoint(control, mid)
 					control = vec
 				}
 			case curveTagCubic:
 				if point+1 > limit || curveTag(tags[point+1]) != curveTagCubic {
 					goto closeContour
 				}
-				control1 := r.worker.outlinePoint26Dot6(points[point], xScale, yScale)
+				control1 := w.outlinePoint26Dot6(points[point], xScale, yScale)
 				point++
-				control2 := r.worker.outlinePoint26Dot6(points[point], xScale, yScale)
+				control2 := w.outlinePoint26Dot6(points[point], xScale, yScale)
 				point++
 				if point <= limit {
-					vec := r.worker.outlinePoint26Dot6(points[point], xScale, yScale)
-					r.worker.renderCubicPoint(control1, control2, vec)
+					vec := w.outlinePoint26Dot6(points[point], xScale, yScale)
+					w.renderCubicPoint(control1, control2, vec)
 				} else {
-					r.worker.renderCubicPoint(control1, control2, vStart)
+					w.renderCubicPoint(control1, control2, vStart)
 					goto closeContour
 				}
 			}
 		}
 
-		r.worker.renderLinePoint(vStart)
+		w.renderLinePoint(vStart)
 
 	closeContour:
-		if r.worker.Area != 0 || r.worker.Cover != 0 {
-			r.worker.recordCell()
+		if w.Area != 0 || w.Cover != 0 {
+			w.recordCell()
 		}
 
 		first = last + 1
@@ -542,7 +667,8 @@ func (w *TWorker) setCell(ex, ey int) {
 }
 
 func (w *TWorker) recordCell() {
-	if w.Y < w.MinEy || w.Y >= w.MaxEy {
+	y := w.Y
+	if y < w.MinEy || y >= w.MaxEy {
 		return
 	}
 
@@ -554,21 +680,40 @@ func (w *TWorker) recordCell() {
 		return
 	}
 
-	// Growth check
-	if w.NumCells >= len(w.Cells) {
-		newCells := make([]TCell, len(w.Cells)*2)
-		copy(newCells, w.Cells)
-		w.Cells = newCells
+	head := w.ycells[y]
+	if head >= 0 && w.cellNodes[head].X == int32(x) {
+		w.cellNodes[head].Cover += int32(w.Cover)
+		w.cellNodes[head].Area += int32(w.Area)
+		return
 	}
 
-	// Just append
-	w.Cells[w.NumCells] = TCell{
-		X:     x,
-		Y:     w.Y,
-		Area:  w.Area,
-		Cover: w.Cover,
+	if w.NumCells >= len(w.cellNodes) {
+		newLen := len(w.cellNodes) * 2
+		if newLen < initialPooledCells {
+			newLen = initialPooledCells
+		}
+		newCells := make([]cellNode, newLen)
+		copy(newCells, w.cellNodes)
+		w.cellNodes = newCells
 	}
+
+	idx := int32(w.NumCells)
+	w.cellNodes[idx] = cellNode{
+		X:     int32(x),
+		Cover: int32(w.Cover),
+		Area:  int32(w.Area),
+		Next:  head,
+	}
+	w.ycells[y] = idx
 	w.NumCells++
+	if head < 0 {
+		if y < w.touchedMinY {
+			w.touchedMinY = y
+		}
+		if y > w.touchedMaxY {
+			w.touchedMaxY = y
+		}
+	}
 }
 
 func (w *TWorker) renderScanline(ey int, x1, y1, x2, y2 int32) {
@@ -680,6 +825,8 @@ func (w *TWorker) renderLine(toX, toY int32) {
 			}
 		}
 	} else {
+		dxPixel := dx * onePixel
+		dyPixel := dy * onePixel
 		prod := dx*int64(fy1) - dy*int64(fx1)
 		dxReciprocal := int64(0)
 		if ex1 != ex2 {
@@ -690,25 +837,26 @@ func (w *TWorker) renderLine(toX, toY int32) {
 			dyReciprocal = 0xFFFFFFFF / dy
 		}
 		for ex1 != ex2 || ey1 != ey2 {
+			prodMinusDx := prod - dxPixel
 			switch {
-			case prod-dx*onePixel > 0 && prod <= 0:
+			case prodMinusDx > 0 && prod <= 0:
 				fx2 := int32(0)
 				fy2 := udiv(-prod, -dxReciprocal)
-				prod -= dy * onePixel
+				prod -= dyPixel
 				w.integrate(fy2-fy1, fx1+fx2)
 				fx1 = onePixel
 				fy1 = fy2
 				ex1--
-			case prod-dx*onePixel+dy*onePixel > 0 && prod-dx*onePixel <= 0:
-				prod -= dx * onePixel
+			case prodMinusDx+dyPixel > 0 && prodMinusDx <= 0:
+				prod = prodMinusDx
 				fx2 := udiv(-prod, dyReciprocal)
 				fy2 := int32(onePixel)
 				w.integrate(fy2-fy1, fx1+fx2)
 				fx1 = fx2
 				fy1 = 0
 				ey1++
-			case prod+dy*onePixel >= 0 && prod-dx*onePixel+dy*onePixel <= 0:
-				prod += dy * onePixel
+			case prod+dyPixel >= 0 && prodMinusDx+dyPixel <= 0:
+				prod += dyPixel
 				fx2 := int32(onePixel)
 				fy2 := udiv(prod, dxReciprocal)
 				w.integrate(fy2-fy1, fx1+fx2)
@@ -718,7 +866,7 @@ func (w *TWorker) renderLine(toX, toY int32) {
 			default:
 				fx2 := udiv(prod, -dyReciprocal)
 				fy2 := int32(0)
-				prod += dx * onePixel
+				prod += dxPixel
 				w.integrate(fy2-fy1, fx1+fx2)
 				fx1 = fx2
 				fy1 = onePixel
@@ -754,6 +902,53 @@ func udiv(dividend, divisor int64) int32 {
 	return int32((uint64(dividend) * uint64(divisor)) >> 32)
 }
 
+func (w *TWorker) collectRowCells(y int, dst *[smallRowCellLimit]rowCell) (int, bool) {
+	n := 0
+	for idx := w.ycells[y]; idx >= 0; idx = w.cellNodes[idx].Next {
+		node := w.cellNodes[idx]
+		i := n - 1
+		for i >= 0 && dst[i].X > node.X {
+			i--
+		}
+		if i >= 0 && dst[i].X == node.X {
+			dst[i].Cover += node.Cover
+			dst[i].Area += node.Area
+			continue
+		}
+		if n >= smallRowCellLimit {
+			return 0, true
+		}
+		pos := i + 1
+		if pos < n {
+			copy(dst[pos+1:n+1], dst[pos:n])
+		}
+		dst[pos] = rowCell{X: node.X, Cover: node.Cover, Area: node.Area}
+		n++
+	}
+	return n, false
+}
+
+func (w *TWorker) accumulateDenseRow(y, width int) {
+	need := width + 1
+	if cap(w.rowCover) < need {
+		w.rowCover = make([]int32, need)
+		w.rowArea = make([]int32, need)
+	} else {
+		w.rowCover = w.rowCover[:need]
+		w.rowArea = w.rowArea[:need]
+		clear(w.rowCover)
+		clear(w.rowArea)
+	}
+	for idx := w.ycells[y]; idx >= 0; idx = w.cellNodes[idx].Next {
+		node := w.cellNodes[idx]
+		slot := int(node.X) + 1
+		if slot >= 0 && slot <= width {
+			w.rowCover[slot] += node.Cover
+			w.rowArea[slot] += node.Area
+		}
+	}
+}
+
 func (w *TWorker) sweep(bitmap api.Bitmap) {
 	switch w.PixelMode {
 	case api.MODE_LCD:
@@ -770,14 +965,28 @@ func (w *TWorker) sweep(bitmap api.Bitmap) {
 	pitch := bitmap.GetPitch()
 	packedMono := usePackedMonoBitmap(bitmap, width, pitch)
 
-	if rows == 0 || width == 0 || len(buffer) == 0 {
+	if rows == 0 || width == 0 {
 		return
 	}
 	lineBytes := width
 	if packedMono {
 		lineBytes = pitch
 	}
-	if pitch <= 0 || pitch < lineBytes || lineBytes <= 0 || len(buffer) < (rows-1)*pitch+lineBytes {
+	if w.GraySpans == nil {
+		if len(buffer) == 0 || pitch <= 0 || pitch < lineBytes || lineBytes <= 0 || len(buffer) < (rows-1)*pitch+lineBytes {
+			return
+		}
+	}
+
+	startY := w.touchedMinY
+	endY := w.touchedMaxY
+	if startY < 0 {
+		startY = 0
+	}
+	if endY >= rows {
+		endY = rows - 1
+	}
+	if startY > endY {
 		return
 	}
 
@@ -786,92 +995,136 @@ func (w *TWorker) sweep(bitmap api.Bitmap) {
 		spans = make([]Span, 0, 16)
 	}
 
-	cellIdx := 0
-	for y := 0; y < rows; y++ {
-		outputY := w.outputY(y, rows)
-		// BCE hint for this scanline
-		line := buffer[outputY*pitch : (outputY*pitch)+lineBytes]
-		_ = line[lineBytes-1]
+	var rowBuf [smallRowCellLimit]rowCell
+	isMono := w.PixelMode == api.MODE_MONO
 
-		if w.GraySpans != nil {
+	for y := startY; y <= endY; y++ {
+		if w.ycells[y] < 0 {
+			continue
+		}
+		outputY := w.outputY(y, rows)
+		var line []byte
+		if w.GraySpans == nil {
+			line = buffer[outputY*pitch : (outputY*pitch)+lineBytes]
+			_ = line[lineBytes-1]
+		} else {
 			spans = spans[:0]
 		}
-		cover := 0
-		x := 0
 
-		for cellIdx < w.NumCells && w.Cells[cellIdx].Y == y {
-			cell := w.Cells[cellIdx]
-			// Merge cells with same X
-			for cellIdx+1 < w.NumCells && w.Cells[cellIdx+1].Y == y && w.Cells[cellIdx+1].X == cell.X {
-				cellIdx++
-				cell.Area += w.Cells[cellIdx].Area
-				cell.Cover += w.Cells[cellIdx].Cover
+		n, overflow := w.collectRowCells(y, &rowBuf)
+		if !overflow {
+			cover := 0
+			x := 0
+			for i := 0; i < n; i++ {
+				cell := rowBuf[i]
+				cellX := int(cell.X)
+				if cellX > x && cover != 0 {
+					val := w.calculateGray(cover << (pixelBits + 1))
+					if isMono {
+						if val >= 128 {
+							if w.GraySpans != nil {
+								spans = append(spans, Span{X: int16(x), Len: uint16(cellX - x), Coverage: 255})
+							} else if packedMono {
+								core.FillMonoSpan(line, pitch, 0, x, cellX)
+							} else {
+								w.fillSpan(line, 0, x, cellX, 255)
+							}
+						}
+					} else if val != 0 {
+						if w.GraySpans != nil {
+							spans = append(spans, Span{X: int16(x), Len: uint16(cellX - x), Coverage: val})
+						} else {
+							w.fillSpan(line, 0, x, cellX, val)
+						}
+					}
+				}
+
+				cover += int(cell.Cover)
+				area := (cover << (pixelBits + 1)) - int(cell.Area)
+				val := w.calculateGray(area)
+
+				if isMono {
+					if val >= 128 && cellX >= 0 && cellX < width {
+						if w.GraySpans != nil {
+							spans = append(spans, Span{X: int16(cellX), Len: 1, Coverage: 255})
+						} else if packedMono {
+							core.SetMonoPixel(line, pitch, cellX, 0, true)
+						} else {
+							line[cellX] = 255
+						}
+					}
+				} else if val != 0 && cellX >= 0 && cellX < width {
+					if w.GraySpans != nil {
+						spans = append(spans, Span{X: int16(cellX), Len: 1, Coverage: val})
+					} else {
+						line[cellX] = val
+					}
+				}
+
+				x = cellX + 1
 			}
-			cellIdx++
 
-			if cell.X > x && cover != 0 {
+			if x < width && cover != 0 {
 				val := w.calculateGray(cover << (pixelBits + 1))
-				if w.PixelMode == api.MODE_MONO {
+				if isMono {
 					if val >= 128 {
 						if w.GraySpans != nil {
-							spans = append(spans, Span{X: int16(x), Len: uint16(cell.X - x), Coverage: 255})
+							spans = append(spans, Span{X: int16(x), Len: uint16(width - x), Coverage: 255})
 						} else if packedMono {
-							core.FillMonoSpan(line, pitch, 0, x, cell.X)
+							core.FillMonoSpan(line, pitch, 0, x, width)
 						} else {
-							w.fillSpan(line, 0, x, cell.X, 255)
+							w.fillSpan(line, 0, x, width, 255)
 						}
 					}
 				} else if val != 0 {
 					if w.GraySpans != nil {
-						spans = append(spans, Span{X: int16(x), Len: uint16(cell.X - x), Coverage: val})
+						spans = append(spans, Span{X: int16(x), Len: uint16(width - x), Coverage: val})
 					} else {
-						w.fillSpan(line, 0, x, cell.X, val)
+						w.fillSpan(line, 0, x, width, val)
 					}
 				}
 			}
-
-			cover += cell.Cover
-			area := (cover << (pixelBits + 1)) - cell.Area
-			val := w.calculateGray(area)
-
-			if w.PixelMode == api.MODE_MONO {
-				if val >= 128 && cell.X >= 0 && cell.X < width {
-					if w.GraySpans != nil {
-						spans = append(spans, Span{X: int16(cell.X), Len: 1, Coverage: 255})
-					} else if packedMono {
-						core.SetMonoPixel(line, pitch, cell.X, 0, true)
+		} else {
+			w.accumulateDenseRow(y, width)
+			rowCover := w.rowCover
+			rowArea := w.rowArea
+			cover := int(rowCover[0])
+			var currentSpan *Span
+			for px := 0; px < width; px++ {
+				c := int(rowCover[px+1])
+				a := int(rowArea[px+1])
+				var val byte
+				if c != 0 || a != 0 {
+					cover += c
+					val = w.calculateGray((cover << (pixelBits + 1)) - a)
+				} else if cover != 0 {
+					val = w.calculateGray(cover << (pixelBits + 1))
+				} else {
+					currentSpan = nil
+					continue
+				}
+				if isMono {
+					if val >= 128 {
+						val = 255
 					} else {
-						line[cell.X] = 255
+						val = 0
 					}
 				}
-			} else if val != 0 && cell.X >= 0 && cell.X < width {
-				if w.GraySpans != nil {
-					spans = append(spans, Span{X: int16(cell.X), Len: 1, Coverage: val})
-				} else {
-					line[cell.X] = val
+				if val == 0 {
+					currentSpan = nil
+					continue
 				}
-			}
-
-			x = cell.X + 1
-		}
-
-		if x < width && cover != 0 {
-			val := w.calculateGray(cover << (pixelBits + 1))
-			if w.PixelMode == api.MODE_MONO {
-				if val >= 128 {
-					if w.GraySpans != nil {
-						spans = append(spans, Span{X: int16(x), Len: uint16(width - x), Coverage: 255})
-					} else if packedMono {
-						core.FillMonoSpan(line, pitch, 0, x, width)
+				if w.GraySpans != nil {
+					if currentSpan != nil && currentSpan.Coverage == val && int(currentSpan.X)+int(currentSpan.Len) == px {
+						currentSpan.Len++
 					} else {
-						w.fillSpan(line, 0, x, width, 255)
+						spans = append(spans, Span{X: int16(px), Len: 1, Coverage: val})
+						currentSpan = &spans[len(spans)-1]
 					}
-				}
-			} else if val != 0 {
-				if w.GraySpans != nil {
-					spans = append(spans, Span{X: int16(x), Len: uint16(width - x), Coverage: val})
+				} else if isMono && packedMono {
+					core.SetMonoPixel(line, pitch, px, 0, true)
 				} else {
-					w.fillSpan(line, 0, x, width, val)
+					line[px] = val
 				}
 			}
 		}
@@ -910,52 +1163,67 @@ func (w *TWorker) sweepLCD(bitmap api.Bitmap) {
 		spans = make([]Span, 0, 16)
 	}
 
-	cellIdx := 0
+	var rowBuf [smallRowCellLimit]rowCell
 	for y := 0; y < rows; y++ {
 		outputY := w.outputY(y, rows)
+		if w.ycells[y] < 0 {
+			if w.GraySpans == nil {
+				clear(buffer[outputY*pitch : outputY*pitch+width])
+			}
+			continue
+		}
+
 		// BCE hint for LCDLine
 		_ = w.LCDLine[width+3]
+		clear(w.LCDLine[:width+4])
 
-		// Clear LCDLine
-		for i := 0; i < width+4; i++ {
-			w.LCDLine[i] = 0
-		}
+		n, overflow := w.collectRowCells(y, &rowBuf)
+		if !overflow {
+			cover := 0
+			x := 0
+			for i := 0; i < n; i++ {
+				cell := rowBuf[i]
+				cellX := int(cell.X)
+				if cellX > x && cover != 0 {
+					val := w.calculateGray(cover << (pixelBits + 1))
+					if val != 0 {
+						w.fillSpan(w.LCDLine, 2, x, cellX, val)
+					}
+				}
 
-		cover := 0
-		x := 0
+				cover += int(cell.Cover)
+				area := (cover << (pixelBits + 1)) - int(cell.Area)
+				val := w.calculateGray(area)
 
-		for cellIdx < w.NumCells && w.Cells[cellIdx].Y == y {
-			cell := w.Cells[cellIdx]
-			// Merge cells with same X
-			for cellIdx+1 < w.NumCells && w.Cells[cellIdx+1].Y == y && w.Cells[cellIdx+1].X == cell.X {
-				cellIdx++
-				cell.Area += w.Cells[cellIdx].Area
-				cell.Cover += w.Cells[cellIdx].Cover
+				if val != 0 && cellX >= 0 && cellX < w.MaxEx {
+					w.LCDLine[cellX+2] = val
+				}
+
+				x = cellX + 1
 			}
-			cellIdx++
 
-			if cell.X > x && cover != 0 {
+			if x < w.MaxEx && cover != 0 {
 				val := w.calculateGray(cover << (pixelBits + 1))
 				if val != 0 {
-					w.fillSpan(w.LCDLine, 2, x, cell.X, val)
+					w.fillSpan(w.LCDLine, 2, x, w.MaxEx, val)
 				}
 			}
-
-			cover += cell.Cover
-			area := (cover << (pixelBits + 1)) - cell.Area
-			val := w.calculateGray(area)
-
-			if val != 0 && cell.X >= 0 && cell.X < w.MaxEx {
-				w.LCDLine[cell.X+2] = val
-			}
-
-			x = cell.X + 1
-		}
-
-		if x < w.MaxEx && cover != 0 {
-			val := w.calculateGray(cover << (pixelBits + 1))
-			if val != 0 {
-				w.fillSpan(w.LCDLine, 2, x, w.MaxEx, val)
+		} else {
+			w.accumulateDenseRow(y, w.MaxEx)
+			cover := int(w.rowCover[0])
+			for px := 0; px < w.MaxEx; px++ {
+				c := int(w.rowCover[px+1])
+				a := int(w.rowArea[px+1])
+				var val byte
+				if c != 0 || a != 0 {
+					cover += c
+					val = w.calculateGray((cover << (pixelBits + 1)) - a)
+				} else if cover != 0 {
+					val = w.calculateGray(cover << (pixelBits + 1))
+				}
+				if val != 0 {
+					w.LCDLine[px+2] = val
+				}
 			}
 		}
 
@@ -979,8 +1247,10 @@ func (w *TWorker) sweepLCD(bitmap api.Bitmap) {
 				w.GraySpans(outputY, spans)
 			}
 		} else {
+			line := buffer[outputY*pitch : outputY*pitch+width]
+			_ = line[width-1]
 			for i := 0; i < width; i++ {
-				buffer[outputY*pitch+i] = w.filterLCD(i)
+				line[i] = w.filterLCD(i)
 			}
 		}
 	}
@@ -1036,44 +1306,69 @@ func (w *TWorker) sweepLCDV(bitmap api.Bitmap) {
 
 func (w *TWorker) renderGraySurface(width, rows int) []byte {
 	surface := make([]byte, width*rows)
-	cellIdx := 0
-	for y := 0; y < rows; y++ {
+	startY := w.touchedMinY
+	endY := w.touchedMaxY
+	if startY < 0 {
+		startY = 0
+	}
+	if endY >= rows {
+		endY = rows - 1
+	}
+	var rowBuf [smallRowCellLimit]rowCell
+	for y := startY; y <= endY; y++ {
+		if w.ycells[y] < 0 {
+			continue
+		}
 		outputY := w.outputY(y, rows)
 		line := surface[outputY*width : (outputY+1)*width]
-		cover := 0
-		x := 0
 
-		for cellIdx < w.NumCells && w.Cells[cellIdx].Y == y {
-			cell := w.Cells[cellIdx]
-			for cellIdx+1 < w.NumCells && w.Cells[cellIdx+1].Y == y && w.Cells[cellIdx+1].X == cell.X {
-				cellIdx++
-				cell.Area += w.Cells[cellIdx].Area
-				cell.Cover += w.Cells[cellIdx].Cover
+		n, overflow := w.collectRowCells(y, &rowBuf)
+		if !overflow {
+			cover := 0
+			x := 0
+			for i := 0; i < n; i++ {
+				cell := rowBuf[i]
+				cellX := int(cell.X)
+				if cellX > x && cover != 0 {
+					val := w.calculateGray(cover << (pixelBits + 1))
+					if val != 0 {
+						w.fillSpan(line, 0, x, cellX, val)
+					}
+				}
+
+				cover += int(cell.Cover)
+				area := (cover << (pixelBits + 1)) - int(cell.Area)
+				val := w.calculateGray(area)
+
+				if val != 0 && cellX >= 0 && cellX < width {
+					line[cellX] = val
+				}
+
+				x = cellX + 1
 			}
-			cellIdx++
 
-			if cell.X > x && cover != 0 {
+			if x < width && cover != 0 {
 				val := w.calculateGray(cover << (pixelBits + 1))
 				if val != 0 {
-					w.fillSpan(line, 0, x, cell.X, val)
+					w.fillSpan(line, 0, x, width, val)
 				}
 			}
-
-			cover += cell.Cover
-			area := (cover << (pixelBits + 1)) - cell.Area
-			val := w.calculateGray(area)
-
-			if val != 0 && cell.X >= 0 && cell.X < width {
-				line[cell.X] = val
-			}
-
-			x = cell.X + 1
-		}
-
-		if x < width && cover != 0 {
-			val := w.calculateGray(cover << (pixelBits + 1))
-			if val != 0 {
-				w.fillSpan(line, 0, x, width, val)
+		} else {
+			w.accumulateDenseRow(y, width)
+			cover := int(w.rowCover[0])
+			for px := 0; px < width; px++ {
+				c := int(w.rowCover[px+1])
+				a := int(w.rowArea[px+1])
+				var val byte
+				if c != 0 || a != 0 {
+					cover += c
+					val = w.calculateGray((cover << (pixelBits + 1)) - a)
+				} else if cover != 0 {
+					val = w.calculateGray(cover << (pixelBits + 1))
+				}
+				if val != 0 {
+					line[px] = val
+				}
 			}
 		}
 	}
@@ -1160,9 +1455,12 @@ func (w *TWorker) fillSpan(buffer []byte, offset int, x1, x2 int, val byte) {
 	if x1 >= x2 {
 		return
 	}
-	// BCE hint
-	_ = buffer[offset+x2-1]
-	for x := x1; x < x2; x++ {
-		buffer[offset+x] = val
+	dst := buffer[offset+x1 : offset+x2]
+	if val == 0 {
+		clear(dst)
+		return
+	}
+	for i := range dst {
+		dst[i] = val
 	}
 }

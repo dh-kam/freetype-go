@@ -75,6 +75,24 @@ func (b *Bitmap) SetPixelMode(mode uint8) {
 	}
 }
 
+// Clone returns a deep copy of the bitmap and its placement metadata.
+func (b *Bitmap) Clone() *Bitmap {
+	if b == nil {
+		return nil
+	}
+	return &Bitmap{
+		Rows:       b.Rows,
+		Width:      b.Width,
+		Pitch:      b.Pitch,
+		Buffer:     append([]byte(nil), b.Buffer...),
+		PixelMode:  b.PixelMode,
+		Left:       b.Left,
+		Top:        b.Top,
+		packedMono: b.packedMono,
+		placed:     b.placed,
+	}
+}
+
 // NewBitmap creates a new Bitmap and allocates its buffer.
 //
 // This preserves the historical ftgo behavior of one byte per pixel. Use

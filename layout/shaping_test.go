@@ -995,3 +995,276 @@ func makeTestGDEFWithMarkAttachment(classes map[uint16]uint16) *GDEF {
 		MarkAttachClassDef: &ClassDefFormat2{Ranges: attachRanges},
 	}
 }
+
+func TestGSUB_SubstituteDefaultFiltersVerticalAndOptionalFeatures(t *testing.T) {
+	// Build a GSUB table whose DFLT DefaultLangSys lists:
+	//   feature 0: 'liga' (default-on) -> lookup 0: glyph 10 -> 11
+	//   feature 1: 'vert' (vertical, must be skipped) -> lookup 1: glyph 11 -> 111
+	//   feature 2: 'aalt' (optional, must be skipped) -> lookup 2: glyph 20 -> 220
+	//   RequiredFeatureIndex: 3 ('reqd', non-standard tag but required -> must apply) -> lookup 3: glyph 30 -> 33
+	data := make([]byte, 320)
+
+	// GSUB Header
+	binary.BigEndian.PutUint16(data[0:2], 1)
+	binary.BigEndian.PutUint16(data[2:4], 0)
+	binary.BigEndian.PutUint16(data[4:6], 10)   // ScriptList
+	binary.BigEndian.PutUint16(data[6:8], 50)   // FeatureList
+	binary.BigEndian.PutUint16(data[8:10], 130) // LookupList
+
+	// ScriptList at 10
+	binary.BigEndian.PutUint16(data[10:12], 1)
+	binary.BigEndian.PutUint32(data[12:16], 0x44464c54) // DFLT
+	binary.BigEndian.PutUint16(data[16:18], 8)          // Script at 18
+	binary.BigEndian.PutUint16(data[18:20], 4)          // DefaultLangSys at 22
+	binary.BigEndian.PutUint16(data[20:22], 0)          // langSysCount
+	binary.BigEndian.PutUint16(data[22:24], 0)          // lookupOrder
+	binary.BigEndian.PutUint16(data[24:26], 3)          // requiredFeatureIndex = 3
+	binary.BigEndian.PutUint16(data[26:28], 3)          // featureIndexCount = 3
+	binary.BigEndian.PutUint16(data[28:30], 0)          // liga
+	binary.BigEndian.PutUint16(data[30:32], 1)          // vert
+	binary.BigEndian.PutUint16(data[32:34], 2)          // aalt
+
+	// FeatureList at 50 (4 features -> header 2 + 4*6 = 26 bytes -> tables start at 76)
+	binary.BigEndian.PutUint16(data[50:52], 4)
+	featureTags := []uint32{0x6c696761, 0x76657274, 0x61616c74, 0x72657164} // liga, vert, aalt, reqd
+	for i, tag := range featureTags {
+		rec := 52 + i*6
+		tblRel := uint16(26 + i*6)
+		binary.BigEndian.PutUint32(data[rec:rec+4], tag)
+		binary.BigEndian.PutUint16(data[rec+4:rec+6], tblRel)
+		tbl := 50 + int(tblRel)
+		binary.BigEndian.PutUint16(data[tbl:tbl+2], 0)   // featureParams
+		binary.BigEndian.PutUint16(data[tbl+2:tbl+4], 1) // lookupCount
+		binary.BigEndian.PutUint16(data[tbl+4:tbl+6], uint16(i))
+	}
+
+	// LookupList at 130 (4 lookups)
+	binary.BigEndian.PutUint16(data[130:132], 4)
+	writeSingleSubst := func(idx int, from, delta uint16) {
+		rel := uint16(10 + idx*32)
+		binary.BigEndian.PutUint16(data[132+idx*2:134+idx*2], rel)
+		off := 130 + int(rel)
+		binary.BigEndian.PutUint16(data[off:off+2], 1)   // LookupType SingleSubst
+		binary.BigEndian.PutUint16(data[off+2:off+4], 0) // Flag
+		binary.BigEndian.PutUint16(data[off+4:off+6], 1) // SubTableCount
+		binary.BigEndian.PutUint16(data[off+6:off+8], 8) // SubTable offset
+		sub := off + 8
+		binary.BigEndian.PutUint16(data[sub:sub+2], 1)   // Format 1
+		binary.BigEndian.PutUint16(data[sub+2:sub+4], 6) // Coverage offset
+		binary.BigEndian.PutUint16(data[sub+4:sub+6], delta)
+		cov := sub + 6
+		binary.BigEndian.PutUint16(data[cov:cov+2], 1)
+		binary.BigEndian.PutUint16(data[cov+2:cov+4], 1)
+		binary.BigEndian.PutUint16(data[cov+4:cov+6], from)
+	}
+	writeSingleSubst(0, 10, 1)   // 10 -> 11 (liga)
+	writeSingleSubst(1, 11, 100) // 11 -> 111 (vert)
+	writeSingleSubst(2, 20, 200) // 20 -> 220 (aalt)
+	writeSingleSubst(3, 30, 3)   // 30 -> 33 (required)
+
+	gsub, err := ParseGSUB(data)
+	if err != nil {
+		t.Fatalf("ParseGSUB failed: %v", err)
+	}
+
+	got := gsub.SubstituteDefault([]int{10, 20, 30})
+	assertGlyphs(t, got, []int{11, 20, 33})
+}
+
+func TestGPOS_PositionDefaultDetailedFiltersHaltAndSeparatesPlacement(t *testing.T) {
+	// Build a GPOS table whose DFLT DefaultLangSys lists:
+	//   feature 0: 'kern' (default-on) -> lookup 0: glyph 10 gets XPlacement=15, XAdvance=-40
+	//   feature 1: 'halt' (CJK half-width, must be skipped) -> lookup 1: glyph 10 gets XAdvance=-500
+	data := make([]byte, 240)
+
+	// GPOS Header
+	binary.BigEndian.PutUint16(data[0:2], 1)
+	binary.BigEndian.PutUint16(data[2:4], 0)
+	binary.BigEndian.PutUint16(data[4:6], 10)   // ScriptList
+	binary.BigEndian.PutUint16(data[6:8], 50)   // FeatureList
+	binary.BigEndian.PutUint16(data[8:10], 110) // LookupList
+
+	// ScriptList at 10
+	binary.BigEndian.PutUint16(data[10:12], 1)
+	binary.BigEndian.PutUint32(data[12:16], 0x44464c54) // DFLT
+	binary.BigEndian.PutUint16(data[16:18], 8)
+	binary.BigEndian.PutUint16(data[18:20], 4)
+	binary.BigEndian.PutUint16(data[20:22], 0)
+	binary.BigEndian.PutUint16(data[22:24], 0)
+	binary.BigEndian.PutUint16(data[24:26], 0xffff)
+	binary.BigEndian.PutUint16(data[26:28], 2)
+	binary.BigEndian.PutUint16(data[28:30], 0) // kern
+	binary.BigEndian.PutUint16(data[30:32], 1) // halt
+
+	// FeatureList at 50
+	binary.BigEndian.PutUint16(data[50:52], 2)
+	binary.BigEndian.PutUint32(data[52:56], 0x6b65726e) // kern
+	binary.BigEndian.PutUint16(data[56:58], 14)
+	binary.BigEndian.PutUint32(data[58:62], 0x68616c74) // halt
+	binary.BigEndian.PutUint16(data[62:64], 20)
+	binary.BigEndian.PutUint16(data[64:66], 0)
+	binary.BigEndian.PutUint16(data[66:68], 1)
+	binary.BigEndian.PutUint16(data[68:70], 0)
+	binary.BigEndian.PutUint16(data[70:72], 0)
+	binary.BigEndian.PutUint16(data[72:74], 1)
+	binary.BigEndian.PutUint16(data[74:76], 1)
+
+	// LookupList at 110
+	binary.BigEndian.PutUint16(data[110:112], 2)
+	binary.BigEndian.PutUint16(data[112:114], 6)  // Lookup 0 at 116
+	binary.BigEndian.PutUint16(data[114:116], 46) // Lookup 1 at 156
+
+	// Lookup 0: SinglePos Format 1 on glyph 10, ValueFormat = 0x0005 (XPlacement | XAdvance)
+	binary.BigEndian.PutUint16(data[116:118], 1)
+	binary.BigEndian.PutUint16(data[118:120], 0)
+	binary.BigEndian.PutUint16(data[120:122], 1)
+	binary.BigEndian.PutUint16(data[122:124], 8)  // Subtable at 124
+	binary.BigEndian.PutUint16(data[124:126], 1)  // Format 1
+	binary.BigEndian.PutUint16(data[126:128], 10) // Coverage at 134
+	binary.BigEndian.PutUint16(data[128:130], 0x0005)
+	binary.BigEndian.PutUint16(data[130:132], 15)                 // XPlacement = +15
+	binary.BigEndian.PutUint16(data[132:134], uint16(0x10000-40)) // XAdvance = -40
+	binary.BigEndian.PutUint16(data[134:136], 1)
+	binary.BigEndian.PutUint16(data[136:138], 1)
+	binary.BigEndian.PutUint16(data[138:140], 10)
+
+	// Lookup 1: SinglePos Format 1 on glyph 10, ValueFormat = 0x0004 (XAdvance = -500)
+	binary.BigEndian.PutUint16(data[156:158], 1)
+	binary.BigEndian.PutUint16(data[158:160], 0)
+	binary.BigEndian.PutUint16(data[160:162], 1)
+	binary.BigEndian.PutUint16(data[162:164], 8) // Subtable at 164
+	binary.BigEndian.PutUint16(data[164:166], 1) // Format 1
+	binary.BigEndian.PutUint16(data[166:168], 8) // Coverage at 172
+	binary.BigEndian.PutUint16(data[168:170], 0x0004)
+	binary.BigEndian.PutUint16(data[170:172], uint16(0x10000-500))
+	binary.BigEndian.PutUint16(data[172:174], 1)
+	binary.BigEndian.PutUint16(data[174:176], 1)
+	binary.BigEndian.PutUint16(data[176:178], 10)
+
+	gpos, err := ParseGPOS(data)
+	if err != nil {
+		t.Fatalf("ParseGPOS failed: %v", err)
+	}
+
+	got := gpos.PositionDefaultDetailed([]int{10})
+	if len(got) != 1 {
+		t.Fatalf("expected 1 position, got %d", len(got))
+	}
+	if got[0].XPlacement != 15 || got[0].XAdvance != -40 {
+		t.Fatalf("expected XPlacement=15 XAdvance=-40 (halt skipped), got %+v", got[0])
+	}
+}
+
+func TestDetectOpenTypeScriptTag(t *testing.T) {
+	cases := []struct {
+		text string
+		want uint32
+	}{
+		{"The quick brown fox", 0x6c61746e}, // latn
+		{"12345 Hello", 0x6c61746e},         // skips digits/space to latn
+		{"Привет", 0x6379726c},              // cyrl
+		{"Ελληνικά", 0x6772656b},            // grek
+		{"안녕하세요", 0x68616e67},               // hang
+		{"ひらがな", 0x6b616e61},                // kana
+		{"漢字", 0x68616e69},                  // hani
+		{"0123456789 !@#", 0},               // common only -> DFLT
+	}
+	for _, tc := range cases {
+		if got := DetectOpenTypeScriptTag(tc.text); got != tc.want {
+			t.Errorf("DetectOpenTypeScriptTag(%q) = %#x, want %#x", tc.text, got, tc.want)
+		}
+	}
+}
+
+func TestGPOS_PositionDefaultDetailedForScriptSelectsLatnKern(t *testing.T) {
+	// GPOS table where DFLT has no kern lookups, while 'latn' has a 'kern' feature
+	// pointing to PairPos Format 1 reducing XAdvance by -45 on glyph pair (10, 20).
+	data := make([]byte, 240)
+	// Header
+	binary.BigEndian.PutUint16(data[0:2], 1)
+	binary.BigEndian.PutUint16(data[2:4], 0)
+	binary.BigEndian.PutUint16(data[4:6], 10)  // ScriptList at 10
+	binary.BigEndian.PutUint16(data[6:8], 60)  // FeatureList at 60
+	binary.BigEndian.PutUint16(data[8:10], 90) // LookupList at 90
+
+	// ScriptList at 10: 2 scripts: DFLT (rel 14 -> abs 24), latn (rel 28 -> abs 38)
+	binary.BigEndian.PutUint16(data[10:12], 2)
+	binary.BigEndian.PutUint32(data[12:16], 0x44464c54) // DFLT
+	binary.BigEndian.PutUint16(data[16:18], 14)
+	binary.BigEndian.PutUint32(data[18:22], 0x6c61746e) // latn
+	binary.BigEndian.PutUint16(data[22:24], 28)
+
+	// Script DFLT at 24: defaultLangSys rel 4 -> abs 28 (0 features)
+	binary.BigEndian.PutUint16(data[24:26], 4)
+	binary.BigEndian.PutUint16(data[26:28], 0)
+	binary.BigEndian.PutUint16(data[28:30], 0)      // lookupOrder
+	binary.BigEndian.PutUint16(data[30:32], 0xffff) // reqFeature = none
+	binary.BigEndian.PutUint16(data[32:34], 0)      // featureCount = 0
+
+	// Script latn at 38: defaultLangSys rel 4 -> abs 42 (1 feature: idx 0)
+	binary.BigEndian.PutUint16(data[38:40], 4)
+	binary.BigEndian.PutUint16(data[40:42], 0)
+	binary.BigEndian.PutUint16(data[42:44], 0)      // lookupOrder
+	binary.BigEndian.PutUint16(data[44:46], 0xffff) // reqFeature = none
+	binary.BigEndian.PutUint16(data[46:48], 1)      // featureCount = 1
+	binary.BigEndian.PutUint16(data[48:50], 0)      // featureIndex 0
+
+	// FeatureList at 60: 1 feature ('kern' -> rel 8 -> abs 68 -> lookup 0)
+	binary.BigEndian.PutUint16(data[60:62], 1)
+	binary.BigEndian.PutUint32(data[62:66], 0x6b65726e) // kern
+	binary.BigEndian.PutUint16(data[66:68], 8)
+	binary.BigEndian.PutUint16(data[68:70], 0) // featureParams
+	binary.BigEndian.PutUint16(data[70:72], 1) // lookupCount
+	binary.BigEndian.PutUint16(data[72:74], 0) // lookupIndex 0
+
+	// LookupList at 90: 1 lookup at rel 4 -> abs 94
+	binary.BigEndian.PutUint16(data[90:92], 1)
+	binary.BigEndian.PutUint16(data[92:94], 4)
+
+	// Lookup 0 at 94: Type 2 (PairPos), 1 subtable at rel 8 -> abs 102
+	binary.BigEndian.PutUint16(data[94:96], 2)
+	binary.BigEndian.PutUint16(data[96:98], 0)
+	binary.BigEndian.PutUint16(data[98:100], 1)
+	binary.BigEndian.PutUint16(data[100:102], 8)
+
+	// PairPos Format 1 at 102:
+	// coverage rel 12 -> abs 114, valFormat1 = 0x0004 (XAdvance), valFormat2 = 0, pairSetCount = 1, pairSet0 rel 20 -> abs 122
+	binary.BigEndian.PutUint16(data[102:104], 1)
+	binary.BigEndian.PutUint16(data[104:106], 12)
+	binary.BigEndian.PutUint16(data[106:108], 0x0004)
+	binary.BigEndian.PutUint16(data[108:110], 0)
+	binary.BigEndian.PutUint16(data[110:112], 1)
+	binary.BigEndian.PutUint16(data[112:114], 20)
+
+	// Coverage Format 1 at 114: glyph 10
+	binary.BigEndian.PutUint16(data[114:116], 1)
+	binary.BigEndian.PutUint16(data[116:118], 1)
+	binary.BigEndian.PutUint16(data[118:120], 10)
+
+	// PairSet 0 at 122: 1 pair (secondGlyph=20, XAdvance=-45)
+	binary.BigEndian.PutUint16(data[122:124], 1)
+	binary.BigEndian.PutUint16(data[124:126], 20)
+	binary.BigEndian.PutUint16(data[126:128], uint16(0x10000-45))
+
+	gpos, err := ParseGPOS(data)
+	if err != nil {
+		t.Fatalf("ParseGPOS failed: %v", err)
+	}
+
+	if gpos.HasKernFeatureForScript(0) {
+		t.Fatalf("expected DFLT to have no kern feature")
+	}
+	if !gpos.HasKernFeatureForScript(0x6c61746e) {
+		t.Fatalf("expected latn to have kern feature")
+	}
+
+	dfltPos := gpos.PositionDefaultDetailedForScript([]int{10, 20}, 0)
+	if dfltPos[0].XAdvance != 0 {
+		t.Fatalf("DFLT expected XAdvance=0, got %d", dfltPos[0].XAdvance)
+	}
+
+	latnPos := gpos.PositionDefaultDetailedForScript([]int{10, 20}, 0x6c61746e)
+	if latnPos[0].XAdvance != -45 {
+		t.Fatalf("latn expected XAdvance=-45, got %d", latnPos[0].XAdvance)
+	}
+}

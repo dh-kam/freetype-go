@@ -14,6 +14,7 @@ import (
 const (
 	maxCFF1ArgumentStack = 48
 	maxCFF2ArgumentStack = 513
+	maxCharStringSteps   = 100000
 )
 
 type charStringContext struct {
@@ -30,13 +31,35 @@ type charStringContext struct {
 	varCoords    []float64
 	cff2         bool
 	nesting      int
+	steps        int
 	widthParsed  bool
 	hintCount    int
+	hStems       []HStem
+	hStemCursor  float64
+	hintMasks    []HintMaskSpan
 	vsIndex      int
 	maxStack     int
 	transient    [32]float64
 	randomSeed   uint32
 	lastStop     charStringStop
+}
+
+// HStem represents a decoded Type 2 horizontal stem hint in font units.
+type HStem struct {
+	Y  float64
+	DY float64
+}
+
+// HintMaskSpan records an active Type 2 hintmask starting at PointStart.
+type HintMaskSpan struct {
+	PointStart int
+	Mask       []byte
+}
+
+// GlyphHints holds decoded charstring horizontal hints for a single glyph.
+type GlyphHints struct {
+	HStems    []HStem
+	HintMasks []HintMaskSpan
 }
 
 type charStringSegmentKind uint8
@@ -66,6 +89,7 @@ type charStringSegment struct {
 type charStringResult struct {
 	outline  *core.Outline
 	segments []charStringSegment
+	hints    GlyphHints
 }
 
 type charStringDecodeOptions struct {
@@ -157,6 +181,16 @@ func (c *charStringContext) consumeStemHints(op string, allowEmpty bool) error {
 	}
 	if operands%2 != 0 {
 		return fmt.Errorf("invalid operand count in %s", op)
+	}
+	if op == "hstem" || op == "hstemhm" {
+		y := c.hStemCursor
+		for j := 0; j+1 < operands; j += 2 {
+			y += c.stack[j]
+			dy := c.stack[j+1]
+			c.hStems = append(c.hStems, HStem{Y: y, DY: dy})
+			y += dy
+		}
+		c.hStemCursor = y
 	}
 	c.hintCount += operands / 2
 	c.stack = c.stack[:0]
@@ -251,7 +285,14 @@ func decodeCharString(data []byte, opts charStringDecodeOptions) (*charStringRes
 	if enableClosedContourNormalization() {
 		normalizeClosedContours(ctx.outline)
 	}
-	return &charStringResult{outline: ctx.outline, segments: ctx.segments}, nil
+	return &charStringResult{
+		outline:  ctx.outline,
+		segments: ctx.segments,
+		hints: GlyphHints{
+			HStems:    ctx.hStems,
+			HintMasks: ctx.hintMasks,
+		},
+	}, nil
 }
 
 func (c *charStringContext) interpret(data []byte) error {
@@ -263,6 +304,10 @@ func (c *charStringContext) interpret(data []byte) error {
 
 	i := 0
 	for i < len(data) {
+		c.steps++
+		if c.steps > maxCharStringSteps {
+			return errors.New("charstring instruction budget exceeded")
+		}
 		b := data[i]
 		i++
 
@@ -476,6 +521,14 @@ func (c *charStringContext) interpret(data []byte) error {
 				maskBytes := (c.hintCount + 7) / 8
 				if i+maskBytes > len(data) {
 					return fmt.Errorf("unexpected EOF reading %s", maskOp)
+				}
+				if op == 19 && maskBytes > 0 {
+					maskCopy := make([]byte, maskBytes)
+					copy(maskCopy, data[i:i+maskBytes])
+					c.hintMasks = append(c.hintMasks, HintMaskSpan{
+						PointStart: len(c.outline.Points),
+						Mask:       maskCopy,
+					})
 				}
 				i += maskBytes
 			case 23: // vstemhm

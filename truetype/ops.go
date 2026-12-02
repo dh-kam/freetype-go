@@ -1409,32 +1409,7 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		e.touchCurrent(int(pIdx), e.ZP2)
 		e.IP++
 
-	case opcode == 0x49: // MD[0]
-		p1Idx, err := e.pop()
-		if err != nil {
-			return err
-		}
-		p2Idx, err := e.pop()
-		if err != nil {
-			return err
-		}
-		zone1 := &e.Zones[e.ZP1]
-		zone0 := &e.Zones[e.ZP0]
-
-		if p1Idx < 0 || int(p1Idx) >= len(zone1.OriginalPoints) || p2Idx < 0 || int(p2Idx) >= len(zone0.OriginalPoints) {
-			return fmt.Errorf("index out of bounds in MD[0]: p1=%d, p2=%d", p1Idx, p2Idx)
-		}
-
-		var dist int32
-		if e.ZP0 == 0 || e.ZP1 == 0 {
-			dist = e.getDualProjectedDistance(zone0.OriginalPoints[p2Idx], zone1.OriginalPoints[p1Idx])
-		} else {
-			dist = e.dualProjectHintDistance(zone0, int(p2Idx), zone1, int(p1Idx))
-		}
-		e.push(dist)
-		e.IP++
-
-	case opcode == 0x4A: // MD[1]
+	case opcode == 0x49: // MD[0] (grid-fitted outline: zp0[p2] - zp1[p1], per FreeType Ins_MD)
 		p1Idx, err := e.pop()
 		if err != nil {
 			return err
@@ -1447,10 +1422,35 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		zone0 := &e.Zones[e.ZP0]
 
 		if p1Idx < 0 || int(p1Idx) >= len(zone1.Points) || p2Idx < 0 || int(p2Idx) >= len(zone0.Points) {
+			return fmt.Errorf("index out of bounds in MD[0]: p1=%d, p2=%d", p1Idx, p2Idx)
+		}
+
+		dist := e.getProjectedDistance(zone1.Points[p1Idx], zone0.Points[p2Idx])
+		e.push(dist)
+		e.IP++
+
+	case opcode == 0x4A: // MD[1] (original outline: zp0[p2] - zp1[p1], per FreeType Ins_MD)
+		p1Idx, err := e.pop()
+		if err != nil {
+			return err
+		}
+		p2Idx, err := e.pop()
+		if err != nil {
+			return err
+		}
+		zone1 := &e.Zones[e.ZP1]
+		zone0 := &e.Zones[e.ZP0]
+
+		if p1Idx < 0 || int(p1Idx) >= len(zone1.OriginalPoints) || p2Idx < 0 || int(p2Idx) >= len(zone0.OriginalPoints) {
 			return fmt.Errorf("index out of bounds in MD[1]: p1=%d, p2=%d", p1Idx, p2Idx)
 		}
 
-		dist := e.getProjectedDistance(zone0.Points[p2Idx], zone1.Points[p1Idx])
+		var dist int32
+		if e.ZP0 == 0 || e.ZP1 == 0 {
+			dist = e.getDualProjectedDistance(zone1.OriginalPoints[p1Idx], zone0.OriginalPoints[p2Idx])
+		} else {
+			dist = e.dualProjectHintDistance(zone1, int(p1Idx), zone0, int(p2Idx))
+		}
 		e.push(dist)
 		e.IP++
 
@@ -1657,11 +1657,11 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		e.IP += int(offset)
 
 	case opcode == 0x78: // JROT
-		offset, err := e.pop()
+		cond, err := e.pop()
 		if err != nil {
 			return err
 		}
-		cond, err := e.pop()
+		offset, err := e.pop()
 		if err != nil {
 			return err
 		}
@@ -1671,12 +1671,12 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 			e.IP++
 		}
 
-	case opcode == 0x79: // JAF
-		offset, err := e.pop()
+	case opcode == 0x79: // JROF
+		cond, err := e.pop()
 		if err != nil {
 			return err
 		}
-		cond, err := e.pop()
+		offset, err := e.pop()
 		if err != nil {
 			return err
 		}

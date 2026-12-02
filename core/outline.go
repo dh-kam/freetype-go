@@ -22,6 +22,19 @@ func (o *Outline) GetPoints() []api.Vector {
 	return o.Points
 }
 
+// Clone returns a deep copy of the outline.
+func (o *Outline) Clone() *Outline {
+	if o == nil {
+		return nil
+	}
+	return &Outline{
+		Points:   append([]api.Vector(nil), o.Points...),
+		Tags:     append([]byte(nil), o.Tags...),
+		Contours: append([]int(nil), o.Contours...),
+		Flags:    o.Flags,
+	}
+}
+
 func (o *Outline) GetTags() []byte {
 	return o.Tags
 }
