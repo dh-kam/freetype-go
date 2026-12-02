@@ -222,6 +222,63 @@ make conformance-corpus CONFORMANCE_FONTDIR=/path/to/fonts CONFORMANCE_REQUEST=r
 available for request files that keep ranges separate. `description` is accepted
 for human-readable notes and is ignored by the runner.
 
+## Multi-Font Corpus Comparison (`corpus-compare`)
+
+Use `corpus-compare` to run reference-vs-candidate dumps and comparisons across
+multiple local fonts in a single pass, printing a per-font summary table and
+optionally writing per-font JSON dumps and a machine-readable report.
+
+Default CGO-free self-check (`-reference-engine go`):
+
+```sh
+go run ./tools/conformance corpus-compare \
+  -font-dir /usr/share/fonts \
+  -reference-engine go \
+  -out-dir /tmp/ftgo-corpus \
+  -report-json /tmp/ftgo-corpus/report.json
+```
+
+Optional C FreeType differential sweep (`-tags freetype_conformance`):
+
+```sh
+CGO_ENABLED=1 go run -tags freetype_conformance ./tools/conformance corpus-compare \
+  -font /path/to/font-a.ttf \
+  -font /path/to/font-b.otf \
+  -font-dir /path/to/more-fonts \
+  -request testdata/conformance/ascii-outline-request.json \
+  -reference-engine freetype \
+  -out-dir /tmp/ftgo-corpus \
+  -report-json /tmp/ftgo-corpus/report.json \
+  -accept-expected-gaps \
+  -fail-stale-expected-gaps
+```
+
+Key `corpus-compare` flags:
+
+- `-font`: font file to compare (TTF, OTF, TTC, OTC, PFB, PFA); repeatable.
+- `-font-dir` (alias `-fontdir`): directory to scan for local fonts; repeatable.
+  If neither `-font` nor `-font-dir` is given, default system font paths are
+  discovered up to `-limit` (default `8`).
+- `-out-dir`: optional directory where per-font `<index>-<stem>.freetype.json`
+  and `<index>-<stem>.go.json` dumps are saved.
+- `-report-json`: optional output path for the machine-readable JSON summary
+  (`corpusCompareReport`, including per-font status, diff counts, and sample
+  diffs).
+- `-reference-engine`: reference engine to compare against — `freetype`
+  (default, requires `CGO_ENABLED=1 -tags freetype_conformance`) or `go`
+  (CGO-free self-check).
+- `-accept-expected-gaps`: treat diffs covered by `expected_gaps` annotations
+  as passable (`EXPECTED-GAP`) rather than failing.
+- `-fail-stale-expected-gaps`: fail a font (`STALE-GAP`) when an
+  `expected_gaps` entry matches no current diff.
+- Additional dump and comparison controls: `-request`, `-corpus`, `-face`,
+  `-ppem`, `-glyphs`, `-chars`, `-load-flags`, `-render-mode`,
+  `-include-bitmap-buffer`, `-limit`, `-metric-tolerance`, `-point-tolerance`,
+  `-allow-missing-bitmap`, `-allow-missing-slot-metrics`, and `-max-diffs`.
+
+The default Go build stays CGO-free; only `-reference-engine freetype` invokes
+the `freetype_conformance`-tagged C FreeType bindings.
+
 ## Batch Request Workflow
 
 Use `batch` when the corpus is described by multiple request JSON files:

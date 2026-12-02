@@ -7,11 +7,11 @@
 
 ## 상태
 
-- **CGO 없는 구조**: C FreeType 라이브러리에 링크하지 않고 Go 코드로 빌드하는 것을 목표로 합니다.
+- **CGO 없는 구조**: 기본적으로 C FreeType 라이브러리에 링크하지 않는 순수 Go로 구현되어 있습니다.
 - **실험적인 API**: 필요한 하위 패키지를 직접 import해서 사용하세요. 루트 패키지는 현재 `go list .` 및 pkg.go.dev 발견을 위한 문서만 제공합니다.
-- **부분적인 FreeType 범위**: SFNT/OpenType 파싱, TrueType/CFF 관련 코드, 래스터라이징, 일부 비트맵/컬러/가변 폰트 테이블, 초기 레이아웃 지원이 포함되어 있습니다. 아직 FreeType의 완전한 대체재라고 보기는 어렵습니다.
-- **검증 범위는 확장 중**: 여러 패키지에 테스트가 있고 `tools/conformance`로 Go dump와 선택적 C FreeType dump를 비교할 수 있습니다. 현재 비트 단위 렌더링 동일성이나 전체 사양 지원을 보장하지는 않습니다.
-- **FreeType 유사 API 개념**: `api`는 load flag 이름, render mode, 선택적 glyph slot metrics 연결점을 제공합니다. 각 드라이버는 일부만 구현할 수 있고, 남은 의미 차이는 conformance에서 추적합니다.
+- **폭넓은 포맷 및 렌더러 지원**: TrueType(SFNT/VM), OpenType CFF/CFF2(Adobe `cf2` 힌팅 및 Private DICT `blend`/`vsindex`), Type 1(`cf2` 힌팅 및 Multiple Masters 포함), WOFF/WOFF2, Smooth/LCD/LCD-V 및 `ftraster.c` 호환 2-pass 1-bit 모노크롬 래스터라이저, 순수 Go COLR v0/v1 픽셀 렌더러, Bounded LRU 글리프 캐시, OpenType 레이아웃 헬퍼를 포함합니다.
+- **검증된 Conformance 진전**: `tools/conformance`(다중 폰트 `corpus-compare` 포함)로 C FreeType 2.14.2와 비교 검증하며, 측정된 TrueType(`default`/`target-lcd`/`target-mono`), CFF/CID-CFF, Type 1, Smooth/LCD/LCD-V, Liberation 1-bit 모노 벤치마크에서 0 diff를 달성했습니다. `target-light` 오토힌팅 및 더 넓은 코퍼스 검증 등 남은 격차는 [Porting Status and Remaining Gaps](docs/porting-status.md)에서 투명하게 추적하며, 아직 범용 완전 대체재를 주장하지는 않습니다.
+- **인터랙티브 Web WASM Studio**: 30종의 인기 오픈소스 폰트(Noto Sans, Fira Code, Nerd Fonts, Font Awesome 등), 카테고리 필터링, 브라우저 XOR diff와 함께 웹에서 바로 렌더링을 확인할 수 있습니다.
 
 ## 빠른 시작
 
@@ -58,10 +58,12 @@ func main() {
 
 ## 문서
 - [상세 기능 목록](docs/features.ko.md)
+- [포팅 상태 및 남은 격차](docs/porting-status.md)
 - [아키텍처 가이드](docs/architecture.md)
 - [Conformance Workflow](docs/conformance.md)
+- [성능 벤치마크 및 글리프 캐시](docs/performance-cache-plan.md)
 - [CLI ASCII 렌더러](cmd/ftgo)
-- [웹 데모 (WASM)](https://dh-kam.github.io/freetype-go/)
+- [웹 데모 (WASM — 30종 오픈소스 폰트 내장)](https://dh-kam.github.io/freetype-go/)
 
 ## 라이선스
 본 프로젝트는 오리지널 FreeType 프로젝트에 대한 존중을 담아 **FreeType License (FTL)** 하에 배포됩니다. 자세한 내용은 [LICENSE](LICENSE) 파일을 참조하세요.

@@ -50,13 +50,43 @@
         </div>
 
         <div class="library-header">
-          <h2 class="library-title">Loaded Fonts (<span id="fontCount" class="tabular">0</span>)</h2>
-          <button type="button" id="clearFontsBtn" class="text-action" hidden>Clear all</button>
+          <div class="library-header-top">
+            <h2 id="libraryTitle" class="library-title" data-testid="library-title"><span id="libraryTitlePrefix">Loaded Fonts (</span><span id="fontCount" class="tabular">0</span><span id="libraryTitleSuffix">)</span></h2>
+            <div class="library-actions">
+              <button type="button" id="reloadBuiltInBtn" class="text-action text-action-accent" hidden>Load 30 built-in</button>
+              <button type="button" id="clearFontsBtn" class="text-action" hidden>Clear all</button>
+            </div>
+          </div>
+          <div id="preloadBarWrap" class="preload-bar-wrap" hidden aria-hidden="true">
+            <div id="preloadBarFill" class="preload-bar-fill"></div>
+          </div>
+        </div>
+
+        <div class="library-controls" aria-label="Filter fonts">
+          <div class="font-search-wrap">
+            <input
+              type="search"
+              id="fontSearch"
+              class="font-search-input"
+              data-testid="font-search"
+              placeholder="Search fonts (Noto, Fira, Nerd, Awesome)..."
+              aria-label="Search fonts"
+              autocomplete="off"
+              spellcheck="false"
+            >
+          </div>
+          <div id="categoryPills" class="category-pills" role="group" aria-label="Font categories" data-testid="category-pills">
+            <button type="button" class="category-pill" data-category="all" aria-pressed="true">All</button>
+            <button type="button" class="category-pill" data-category="sans" aria-pressed="false">Sans</button>
+            <button type="button" class="category-pill" data-category="serif" aria-pressed="false">Serif</button>
+            <button type="button" class="category-pill" data-category="mono" aria-pressed="false">Mono</button>
+            <button type="button" class="category-pill" data-category="nerd-icons" aria-pressed="false">Nerd &amp; Icons</button>
+          </div>
         </div>
 
         <ul id="fontList" class="font-list" data-testid="font-list">
           <li class="font-empty" id="fontEmptyState">
-            Drop one or more font files above to inspect SFNT metadata, switch between typefaces, and compare FreeType-Go WASM output against the browser engine byte by byte.
+            Loading 30 built-in open-source fonts... You can also drop custom TTF, OTF, WOFF, WOFF2, or TTC files above.
           </li>
         </ul>
       </aside>

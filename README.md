@@ -7,12 +7,12 @@ A work-in-progress, pure Go port inspired by the **FreeType 2.13.2** font engine
 
 ## Status
 
-- **CGO-free by design**: The repository is implemented in Go and can be built without linking to the C FreeType library.
+- **CGO-free by design**: Implemented in pure Go with zero C FreeType build dependency by default.
 - **Experimental API**: Import the subpackages you need. The root package currently provides documentation only so `go list .` and pkg.go.dev can discover the module.
-- **Partial FreeType coverage**: The project includes implementations for SFNT/OpenType parsing, TrueType/CFF-related code, rasterization, selected bitmap/color/variation tables, and early layout support. It is not yet a drop-in replacement for FreeType.
-- **Conformance is evolving**: Tests exist for many packages, and `tools/conformance` can compare Go dumps against optional C FreeType dumps. The project does not currently claim bit-for-bit rendering parity or full specification coverage.
-- **Porting status is tracked by area**: See [Porting Status and Remaining Gaps](docs/porting-status.md) for current implemented areas, parity criteria, and expected gaps.
-- **FreeType-like API concepts**: `api` exposes load flag names, render modes, and optional glyph slot metrics plumbing. Drivers may implement only a subset while conformance tracks the remaining semantic gaps.
+- **Broad format & renderer coverage**: Includes TrueType (SFNT/VM), OpenType CFF/CFF2 (with Adobe `cf2` hinting and Private DICT `blend`/`vsindex`), Type 1 (including `cf2` hinting and Multiple Masters), WOFF/WOFF2, smooth/LCD/LCD-V and two-pass `ftraster.c`-compatible 1-bit monochrome rasterizers, a pure-Go COLR v0/v1 pixel renderer, bounded LRU glyph caching, and OpenType layout helpers.
+- **Verified conformance progress**: Tested against C FreeType 2.14.2 using `tools/conformance` (including multi-font `corpus-compare`), reaching 0 diffs on measured TrueType (`default`/`target-lcd`/`target-mono`), CFF/CID-CFF, Type 1, smooth/LCD/LCD-V, and Liberation 1-bit mono benchmarks. Remaining gaps (such as `target-light` autohinting and broader corpus sweeps) are tracked transparently; this is not yet a universal drop-in replacement for FreeType.
+- **Porting status is tracked by area**: See [Porting Status and Remaining Gaps](docs/porting-status.md) for verified benchmarks, parity criteria, and remaining gaps.
+- **Interactive Web WASM Studio**: Try rendering directly in the browser with 30 preloaded open-source fonts (Noto Sans, Fira Code, Nerd Fonts, Font Awesome, etc.), category filtering, and XOR diff inspection.
 
 ## Quick Start
 
@@ -62,8 +62,9 @@ func main() {
 - [Porting Status and Remaining Gaps](docs/porting-status.md)
 - [Architecture Guide](docs/architecture.md)
 - [Conformance Workflow](docs/conformance.md)
+- [Performance Benchmarks & Glyph Cache](docs/performance-cache-plan.md)
 - [CLI ASCII Renderer](cmd/ftgo)
-- [Web Demo (WASM)](https://dh-kam.github.io/freetype-go/)
+- [Web Demo (WASM — 30 Preloaded Open-Source Fonts)](https://dh-kam.github.io/freetype-go/)
 
 ## Licensing
 This project is released under the **FreeType License (FTL)** to maintain compatibility and respect for the original project. See [LICENSE](LICENSE) for details.

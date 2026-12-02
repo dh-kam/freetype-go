@@ -2,25 +2,39 @@ import {
   RENDER_PROFILES,
   SAMPLE_PRESETS,
   computeByteBitDiff,
+  computePreloadSummary,
   extractFeatureTags,
+  filterFontEntries,
   formatBytes,
   formatFontDisplayName,
+  formatLibraryHeaderText,
+  getCategoryLabel,
   hasFractionalAdvances,
   isSupportedFontFile,
+  normalizeFontCategory,
   normalizeRenderProfile,
+  pickDefaultFontId,
   renderDiffRGBA,
 } from './diff_engine.mjs';
 
+const MANIFEST_URL = 'fonts/manifest.json';
+
 const state = {
   wasmReady: false,
-  fonts: [], // { id, fileName, meta, fontFace, familyToken, nativeReady, nativeError }
+  manifest: null,
+  fonts: [], // { id, manifestId, name, fileName, url, category, format, byteLength, license, defaultPreset, builtIn, loadStatus, loadError, loadPromise, meta, fontFace, familyToken, nativeReady, nativeError }
   selectedFontId: null,
+  categoryFilter: 'all', // 'all' | 'sans' | 'serif' | 'mono' | 'nerd-icons'
+  searchQuery: '',
+  preloadGeneration: 0,
   viewMode: 'compare', // 'compare' | 'single'
   surface: 'light', // 'light' | 'dark'
   diffMode: 'xor', // 'xor' | 'signed' | 'hamming'
   renderProfile: 'freetype', // 'freetype' | 'canvas2d'
   lastRender: null, // { width, height, wasmPixels, refPixels, diffStats }
   nextId: 1,
+  activePreset: 'pangram',
+  presetBeforeAutoIcon: 'pangram',
   userEditedText: false,
   autoSwitchedIconPreset: false,
 };
@@ -33,8 +47,16 @@ const els = {
   surfaceDarkBtn: document.getElementById('surfaceDarkBtn'),
   dropZone: document.getElementById('dropZone'),
   fontFile: document.getElementById('fontFile'),
+  libraryTitle: document.getElementById('libraryTitle'),
+  libraryTitlePrefix: document.getElementById('libraryTitlePrefix'),
   fontCount: document.getElementById('fontCount'),
+  libraryTitleSuffix: document.getElementById('libraryTitleSuffix'),
+  preloadBarWrap: document.getElementById('preloadBarWrap'),
+  preloadBarFill: document.getElementById('preloadBarFill'),
+  reloadBuiltInBtn: document.getElementById('reloadBuiltInBtn'),
   clearFontsBtn: document.getElementById('clearFontsBtn'),
+  fontSearch: document.getElementById('fontSearch'),
+  categoryPillBtns: Array.from(document.querySelectorAll('.category-pill')),
   fontList: document.getElementById('fontList'),
   textInput: document.getElementById('textInput'),
   sizeInput: document.getElementById('size'),
@@ -82,6 +104,24 @@ function setStatus(message, isError = false) {
 
 function getSelectedFont() {
   return state.fonts.find((f) => f.id === state.selectedFontId) || null;
+}
+
+function getFontDisplayName(font) {
+  if (!font) return 'Untitled Font';
+  if (font.builtIn && font.name) {
+    return font.name;
+  }
+  return formatFontDisplayName(font.meta, font.fileName);
+}
+
+function yieldForBackground() {
+  return new Promise((resolve) => {
+    if (typeof globalThis.requestIdleCallback === 'function') {
+      globalThis.requestIdleCallback(() => resolve(), { timeout: 140 });
+    } else {
+      setTimeout(resolve, 35);
+    }
+  });
 }
 
 function paintAlphaToCanvas(canvas, alphaPixels, width, height, darkSurface) {
@@ -259,32 +299,63 @@ function clearRenderView(message) {
   els.bitPlanesWrap.hidden = true;
 }
 
-function renderFontList() {
-  els.fontCount.textContent = String(state.fonts.length);
-  els.clearFontsBtn.hidden = state.fonts.length === 0;
-  els.fontList.innerHTML = '';
+function updateLibraryHeader() {
+  const summary = computePreloadSummary(state.fonts);
+  els.fontCount.textContent = String(summary.total);
 
-  if (state.fonts.length === 0) {
-    const empty = document.createElement('li');
-    empty.className = 'font-empty';
-    empty.id = 'fontEmptyState';
-    empty.textContent =
-      'Drop one or more font files above to inspect SFNT metadata, switch between typefaces, and compare FreeType-Go WASM output against the browser engine byte by byte.';
-    els.fontList.appendChild(empty);
-    return;
+  if (summary.isPreloading) {
+    els.libraryTitlePrefix.textContent = '';
+    els.libraryTitleSuffix.textContent = ` fonts (preloading ${summary.builtInLoaded}/${summary.builtInTotal}...)`;
+    els.preloadBarWrap.hidden = false;
+    els.preloadBarFill.style.width = `${summary.progressPct}%`;
+  } else {
+    els.libraryTitlePrefix.textContent = 'Loaded Fonts (';
+    els.libraryTitleSuffix.textContent = ')';
+    els.preloadBarWrap.hidden = true;
+    els.preloadBarFill.style.width = '100%';
   }
 
-  for (const font of state.fonts) {
-    const li = document.createElement('li');
-    li.className = 'font-item';
-    li.dataset.fontId = font.id;
-    li.dataset.selected = font.id === state.selectedFontId ? 'true' : 'false';
+  els.libraryTitle.title = formatLibraryHeaderText(summary);
+  els.clearFontsBtn.hidden = summary.total === 0;
+  const manifestCount = state.manifest && Array.isArray(state.manifest.fonts) ? state.manifest.fonts.length : 0;
+  els.reloadBuiltInBtn.hidden = !(manifestCount > 0 && summary.builtInTotal === 0);
+}
 
-    const selectBtn = document.createElement('button');
-    selectBtn.type = 'button';
-    selectBtn.className = 'font-select-btn';
+function populateFontItemContent(li, font) {
+  li.dataset.selected = font.id === state.selectedFontId ? 'true' : 'false';
+  li.dataset.loadStatus = font.loadStatus || 'loaded';
+  li.dataset.builtIn = font.builtIn ? 'true' : 'false';
 
-    const displayName = formatFontDisplayName(font.meta, font.fileName);
+  const displayName = getFontDisplayName(font);
+  const nameEl = li.querySelector('.font-name');
+  const badgesEl = li.querySelector('.font-badges');
+  const metaEl = li.querySelector('.font-meta');
+  const submetaEl = li.querySelector('.font-submeta');
+  const removeBtn = li.querySelector('.font-remove-btn');
+
+  if (nameEl) nameEl.textContent = displayName;
+  if (removeBtn) removeBtn.setAttribute('aria-label', `Remove ${displayName}`);
+
+  if (badgesEl) {
+    badgesEl.innerHTML = '';
+    if (font.loadStatus === 'loading') {
+      const loadingBadge = document.createElement('span');
+      loadingBadge.className = 'font-badge font-badge-loading';
+      loadingBadge.textContent = 'Loading';
+      badgesEl.appendChild(loadingBadge);
+    } else if (font.loadStatus === 'error') {
+      const errBadge = document.createElement('span');
+      errBadge.className = 'font-badge font-badge-error';
+      errBadge.textContent = 'Error';
+      badgesEl.appendChild(errBadge);
+    }
+    const originBadge = document.createElement('span');
+    originBadge.className = font.builtIn ? 'font-badge font-badge-builtin' : 'font-badge font-badge-custom';
+    originBadge.textContent = font.builtIn ? 'Built-in' : 'Custom';
+    badgesEl.appendChild(originBadge);
+  }
+
+  if (font.loadStatus === 'loaded' && font.meta) {
     const features = extractFeatureTags(font.meta);
     const primaryMeta = [
       font.meta.container,
@@ -294,7 +365,10 @@ function renderFontList() {
     ].join(' · ');
 
     const subParts = [];
-    if (font.fileName && font.fileName !== displayName) {
+    if (font.builtIn) {
+      subParts.push(getCategoryLabel(font.category));
+      if (font.license) subParts.push(font.license);
+    } else if (font.fileName && font.fileName !== displayName) {
       subParts.push(font.fileName);
     }
     if (features.length > 0) {
@@ -302,31 +376,94 @@ function renderFontList() {
     }
     subParts.push(font.nativeReady ? 'Native OK' : 'WASM only');
 
+    if (metaEl) metaEl.textContent = primaryMeta;
+    if (submetaEl) submetaEl.textContent = subParts.join(' · ');
+  } else if (font.loadStatus === 'error') {
+    if (metaEl) {
+      metaEl.textContent = [font.format || 'Font', formatBytes(font.byteLength || 0), 'Load failed'].join(' · ');
+    }
+    if (submetaEl) {
+      submetaEl.textContent = font.loadError || 'Click to retry loading';
+    }
+  } else {
+    const statusLabel = font.loadStatus === 'loading' ? 'Loading into WASM...' : 'Queued · click to load';
+    if (metaEl) {
+      metaEl.textContent = [font.format || 'WOFF2', formatBytes(font.byteLength || 0), statusLabel].join(' · ');
+    }
+    const subParts = [getCategoryLabel(font.category)];
+    if (font.license) subParts.push(font.license);
+    if (submetaEl) submetaEl.textContent = subParts.join(' · ');
+  }
+}
+
+function updateFontItemDOM(font) {
+  if (!font) return;
+  const li = els.fontList.querySelector(`li[data-font-id="${CSS.escape(font.id)}"]`);
+  if (li) {
+    populateFontItemContent(li, font);
+  }
+}
+
+function syncSelectedStatesInDOM() {
+  const items = els.fontList.querySelectorAll('li.font-item');
+  for (const li of items) {
+    li.dataset.selected = li.dataset.fontId === state.selectedFontId ? 'true' : 'false';
+  }
+}
+
+function renderFontList() {
+  updateLibraryHeader();
+  els.fontList.innerHTML = '';
+
+  if (state.fonts.length === 0) {
+    const empty = document.createElement('li');
+    empty.className = 'font-empty';
+    empty.id = 'fontEmptyState';
+    empty.textContent =
+      'Drop one or more font files above, or click "Load 30 built-in" to browse the bundled open-source font catalog.';
+    els.fontList.appendChild(empty);
+    return;
+  }
+
+  const visibleFonts = filterFontEntries(state.fonts, {
+    category: state.categoryFilter,
+    query: state.searchQuery,
+  });
+
+  if (visibleFonts.length === 0) {
+    const empty = document.createElement('li');
+    empty.className = 'font-empty';
+    empty.id = 'fontEmptyState';
+    empty.textContent = `No fonts match "${state.searchQuery || getCategoryLabel(state.categoryFilter)}". Try another search or switch back to All.`;
+    els.fontList.appendChild(empty);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const font of visibleFonts) {
+    const li = document.createElement('li');
+    li.className = 'font-item';
+    li.dataset.fontId = font.id;
+
+    const selectBtn = document.createElement('button');
+    selectBtn.type = 'button';
+    selectBtn.className = 'font-select-btn';
     selectBtn.innerHTML = `
       <div class="font-name-row">
         <span class="font-name"></span>
+        <span class="font-badges"></span>
       </div>
       <div class="font-meta mono tabular"></div>
       <div class="font-submeta mono"></div>
     `;
-    selectBtn.querySelector('.font-name').textContent = displayName;
-    selectBtn.querySelector('.font-meta').textContent = primaryMeta;
-    selectBtn.querySelector('.font-submeta').textContent = subParts.join(' · ');
-
     selectBtn.addEventListener('click', () => {
-      if (state.selectedFontId !== font.id) {
-        state.selectedFontId = font.id;
-        syncSpecimenForFont(font);
-        renderFontList();
-        renderActiveSpecimen();
-      }
+      selectFont(font);
     });
 
     const removeBtn = document.createElement('button');
     removeBtn.type = 'button';
     removeBtn.className = 'font-remove-btn';
     removeBtn.textContent = '×';
-    removeBtn.setAttribute('aria-label', `Remove ${displayName}`);
     removeBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       removeFont(font.id);
@@ -334,7 +471,252 @@ function renderFontList() {
 
     li.appendChild(selectBtn);
     li.appendChild(removeBtn);
-    els.fontList.appendChild(li);
+    populateFontItemContent(li, font);
+    frag.appendChild(li);
+  }
+  els.fontList.appendChild(frag);
+}
+
+async function loadFontBytesIntoEngines(id, fontBytes) {
+  const meta = globalThis.loadFont(id, fontBytes, 0);
+  if (typeof meta === 'string') {
+    throw new Error(meta);
+  }
+
+  const familyToken = `FTGoRef_${id}`;
+  let fontFace = null;
+  let nativeReady = false;
+  let nativeError = '';
+
+  if (typeof FontFace !== 'undefined' && document.fonts) {
+    try {
+      fontFace = new FontFace(familyToken, fontBytes.slice().buffer);
+      await fontFace.load();
+      document.fonts.add(fontFace);
+      nativeReady = true;
+    } catch (err) {
+      nativeError = err && err.message ? err.message : 'Browser FontFace could not load this container';
+    }
+  } else {
+    nativeError = 'Browser FontFace API unavailable';
+  }
+
+  return { meta, fontFace, familyToken, nativeReady, nativeError };
+}
+
+function disposeFontResources(font) {
+  if (!font) return;
+  if (font.loadStatus === 'loaded' && typeof globalThis.unloadFont === 'function') {
+    globalThis.unloadFont(font.id);
+  }
+  if (font.fontFace && document.fonts) {
+    try {
+      document.fonts.delete(font.fontFace);
+    } catch {
+      // ignore FontFace cleanup errors
+    }
+  }
+}
+
+async function ensureFontLoaded(font) {
+  if (!font) return false;
+  if (font.loadStatus === 'loaded') return true;
+  if (font.loadPromise) return font.loadPromise;
+  if (!font.url || !state.wasmReady || typeof globalThis.loadFont !== 'function') {
+    return false;
+  }
+
+  font.loadStatus = 'loading';
+  font.loadError = '';
+  updateFontItemDOM(font);
+  updateLibraryHeader();
+
+  const promise = (async () => {
+    try {
+      const resp = await fetch(font.url);
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status} loading ${font.fileName}`);
+      }
+      const arrayBuffer = await resp.arrayBuffer();
+      const fontBytes = new Uint8Array(arrayBuffer);
+
+      // Font may have been removed/cleared while fetching.
+      if (!state.fonts.some((f) => f.id === font.id)) {
+        return false;
+      }
+
+      const loaded = await loadFontBytesIntoEngines(font.id, fontBytes);
+
+      // Re-check after awaiting browser FontFace load.
+      if (!state.fonts.some((f) => f.id === font.id)) {
+        if (typeof globalThis.unloadFont === 'function') {
+          globalThis.unloadFont(font.id);
+        }
+        if (loaded.fontFace && document.fonts) {
+          try {
+            document.fonts.delete(loaded.fontFace);
+          } catch {
+            // ignore
+          }
+        }
+        return false;
+      }
+
+      font.meta = loaded.meta;
+      font.fontFace = loaded.fontFace;
+      font.familyToken = loaded.familyToken;
+      font.nativeReady = loaded.nativeReady;
+      font.nativeError = loaded.nativeError;
+      font.byteLength = loaded.meta.byteLength || fontBytes.byteLength;
+      font.loadStatus = 'loaded';
+      font.loadError = '';
+      updateFontItemDOM(font);
+      updateLibraryHeader();
+      return true;
+    } catch (err) {
+      font.loadStatus = 'error';
+      font.loadError = err && err.message ? err.message : String(err);
+      updateFontItemDOM(font);
+      updateLibraryHeader();
+      return false;
+    } finally {
+      font.loadPromise = null;
+    }
+  })();
+
+  font.loadPromise = promise;
+  return promise;
+}
+
+async function selectFont(font) {
+  if (!font) return;
+  const alreadySelected = state.selectedFontId === font.id;
+  if (alreadySelected && font.loadStatus === 'loaded') {
+    return;
+  }
+
+  state.selectedFontId = font.id;
+  syncSelectedStatesInDOM();
+
+  if (font.loadStatus !== 'loaded') {
+    const displayName = getFontDisplayName(font);
+    setStatus(`Loading ${displayName}...`);
+    if (!state.lastRender) {
+      els.wasmPlaceholder.textContent = `Loading ${displayName}...`;
+      els.wasmMeta.textContent = 'Loading font...';
+    }
+    const ok = await ensureFontLoaded(font);
+    if (state.selectedFontId !== font.id) {
+      return;
+    }
+    if (!ok) {
+      setStatus(`Failed to load ${displayName}: ${font.loadError || 'unknown error'}`, true);
+      return;
+    }
+  }
+
+  syncSpecimenForFont(font);
+  renderActiveSpecimen();
+}
+
+async function startBackgroundPreload(generation) {
+  // Progressive background preloading with main-thread yields so clicks and
+  // scrolling stay responsive; clicking any pending font jumps the queue.
+  while (generation === state.preloadGeneration && state.wasmReady) {
+    const nextPending = state.fonts.find((f) => f.builtIn && f.loadStatus === 'pending');
+    if (!nextPending) {
+      break;
+    }
+    await yieldForBackground();
+    if (generation !== state.preloadGeneration || !state.wasmReady) {
+      break;
+    }
+    if (nextPending.loadStatus === 'pending') {
+      await ensureFontLoaded(nextPending);
+    }
+  }
+  if (generation === state.preloadGeneration) {
+    updateLibraryHeader();
+  }
+}
+
+async function populateBuiltInCatalog(manifest) {
+  if (!manifest || !Array.isArray(manifest.fonts) || manifest.fonts.length === 0) {
+    return;
+  }
+
+  const generation = ++state.preloadGeneration;
+  const existingIds = new Set(state.fonts.map((f) => f.id));
+
+  for (const item of manifest.fonts) {
+    const id = `builtin_${item.id}`;
+    if (existingIds.has(id)) continue;
+    state.fonts.push({
+      id,
+      manifestId: item.id,
+      name: item.name,
+      fileName: item.file,
+      url: `fonts/${item.file}`,
+      category: normalizeFontCategory(item.category),
+      format: item.format || 'WOFF2',
+      byteLength: item.byteLength || 0,
+      license: item.license || '',
+      defaultPreset: item.defaultPreset || 'pangram',
+      builtIn: true,
+      loadStatus: 'pending',
+      loadError: '',
+      loadPromise: null,
+      meta: null,
+      fontFace: null,
+      familyToken: `FTGoRef_${id}`,
+      nativeReady: false,
+      nativeError: '',
+    });
+  }
+
+  const defaultManifestId = pickDefaultFontId(manifest);
+  const defaultEntry =
+    state.fonts.find((f) => f.manifestId === defaultManifestId) ||
+    state.fonts.find((f) => f.builtIn) ||
+    null;
+
+  if (!state.selectedFontId && defaultEntry) {
+    state.selectedFontId = defaultEntry.id;
+  }
+
+  renderFontList();
+
+  if (defaultEntry && state.selectedFontId === defaultEntry.id) {
+    setStatus(`Loading ${defaultEntry.name}...`);
+    const ok = await ensureFontLoaded(defaultEntry);
+    if (generation === state.preloadGeneration && state.selectedFontId === defaultEntry.id) {
+      if (ok) {
+        syncSpecimenForFont(defaultEntry);
+        renderActiveSpecimen();
+      } else {
+        setStatus(`Failed to load ${defaultEntry.name}: ${defaultEntry.loadError}`, true);
+      }
+    }
+  }
+
+  if (generation === state.preloadGeneration) {
+    startBackgroundPreload(generation);
+  }
+}
+
+async function loadBuiltInManifest() {
+  try {
+    setStatus('Loading bundled font catalog...');
+    const resp = await fetch(MANIFEST_URL);
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    const manifest = await resp.json();
+    state.manifest = manifest;
+    await populateBuiltInCatalog(manifest);
+  } catch (err) {
+    renderFontList();
+    setStatus(`WASM Ready (built-in catalog unavailable: ${err && err.message ? err.message : String(err)})`);
   }
 }
 
@@ -342,40 +724,28 @@ function removeFont(fontId) {
   const idx = state.fonts.findIndex((f) => f.id === fontId);
   if (idx === -1) return;
   const [removed] = state.fonts.splice(idx, 1);
-  if (typeof globalThis.unloadFont === 'function') {
-    globalThis.unloadFont(removed.id);
-  }
-  if (removed.fontFace && document.fonts) {
-    try {
-      document.fonts.delete(removed.fontFace);
-    } catch {
-      // ignore FontFace cleanup errors
-    }
-  }
+  disposeFontResources(removed);
+
   if (state.selectedFontId === fontId) {
-    state.selectedFontId = state.fonts.length > 0 ? state.fonts[Math.max(0, idx - 1)].id : null;
+    const nextFont = state.fonts.length > 0 ? state.fonts[Math.max(0, idx - 1)] : null;
+    state.selectedFontId = nextFont ? nextFont.id : null;
+    renderFontList();
+    if (nextFont) {
+      selectFont(nextFont);
+    } else {
+      clearRenderView();
+      setStatus('WASM Ready');
+    }
+    return;
   }
+
   renderFontList();
-  if (state.selectedFontId) {
-    renderActiveSpecimen();
-  } else {
-    clearRenderView();
-    setStatus('WASM Ready');
-  }
 }
 
 function clearAllFonts() {
+  state.preloadGeneration++;
   for (const font of state.fonts) {
-    if (typeof globalThis.unloadFont === 'function') {
-      globalThis.unloadFont(font.id);
-    }
-    if (font.fontFace && document.fonts) {
-      try {
-        document.fonts.delete(font.fontFace);
-      } catch {
-        // ignore
-      }
-    }
+    disposeFontResources(font);
   }
   state.fonts = [];
   state.selectedFontId = null;
@@ -395,7 +765,8 @@ async function addFontFiles(fileList) {
 
   let loadedCount = 0;
   let lastError = '';
-  let lastLoadedId = null;
+  let lastLoadedFont = null;
+  const newlyAdded = [];
 
   for (const file of files) {
     if (!isSupportedFontFile(file.name)) {
@@ -407,51 +778,46 @@ async function addFontFiles(fileList) {
       const arrayBuffer = await file.arrayBuffer();
       const fontBytes = new Uint8Array(arrayBuffer);
       const id = `font_${state.nextId++}`;
-      const meta = globalThis.loadFont(id, fontBytes, 0);
-      if (typeof meta === 'string') {
-        lastError = `${file.name}: ${meta}`;
-        continue;
-      }
-
-      // Register the exact same bytes with the Browser Native FontFace API for comparison
-      const familyToken = `FTGoRef_${id}`;
-      let fontFace = null;
-      let nativeReady = false;
-      let nativeError = '';
-      if (typeof FontFace !== 'undefined' && document.fonts) {
-        try {
-          fontFace = new FontFace(familyToken, fontBytes.slice().buffer);
-          await fontFace.load();
-          document.fonts.add(fontFace);
-          nativeReady = true;
-        } catch (err) {
-          nativeError = err && err.message ? err.message : 'Browser FontFace could not load this container';
-        }
-      } else {
-        nativeError = 'Browser FontFace API unavailable';
-      }
-
-      state.fonts.push({
+      const loaded = await loadFontBytesIntoEngines(id, fontBytes);
+      const entry = {
         id,
+        manifestId: null,
+        name: formatFontDisplayName(loaded.meta, file.name),
         fileName: file.name,
-        meta,
-        fontFace,
-        familyToken,
-        nativeReady,
-        nativeError,
-      });
+        url: null,
+        category: 'custom',
+        format: loaded.meta.container,
+        byteLength: loaded.meta.byteLength || fontBytes.byteLength,
+        license: '',
+        defaultPreset: loaded.meta.isIconFont ? 'fontGlyphs' : 'pangram',
+        builtIn: false,
+        loadStatus: 'loaded',
+        loadError: '',
+        loadPromise: null,
+        meta: loaded.meta,
+        fontFace: loaded.fontFace,
+        familyToken: loaded.familyToken,
+        nativeReady: loaded.nativeReady,
+        nativeError: loaded.nativeError,
+      };
+      newlyAdded.push(entry);
       loadedCount++;
-      lastLoadedId = id;
+      lastLoadedFont = entry;
     } catch (err) {
       lastError = `${file.name}: ${err && err.message ? err.message : String(err)}`;
     }
   }
 
   if (loadedCount > 0) {
-    if (!state.selectedFontId || files.length === 1) {
-      state.selectedFontId = lastLoadedId;
+    // Prepend user-dropped custom fonts so they appear immediately at the top of the sidebar.
+    state.fonts = [...newlyAdded, ...state.fonts];
+    if (state.categoryFilter !== 'all' || state.searchQuery) {
+      setCategoryFilter('all', false);
+      state.searchQuery = '';
+      els.fontSearch.value = '';
     }
-    syncSpecimenForFont(getSelectedFont());
+    state.selectedFontId = lastLoadedFont.id;
+    syncSpecimenForFont(lastLoadedFont);
     renderFontList();
     renderActiveSpecimen();
     if (lastError) {
@@ -471,6 +837,11 @@ function renderActiveSpecimen() {
   const font = getSelectedFont();
   if (!font) {
     setStatus('Select or drop a font file first!', true);
+    return;
+  }
+
+  if (font.loadStatus !== 'loaded') {
+    selectFont(font);
     return;
   }
 
@@ -535,9 +906,10 @@ function renderActiveSpecimen() {
       refPixels = ref.alpha;
       paintAlphaToCanvas(els.nativeCanvas, refPixels, result.width, result.height, darkSurface);
       els.nativePlaceholder.hidden = true;
-      const nativeLabel = result.missingGlyphs > 0
-        ? `Canvas2D · fallback for ${result.missingGlyphs} missing`
-        : 'Canvas2D';
+      const nativeLabel =
+        result.missingGlyphs > 0
+          ? `Canvas2D · fallback for ${result.missingGlyphs} missing`
+          : 'Canvas2D';
       els.nativeMeta.textContent = `${result.width}×${result.height}px · ${nativeLabel} · ${ref.elapsedMs.toFixed(2)} ms`;
 
       diffStats = computeByteBitDiff(result.pixels, refPixels, result.width, result.height);
@@ -581,7 +953,7 @@ function renderActiveSpecimen() {
     };
   }
 
-  const displayName = formatFontDisplayName(font.meta, font.fileName);
+  const displayName = getFontDisplayName(font);
   if (diffStats) {
     setStatus(
       `${displayName} · ${result.width}×${result.height}px · ${diffStats.exactMatchPct.toFixed(2)}% byte match · ${diffStats.bitDiffPct.toFixed(2)}% bit XOR`
@@ -645,6 +1017,17 @@ function setDiffMode(mode) {
   paintDiffCanvas();
 }
 
+function setCategoryFilter(category, rerender = true) {
+  const normalized = normalizeFontCategory(category);
+  state.categoryFilter = normalized;
+  for (const btn of els.categoryPillBtns) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.category === normalized));
+  }
+  if (rerender) {
+    renderFontList();
+  }
+}
+
 // Debounced re-render on interactive edits
 let renderTimer = null;
 function scheduleRender() {
@@ -662,6 +1045,13 @@ els.modeSingleBtn.addEventListener('click', () => setViewMode('single'));
 els.surfaceLightBtn.addEventListener('click', () => setSurface('light'));
 els.surfaceDarkBtn.addEventListener('click', () => setSurface('dark'));
 els.clearFontsBtn.addEventListener('click', clearAllFonts);
+els.reloadBuiltInBtn.addEventListener('click', () => {
+  if (state.manifest) {
+    populateBuiltInCatalog(state.manifest);
+  } else {
+    loadBuiltInManifest();
+  }
+});
 els.renderBtn.addEventListener('click', renderActiveSpecimen);
 
 for (const btn of els.diffModeBtns) {
@@ -670,6 +1060,14 @@ for (const btn of els.diffModeBtns) {
 for (const btn of els.renderProfileBtns) {
   btn.addEventListener('click', () => setRenderProfile(btn.dataset.renderProfile));
 }
+for (const btn of els.categoryPillBtns) {
+  btn.addEventListener('click', () => setCategoryFilter(btn.dataset.category));
+}
+
+els.fontSearch.addEventListener('input', () => {
+  state.searchQuery = els.fontSearch.value;
+  renderFontList();
+});
 
 function setActivePresetButton(key) {
   for (const b of els.presetBtns) {
@@ -680,6 +1078,7 @@ function setActivePresetButton(key) {
 function applyPreset(key) {
   const preset = SAMPLE_PRESETS[key];
   if (!preset) return false;
+  state.activePreset = key;
   setActivePresetButton(key);
   els.textInput.value = preset.text;
   els.sizeInput.value = String(preset.size);
@@ -692,6 +1091,7 @@ function applyPreset(key) {
 
 function applyFontGlyphsPreset(font, isAuto = false) {
   if (!font || !font.meta || !font.meta.sampleGlyphs) return false;
+  state.activePreset = 'fontGlyphs';
   setActivePresetButton('fontGlyphs');
   els.textInput.value = font.meta.sampleGlyphs;
   els.sizeInput.value = '34';
@@ -704,10 +1104,16 @@ function applyFontGlyphsPreset(font, isAuto = false) {
 
 function syncSpecimenForFont(font) {
   if (!font || !font.meta || state.userEditedText) return;
-  if (font.meta.isIconFont && font.meta.sampleGlyphs) {
+  const prefersGlyphPreset = Boolean(
+    (font.meta.isIconFont || font.defaultPreset === 'fontGlyphs') && font.meta.sampleGlyphs
+  );
+  if (prefersGlyphPreset) {
+    if (!state.autoSwitchedIconPreset) {
+      state.presetBeforeAutoIcon = state.activePreset !== 'fontGlyphs' ? state.activePreset : 'pangram';
+    }
     applyFontGlyphsPreset(font, true);
-  } else if (state.autoSwitchedIconPreset && !font.meta.isIconFont) {
-    applyPreset('pangram');
+  } else if (state.autoSwitchedIconPreset) {
+    applyPreset(state.presetBeforeAutoIcon || 'pangram');
   }
 }
 
@@ -718,6 +1124,10 @@ for (const btn of els.presetBtns) {
       const font = getSelectedFont();
       if (!font) {
         setStatus('Select or drop a font file first!', true);
+        return;
+      }
+      if (font.loadStatus !== 'loaded') {
+        selectFont(font);
         return;
       }
       if (!applyFontGlyphsPreset(font, false)) {
@@ -805,6 +1215,7 @@ const wasmFetch = fetch(wasmUrl, { cache: 'no-store' });
     state.wasmReady = true;
     setStatus('WASM Ready');
     console.log('WASM Ready');
+    loadBuiltInManifest();
   })
   .catch((err) => {
     setStatus('Failed to initialize WASM: ' + err.message, true);

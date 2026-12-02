@@ -33,6 +33,7 @@ jobs:
           rm -rf _site
           mkdir -p _site
           cp wasm/index.html wasm/styles.css wasm/app.mjs wasm/diff_engine.mjs _site/
+          cp -R wasm/fonts _site/fonts
 
           GOROOT="$(go env GOROOT)"
           if [ -f "$GOROOT/lib/wasm/wasm_exec.js" ]; then

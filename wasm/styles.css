@@ -155,18 +155,22 @@ html, body {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  position: sticky;
+  top: 52px;
+  height: calc(100vh - 52px);
 }
 
 .dropzone-wrap {
-  padding: 16px;
+  padding: 12px 14px;
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .dropzone {
   position: relative;
   border: 1.5px dashed var(--border-strong);
   border-radius: 8px;
-  padding: 18px 14px;
+  padding: 12px 12px;
   text-align: center;
   background: var(--bg-app);
   cursor: pointer;
@@ -207,20 +211,39 @@ html, body {
 }
 
 .library-header {
-  padding: 12px 16px 10px;
+  padding: 10px 14px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.library-header-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border-bottom: 1px solid var(--border);
+  gap: 8px;
+  min-width: 0;
 }
 
 .library-title {
   margin: 0;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.03em;
   color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.library-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .text-action {
@@ -228,13 +251,111 @@ html, body {
   background: transparent;
   padding: 2px 4px;
   font-family: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
+  font-weight: 500;
   color: var(--text-muted);
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .text-action:hover {
   color: var(--danger);
+}
+
+.text-action-accent {
+  color: var(--accent);
+}
+
+.text-action-accent:hover {
+  color: var(--accent-hover);
+}
+
+.preload-bar-wrap {
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.preload-bar-wrap[hidden] {
+  display: none;
+}
+
+.preload-bar-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width 180ms ease;
+}
+
+/* Sidebar Search & Category Filter Pills */
+.library-controls {
+  padding: 9px 14px 10px;
+  border-bottom: 1px solid var(--border);
+  background: #fafaf8;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.font-search-wrap {
+  position: relative;
+}
+
+.font-search-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+}
+
+.font-search-input::placeholder {
+  color: var(--text-muted);
+}
+
+.font-search-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.category-pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.category-pill {
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.category-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.category-pill[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--bg-active);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .font-list {
@@ -293,18 +414,66 @@ html, body {
 
 .font-name-row {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
 }
 
 .font-name {
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+}
+
+.font-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.font-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.font-badge-builtin {
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+}
+
+.font-badge-custom {
+  background: var(--bg-active);
+  color: var(--accent);
+  border: 1px solid rgba(29, 78, 216, 0.25);
+}
+
+.font-badge-loading {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fde68a;
+}
+
+.font-badge-error {
+  background: #fee2e2;
+  color: var(--danger);
+  border: 1px solid #fecaca;
+}
+
+.font-item[data-load-status="pending"] .font-name {
+  color: var(--text-secondary);
 }
 
 .font-meta {
@@ -723,9 +892,11 @@ html, body {
     grid-template-columns: minmax(0, 1fr);
   }
   .sidebar {
+    position: static;
+    height: auto;
     border-right: none;
     border-bottom: 1px solid var(--border);
-    max-height: 340px;
+    max-height: 420px;
   }
   .compare-grid {
     grid-template-columns: minmax(0, 1fr);

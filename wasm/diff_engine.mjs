@@ -122,6 +122,166 @@ export const SAMPLE_PRESETS = {
   },
 };
 
+export const FONT_CATEGORIES = [
+  { id: 'all', label: 'All' },
+  { id: 'sans', label: 'Sans' },
+  { id: 'serif', label: 'Serif' },
+  { id: 'mono', label: 'Mono' },
+  { id: 'nerd-icons', label: 'Nerd & Icons' },
+];
+
+const CATEGORY_LABELS = {
+  all: 'All',
+  sans: 'Sans',
+  serif: 'Serif',
+  mono: 'Mono',
+  'nerd-icons': 'Nerd & Icons',
+  custom: 'Custom',
+};
+
+export function normalizeFontCategory(category) {
+  if (typeof category !== 'string') return 'all';
+  const normalized = category.trim().toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(CATEGORY_LABELS, normalized)) {
+    return normalized;
+  }
+  return 'all';
+}
+
+export function getCategoryLabel(category) {
+  const key = normalizeFontCategory(category);
+  return CATEGORY_LABELS[key] || 'All';
+}
+
+/**
+ * Picks the featured default font ID from a manifest object.
+ *
+ * @param {{ defaultFontId?: string, fonts?: Array<{ id?: string }> } | null | undefined} manifest
+ * @returns {string | null}
+ */
+export function pickDefaultFontId(manifest) {
+  if (!manifest || !Array.isArray(manifest.fonts) || manifest.fonts.length === 0) {
+    return null;
+  }
+  if (
+    typeof manifest.defaultFontId === 'string' &&
+    manifest.fonts.some((f) => f && f.id === manifest.defaultFontId)
+  ) {
+    return manifest.defaultFontId;
+  }
+  const first = manifest.fonts.find((f) => f && typeof f.id === 'string' && f.id.length > 0);
+  return first ? first.id : null;
+}
+
+/**
+ * Filters sidebar font entries by category pill and search query.
+ *
+ * @param {Array<object>} entries
+ * @param {{ category?: string, query?: string }} [options]
+ * @returns {Array<object>}
+ */
+export function filterFontEntries(entries, options = {}) {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  const category = normalizeFontCategory(options.category);
+  const query = typeof options.query === 'string' ? options.query.trim().toLowerCase() : '';
+
+  return entries.filter((entry) => {
+    if (!entry) return false;
+    if (category !== 'all') {
+      if (category === 'custom') {
+        if (entry.builtIn) return false;
+      } else if (entry.category !== category) {
+        return false;
+      }
+    }
+    if (!query) return true;
+
+    const haystacks = [
+      entry.name,
+      entry.fileName,
+      entry.category,
+      getCategoryLabel(entry.category),
+      entry.license,
+      entry.format,
+      entry.meta && entry.meta.family,
+      entry.meta && entry.meta.fullName,
+    ];
+    return haystacks.some((val) => typeof val === 'string' && val.toLowerCase().includes(query));
+  });
+}
+
+/**
+ * Computes preload progress statistics across built-in and custom font entries.
+ *
+ * @param {Array<object>} entries
+ */
+export function computePreloadSummary(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  let builtInTotal = 0;
+  let builtInLoaded = 0;
+  let builtInLoading = 0;
+  let builtInPending = 0;
+  let builtInError = 0;
+  let customTotal = 0;
+  let loadedTotal = 0;
+
+  for (const entry of list) {
+    if (!entry) continue;
+    const status = entry.loadStatus || 'loaded';
+    if (entry.builtIn) {
+      builtInTotal++;
+      if (status === 'loaded') {
+        builtInLoaded++;
+        loadedTotal++;
+      } else if (status === 'loading') {
+        builtInLoading++;
+      } else if (status === 'error') {
+        builtInError++;
+      } else {
+        builtInPending++;
+      }
+    } else {
+      customTotal++;
+      if (status === 'loaded') {
+        loadedTotal++;
+      }
+    }
+  }
+
+  const remaining = builtInPending + builtInLoading;
+  const isPreloading = builtInTotal > 0 && remaining > 0;
+  const progressPct = builtInTotal > 0 ? Math.round(((builtInLoaded + builtInError) / builtInTotal) * 100) : 100;
+
+  return {
+    total: list.length,
+    builtInTotal,
+    builtInLoaded,
+    builtInLoading,
+    builtInPending,
+    builtInError,
+    customTotal,
+    loadedTotal,
+    isPreloading,
+    progressPct,
+  };
+}
+
+/**
+ * Formats the sidebar library header label based on preload state.
+ *
+ * @param {ReturnType<typeof computePreloadSummary>} summary
+ * @returns {string}
+ */
+export function formatLibraryHeaderText(summary) {
+  if (!summary || summary.total === 0) {
+    return 'Loaded Fonts (0)';
+  }
+  if (summary.isPreloading) {
+    return `${summary.total} fonts (preloading ${summary.builtInLoaded}/${summary.builtInTotal}...)`;
+  }
+  return `Loaded Fonts (${summary.total})`;
+}
+
 /**
  * Computes byte-level and bit-level XOR diff statistics between two 8-bit
  * alpha coverage buffers of identical dimensions (width * height).

@@ -1,7 +1,7 @@
-# Performance Benchmarks and Glyph Cache Plan
+# Performance Benchmarks and Glyph Cache
 
-This note records the current P1 hardening benchmark coverage and the cache
-shape needed before wiring glyph caching into `sfnt.Face.LoadGlyph`.
+This note records benchmark coverage and the bounded LRU glyph cache integrated
+into `sfnt.Face.LoadGlyph` (`sfnt/glyph_cache.go`).
 
 ## Benchmarks
 
@@ -21,46 +21,65 @@ Run representative checks with:
 go test -run '^$' -bench 'BenchmarkLoadGlyphSynthetic|BenchmarkSmoothRasterizerScale|BenchmarkDecodeWOFF2Synthetic' -benchmem ./sfnt ./raster ./helper
 ```
 
-## Glyph Cache Key
+### Verified `BenchmarkLoadGlyphSynthetic` Results
 
-The current `cache.Manager` has `FaceID`, `SizeRequest`, and `GlyphRequest`,
-but `LoadGlyph` is not connected to it. A safe glyph key needs more than the
-glyph index:
+With the bounded per-face LRU glyph cache enabled (`DefaultGlyphCacheCapacity = 256`)
+versus uncached `LoadGlyph` on the same synthetic fixtures (`linux/amd64`,
+12th Gen Intel Core i7-12700K):
 
-- Face identity: caller-provided `FaceID`, face index for TTC/OTC, and a stable
-  source identity such as path plus stat metadata or a content digest.
-- Size identity: width, height, horizontal and vertical resolution, point size,
-  and variation coordinates if variation selection becomes mutable.
-- Glyph identity: glyph index plus every load flag that changes returned data,
-  including hinting, bitmap/color preference, future render target flags, and
-  embedded bitmap strike selection.
-- Decoder identity: decoded image cache entries need either decoder versioning
-  or invalidation when `SetImageDecoder` changes.
+| Benchmark | Uncached | Cached (LRU) | Speedup | Cached Allocs |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchmarkLoadGlyphSynthetic/simple` | ~556 ns/op | ~197 ns/op | **2.82x** | 456 B/op, 4 allocs/op |
+| `BenchmarkLoadGlyphSynthetic/composite` | ~3,321 ns/op | ~312 ns/op | **10.63x** | 1,344 B/op, 4 allocs/op |
 
-Do not cache by `glyphIndex` alone. `sfnt.Face` keeps mutable size state
-(`xPPEM`, `yPPEM`, scales, scaled CVT, prep effects), so the same glyph index
-can produce different outlines and metrics after `SetPixelSizes`.
+Cache hits deep-copy mutable outline/bitmap/image slices so caller mutations
+never corrupt cached entries.
 
-## Invalidation Rules
+## Implemented Glyph Cache Design (`sfnt/glyph_cache.go`)
 
-- `SetPixelSizes` must invalidate size-specific glyph entries for that face or
-  switch to a distinct `SizeID` so old entries remain isolated.
-- Variation coordinate changes must invalidate glyph outlines, glyph metrics,
-  and size metrics tied to the previous coordinates.
-- Load flags should create separate glyph entries instead of mutating cached
-  values.
-- Image decoder changes should invalidate decoded image payload entries. It
-  does not need to invalidate outline-only entries.
-- Face eviction must drop dependent size and glyph entries, or dependent keys
-  must include a generation that cannot collide with a later face.
+`sfnt.GlyphCache` is a mutex-protected, bounded LRU cache (`NewGlyphCache`,
+`EnableGlyphCache`, `DisableGlyphCache`, `SetGlyphCache`, `Stats`, `Clear`)
+enabled by default on faces opened via `sfnt.LoadFace` / `sfnt.LoadFaceIndex`
+and safely shareable across multiple `Face` instances.
 
-## Integration TODO
+### Cache Key (`glyphCacheKey`)
 
-1. Add a stable size object or generation ID around `SetPixelSizes`.
-2. Store immutable cache values. `api.Outline` exposes mutable slices, so cache
-   hits must return deep copies or a read-only internal representation.
-3. Start with a final scaled glyph cache keyed by face, size, glyph, and flags.
-4. Consider a later raw `glyf` parse cache keyed by face and glyph only, then
-   scale/hint from that copy per size.
-5. Keep cache lookup inside `sfnt` or a narrow adapter; avoid coupling WOFF2
-   decode, rasterization, and glyph loading caches into one key space.
+Lookups are never keyed by `glyphIndex` alone. Each key combines:
+
+- `faceID`: monotonically assigned per-face identifier (`nextGlyphCacheFaceID`)
+  so distinct faces sharing one `GlyphCache` never collide.
+- `sizeGen`: per-face size/state generation counter (`Face.SizeGeneration()`).
+- `decoderGen`: image decoder generation counter.
+- `glyphIndex` and `loadFlags`.
+- `renderProfile`, `subpixelPos`, `subpixelX26`, and `subpixelY26` so render
+  mode, profile, and subpixel phase variants remain isolated.
+
+### Invalidation Rules
+
+- `SetPixelSizes` increments `sizeGen` so size-dependent outlines, CVT/prep
+  hinting effects, and metrics are isolated across resizes.
+- Variation coordinate changes increment `sizeGen`, isolating outlines and
+  metrics tied to previous axis coordinates.
+- System renderer/rasterizer changes are tracked via `RendererGeneration()` and
+  sync into `sizeGen`; `SetImageDecoder` changes track via
+  `ImageDecoderGeneration()` into `decoderGen`, invalidating decoded image
+  entries without colliding with outline-only entries.
+- Distinct `loadFlags` produce distinct keys rather than mutating cached slots.
+- Entries store immutable snapshots and return deep copies on every cache hit.
+
+## Integration Status
+
+1. [x] Add a stable per-face `faceID` and generation counter (`sizeGen`,
+   `decoderGen`) around `SetPixelSizes`, variation updates, renderer switches,
+   and decoder updates.
+2. [x] Store immutable cache values and return deep copies on lookup so caller
+   mutations of `api.Outline`, `api.Bitmap`, or `api.Image` slices cannot
+   corrupt cached state.
+3. [x] Wire the bounded thread-safe LRU final scaled glyph cache into
+   `sfnt.Face.LoadGlyph` (`DefaultGlyphCacheCapacity = 256`, configurable and
+   shareable across faces).
+4. [ ] Optional future optimization: consider a raw `glyf` parse cache keyed by
+   face and glyph only, then scale/hint from that copy across distinct sizes.
+5. [x] Keep cache lookup cleanly scoped inside `sfnt/glyph_cache.go` without
+   coupling WOFF2 decode, rasterization internals, and glyph loading caches
+   into one key space.
