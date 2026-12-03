@@ -224,6 +224,61 @@ func (lt *LookupTable) getSubtableOffsets() []int {
 	return offs
 }
 
+func resolveExtensionLookup(data []byte, lookup *LookupTable, disallowedType uint16) (*LookupTable, bool) {
+	if lookup == nil {
+		return nil, false
+	}
+	var resolvedType uint16
+	var resolvedOffsets []int
+	var resolvedOffsets16 []uint16
+	allFit16 := true
+
+	for _, off := range lookup.getSubtableOffsets() {
+		if !hasBytesAt(data, off, 8) {
+			continue
+		}
+		d := data[off:]
+		format := binary.BigEndian.Uint16(d[0:2])
+		if format != 1 {
+			continue
+		}
+		lookupType := binary.BigEndian.Uint16(d[2:4])
+		if lookupType == 0 || lookupType == disallowedType {
+			continue
+		}
+		if resolvedType == 0 {
+			resolvedType = lookupType
+		} else if lookupType != resolvedType {
+			continue
+		}
+		extensionOffset := binary.BigEndian.Uint32(d[4:8])
+		subtableOffset, ok := resolveOffset32(off, extensionOffset)
+		if !ok || !hasBytesAt(data, subtableOffset, 2) {
+			continue
+		}
+		resolvedOffsets = append(resolvedOffsets, subtableOffset)
+		if subtableOffset <= 0xffff {
+			resolvedOffsets16 = append(resolvedOffsets16, uint16(subtableOffset))
+		} else {
+			allFit16 = false
+		}
+	}
+
+	if resolvedType == 0 || len(resolvedOffsets) == 0 {
+		return nil, false
+	}
+	lt := &LookupTable{
+		Type:             resolvedType,
+		Flag:             lookup.Flag,
+		subtableOffsets:  resolvedOffsets,
+		MarkFilteringSet: lookup.MarkFilteringSet,
+	}
+	if allFit16 {
+		lt.SubtableOffsets = resolvedOffsets16
+	}
+	return lt, true
+}
+
 func parseExtensionLookup(data []byte, offset int, parentFlag uint16, parentMarkFilteringSet uint16, disallowedType uint16) (*LookupTable, bool) {
 	if !hasBytesAt(data, offset, 8) {
 		return nil, false
@@ -295,6 +350,13 @@ func (c *CoverageFormat2) GetIndex(glyphID int) int {
 
 type ClassDefTable interface {
 	GetClass(glyphID int) int
+}
+
+// zeroClassDef represents a NULL (offset 0) ClassDef table where every glyph has class 0.
+type zeroClassDef struct{}
+
+func (zeroClassDef) GetClass(int) int {
+	return 0
 }
 
 type ClassDefFormat1 struct {

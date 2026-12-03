@@ -23,19 +23,26 @@ func NewLightHinter() *LightHinter {
 // x-height, cap-height, ascender, descender) in 26.6 fixed-point pixels after
 // vertical scaling.
 type LightBlueZone struct {
-	Ref    int32 // flat reference Y in 26.6
-	Shoot  int32 // overshoot Y in 26.6
-	Fitted int32 // grid-snapped target Y in 26.6
-	IsTop  bool  // true for top zones (x-height, cap, ascender), false for bottom
+	Ref            int32 // flat reference Y in 26.6
+	Shoot          int32 // overshoot Y in 26.6
+	Fitted         int32 // grid-snapped target Y in 26.6 for flat edges (ref.fit)
+	ShootFitted    int32 // grid-snapped target Y in 26.6 for round edges (shoot.fit)
+	RefFU          int32 // optional unscaled flat reference Y in FUnits
+	ShootFU        int32 // optional unscaled overshoot Y in FUnits
+	HasShootFitted bool  // true when ShootFitted and active cutoff were precomputed directly from FUnits
+	IsTop          bool  // true for top zones (x-height, cap, ascender), false for bottom
+	IsXHeight      bool  // true for the Latin x-height adjustment zone
 }
 
 // LightFontMetrics provides optional font-level vertical metrics (blue zones and
 // x-height Y-scale adjustment) for FreeType FT_LOAD_TARGET_LIGHT parity.
 type LightFontMetrics struct {
-	BlueZones []LightBlueZone
-	StdHW26   int32
-	YScaleNum int32
-	YScaleDen int32
+	BlueZones  []LightBlueZone
+	StdHW26    int32
+	YScaleNum  int32
+	YScaleDen  int32
+	YScaleFix  int32 // optional 16.16 fixed-point adjusted y_scale (FUnits -> 26.6)
+	PreScaledY bool  // true when outline Y and BlueZones are already scaled at FreeType's adjusted y_scale
 }
 
 // HintWithMetrics applies Y-axis-only light hinting using optional font-level
@@ -54,17 +61,24 @@ func (h *LightHinter) HintWithMetrics(outline api.Outline, size int32, metrics *
 	}
 
 	var blueZones []LightBlueZone
+	var stdHW26, yScaleFix int32
 	if metrics != nil {
-		var scaleNum, scaleDen int32
-		blueZones, scaleNum, scaleDen = adjustLightMetricsForFreeType(metrics)
-		if scaleNum > 0 && scaleDen > 0 && scaleNum != scaleDen {
-			for i := range points {
-				points[i].Y = mulDivRound26(points[i].Y, scaleNum, scaleDen)
+		if metrics.PreScaledY {
+			blueZones = metrics.BlueZones
+			stdHW26 = metrics.StdHW26
+			yScaleFix = metrics.YScaleFix
+		} else {
+			var scaleNum, scaleDen int32
+			blueZones, stdHW26, scaleNum, scaleDen = adjustLightMetricsForFreeType(metrics)
+			if scaleNum > 0 && scaleDen > 0 && scaleNum != scaleDen {
+				for i := range points {
+					points[i].Y = mulDivRound26(points[i].Y, scaleNum, scaleDen)
+				}
 			}
 		}
 	}
 
-	return hintLightOutlineFreeType(points, tags, contours, size, blueZones)
+	return hintLightOutlineFreeType(points, tags, contours, size, blueZones, stdHW26, yScaleFix)
 }
 
 // HintWithStdHW applies Y-axis-only light hinting using an optional font-level
@@ -143,11 +157,10 @@ type snappedYEdge struct {
 	hasBand  bool
 }
 
+// round26Dot6 matches FreeType's FT_PIX_ROUND(v) = (v + 32) & ~63,
+// rounding half-pixel ties toward +infinity (e.g. -32 -> 0, -288 -> -256).
 func round26Dot6(v int32) int32 {
-	if v >= 0 {
-		return (v + 32) &^ 63
-	}
-	return -((-v + 32) &^ 63)
+	return (v + 32) &^ 63
 }
 
 func detectHorizontalFeatures(points []api.Vector, tags []byte, contours []int) []lightFeature {
@@ -645,30 +658,39 @@ func mulDivRound26(a, b, c int32) int32 {
 // FreeType's aflatin.c af_latin_metrics_scale_dim behavior: x-height scaling
 // uses the x-height overshoot (shoot) with the +40 pixel-rounding bias rather
 // than flat x-height with +48, and all blue zones are rescaled consistently.
-func adjustLightMetricsForFreeType(metrics *LightFontMetrics) ([]LightBlueZone, int32, int32) {
+func adjustLightMetricsForFreeType(metrics *LightFontMetrics) ([]LightBlueZone, int32, int32, int32) {
 	if metrics == nil {
-		return nil, 0, 0
+		return nil, 0, 0, 0
 	}
 	zones := make([]LightBlueZone, len(metrics.BlueZones))
 	copy(zones, metrics.BlueZones)
 
+	stdHW26 := metrics.StdHW26
 	scaleNum := metrics.YScaleNum
 	scaleDen := metrics.YScaleDen
 	if scaleNum <= 0 || scaleDen <= 0 {
-		return zones, scaleNum, scaleDen
+		return zones, stdHW26, scaleNum, scaleDen
 	}
 
-	// Locate the x-height blue zone (top zone whose Fitted equals YScaleNum and
-	// whose Shoot exceeds Ref).
+	// Locate the x-height blue zone (explicit IsXHeight flag first, then
+	// fallback heuristic for callers without IsXHeight set).
 	xIdx := -1
 	for i, bz := range zones {
-		if bz.IsTop && bz.Fitted == scaleNum && bz.Shoot > bz.Ref && bz.Ref > 0 {
+		if bz.IsXHeight && bz.Ref > 0 {
 			xIdx = i
 			break
 		}
 	}
 	if xIdx < 0 {
-		return zones, scaleNum, scaleDen
+		for i, bz := range zones {
+			if bz.IsTop && bz.Fitted == scaleNum && bz.Shoot > bz.Ref && bz.Ref > 0 {
+				xIdx = i
+				break
+			}
+		}
+	}
+	if xIdx < 0 {
+		return zones, stdHW26, scaleNum, scaleDen
 	}
 
 	bzX := zones[xIdx]
@@ -676,17 +698,20 @@ func adjustLightMetricsForFreeType(metrics *LightFontMetrics) ([]LightBlueZone, 
 	xRefOrig := mulDivRound26(bzX.Ref, scaleDen, scaleNum)
 	xShootOrig := mulDivRound26(bzX.Shoot, scaleDen, scaleNum)
 	if xShootOrig <= 0 {
-		return zones, scaleNum, scaleDen
+		return zones, stdHW26, scaleNum, scaleDen
 	}
 	fittedFT := (xShootOrig + 40) &^ 63
 	if fittedFT <= 0 {
 		fittedFT = scaleNum
 	}
 
-	// Rescale all blue zones from the caller's YScaleNum/YScaleDen space into
-	// FreeType's fittedFT/xShootOrig space. When x-height overshoot is >= 32
-	// (0.5px, e.g. 48px), overshoot suppression is off, so the flat x-height
-	// reference rounds independently while round edges get the +32 overshoot.
+	// Rescale all blue zones (and StdHW) from the caller's YScaleNum/YScaleDen
+	// space into FreeType's fittedFT/xShootOrig space. When x-height overshoot
+	// is >= 32 (0.5px, e.g. 48px), overshoot suppression is off, so the flat
+	// x-height reference rounds independently while round edges get the +32 overshoot.
+	if stdHW26 > 0 && bzX.Shoot > 0 {
+		stdHW26 = mulDivRound26(stdHW26, fittedFT, bzX.Shoot)
+	}
 	allowXOvershoot := xShootOrig-xRefOrig >= 32
 	for i := range zones {
 		z := &zones[i]
@@ -702,7 +727,7 @@ func adjustLightMetricsForFreeType(metrics *LightFontMetrics) ([]LightBlueZone, 
 		}
 	}
 
-	return zones, fittedFT, xShootOrig
+	return zones, stdHW26, fittedFT, xShootOrig
 }
 
 type afDir int8
@@ -737,36 +762,39 @@ func afComputeDir(dx, dy int32) afDir {
 }
 
 type afLightSeg struct {
-	points  []int
-	dir     afDir
-	isTop   bool
-	isRound bool
-	pos     int32
-	minX    int32
-	maxX    int32
-	link    int // index into segs, -1 if none
-	serif   int // index into segs, -1 if none
-	edgeIdx int
+	points    []int
+	dir       afDir
+	isTop     bool
+	isRound   bool
+	pos       int32
+	minX      int32
+	maxX      int32
+	link      int // index into segs, -1 if none
+	serif     int // index into segs, -1 if none
+	linkScore int64
+	edgeIdx   int
 }
 
 type afLightEdge struct {
-	fpos     int32 // original (pre-hinting) Y coordinate
-	pos      int32 // hinted Y coordinate
-	minX     int32
-	maxX     int32
-	dir      afDir
-	isTop    bool
-	isRound  bool
-	isBlue   bool
-	isDone   bool
-	link     int // index into edges, -1 if none
-	serif    int // index into edges, -1 if none
-	segIdxs  []int
-	flatCnt  int
-	roundCnt int
+	fpos      int32 // original (pre-hinting) Y coordinate
+	pos       int32 // hinted Y coordinate
+	minX      int32
+	maxX      int32
+	dir       afDir
+	isTop     bool
+	isRound   bool
+	isBlue    bool
+	isDone    bool
+	link      int // index into edges, -1 if none
+	serif     int // index into edges, -1 if none
+	segIdxs   []int
+	flatCnt   int
+	roundCnt  int
+	flatSpan  int32
+	roundSpan int32
 }
 
-func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, size int32, blueZones []LightBlueZone) error {
+func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, size int32, blueZones []LightBlueZone, stdHW26, yScaleFix int32) error {
 	nPts := len(points)
 	origY := make([]int32, nPts)
 	for i, p := range points {
@@ -825,10 +853,11 @@ func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, 
 				continue
 			}
 			// An on-curve point is weak if its incoming and outgoing directions
-			// match (including both afDirNone for diagonal corners like the
-			// inner apex of 'A', matching FreeType af_glyph_hints_reload), or
-			// if it is smooth/collinear between its neighbors.
-			if inDir[i] == outDir[i] {
+			// match along a cardinal axis (not afDirNone — sharp diagonal corners
+			// like the inner apex of 'A' or slash corners of '0' are strong points
+			// in FreeType af_glyph_hints_reload), or if it is smooth/collinear
+			// between its neighbors.
+			if inDir[i] == outDir[i] && inDir[i] != afDirNone {
 				isWeak[i] = true
 			} else if isPointSmoothWeak(points[prev], points[i], points[next]) {
 				isWeak[i] = true
@@ -844,27 +873,39 @@ func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, 
 	}
 
 	// 3. Link opposite-direction overlapping segments into stems and serifs.
-	maxStemW := int32(4 * 64)
-	if s := size * 64 / 3; s > maxStemW {
-		maxStemW = s
+	// Allow local horizontal stems up to maxSerifW with any positive X-overlap,
+	// and allow tall vertical-span stems up to 1.0*EM (e.g. '+' and ';') only
+	// when the overlapping faces have genuine width so tiny crotch notches in
+	// 'g', 'b', 'p', 'm' do not form spurious long-range mutual stems.
+	maxSerifW := int32(4 * 64)
+	if s := size * 64 / 3; s > maxSerifW {
+		maxSerifW = s
 	}
-	linkAFHorizontalSegments(segs, maxStemW)
+	maxTallW := size * 64
+	if maxTallW < maxSerifW {
+		maxTallW = maxSerifW
+	}
+	minTallOverlap := (size * 64) / 80
+	if minTallOverlap < 24 {
+		minTallOverlap = 24
+	}
+	linkAFHorizontalSegments(segs, maxTallW, maxSerifW, minTallOverlap)
 
 	// 4. Cluster same-direction segments into horizontal edges.
 	// Estimate horizontal stem thickness from linked segments (matching
 	// FreeType's stdw / 5 edge_distance_threshold so serif hairlines don't
 	// collapse flat and round top zones while sans-serif arches do).
-	edgeDistThresh := estimateAFEdgeDistThreshold(segs, size)
+	edgeDistThresh := estimateAFEdgeDistThreshold(segs, size, maxSerifW)
 	edges := computeAFHorizontalEdges(segs, edgeDistThresh)
 	if len(edges) == 0 {
 		return nil
 	}
 
 	// 5. Match edges to font-level blue zones.
-	matchAFBlueZones(edges, blueZones, size)
+	matchAFBlueZones(edges, blueZones, size, yScaleFix)
 
 	// 6. Hint edges in FreeType light mode (4 passes).
-	hintAFEdgesLight(edges, len(blueZones) > 0)
+	hintAFEdgesLight(edges, len(blueZones) > 0, stdHW26)
 
 	// 7. Three-pass point alignment: edge points -> strong points -> weak points (IUP).
 	touched := make([]bool, nPts)
@@ -1036,9 +1077,10 @@ func detectAFHorizontalSegments(points []api.Vector, tags []byte, contours []int
 			}
 
 			// Compute X extent, Y position, and roundness.
+			// Match FreeType af_latin_hints_compute_segments: segment pos is the
+			// midpoint (minY + maxY) >> 1 across all points in the horizontal run.
 			minX, maxX := points[runPts[0]].X, points[runPts[0]].X
-			var sumY int64
-			onCount := 0
+			minY, maxY := points[runPts[0]].Y, points[runPts[0]].Y
 			hasOff := false
 			for _, pIdx := range runPts {
 				if points[pIdx].X < minX {
@@ -1047,10 +1089,13 @@ func detectAFHorizontalSegments(points []api.Vector, tags []byte, contours []int
 				if points[pIdx].X > maxX {
 					maxX = points[pIdx].X
 				}
-				if isOnCurve(tags, pIdx) {
-					sumY += int64(points[pIdx].Y)
-					onCount++
-				} else {
+				if points[pIdx].Y < minY {
+					minY = points[pIdx].Y
+				}
+				if points[pIdx].Y > maxY {
+					maxY = points[pIdx].Y
+				}
+				if !isOnCurve(tags, pIdx) {
 					hasOff = true
 				}
 			}
@@ -1062,24 +1107,25 @@ func detectAFHorizontalSegments(points []api.Vector, tags []byte, contours []int
 				continue
 			}
 
-			var pos int32
-			if onCount > 0 {
-				pos = int32(sumY / int64(onCount))
-			} else {
-				var allY int64
-				for _, pIdx := range runPts {
-					allY += int64(points[pIdx].Y)
-				}
-				pos = int32(allY / int64(len(runPts)))
-			}
+			pos := (minY + maxY) >> 1
 
-			// Determine roundness: curved if any point in run is off-curve or
-			// immediate neighbor outside the run is off-curve.
+			// Determine roundness: a segment containing a genuine flat on-curve-to-
+			// on-curve horizontal line is flat even if curved handles follow it
+			// (matching FreeType af_latin_hints_compute_segments); otherwise it is
+			// round if any point in the run or immediate outside neighbor is off-curve.
+			hasFlatLine := false
+			for k := 0; k+1 < len(runPts); k++ {
+				if isOnCurve(tags, runPts[k]) && isOnCurve(tags, runPts[k+1]) &&
+					abs(points[runPts[k+1]].X-points[runPts[k]].X) >= 12 {
+					hasFlatLine = true
+					break
+				}
+			}
 			firstP := runPts[0]
 			lastP := runPts[len(runPts)-1]
 			prevOutIdx := start + ((firstP - start + n - 1) % n)
 			nextOutIdx := start + ((lastP - start + 1) % n)
-			isRound := hasOff || !isOnCurve(tags, prevOutIdx) || !isOnCurve(tags, nextOutIdx)
+			isRound := !hasFlatLine && (hasOff || !isOnCurve(tags, prevOutIdx) || !isOnCurve(tags, nextOutIdx))
 
 			isTop := (cwOuter && d == afDirRight) || (!cwOuter && d == afDirLeft)
 			for _, pIdx := range runPts {
@@ -1122,6 +1168,14 @@ func detectAFHorizontalSegments(points []api.Vector, tags []byte, contours []int
 			dyPrev := abs(points[i].Y - points[prev].Y)
 			dxNext := abs(points[next].X - points[i].X)
 			dyNext := abs(points[next].Y - points[i].Y)
+			// Only collect genuine curved extrema (at least one off-curve neighbor),
+			// or broad symmetric on-curve arches; never 1-sided slanted serif peaks
+			// (e.g. Merriweather b/d/h/k/l).
+			if isOnCurve(tags, prev) && isOnCurve(tags, next) {
+				if dxPrev < 16 || dxNext < 16 || dyPrev*3 > dxPrev || dyNext*3 > dxNext {
+					continue
+				}
+			}
 			tangentFlat := (dyPrev*2 <= dxPrev || dyPrev <= 8) && (dyNext*2 <= dxNext || dyNext <= 8)
 			if !tangentFlat {
 				continue
@@ -1167,7 +1221,7 @@ func detectAFHorizontalSegments(points []api.Vector, tags []byte, contours []int
 	return segs
 }
 
-func linkAFHorizontalSegments(segs []afLightSeg, maxStemW int32) {
+func linkAFHorizontalSegments(segs []afLightSeg, maxStemW, maxSerifW, minTallOverlap int32) {
 	n := len(segs)
 	bestScore := make([]int64, n)
 	for i := range bestScore {
@@ -1199,35 +1253,45 @@ func linkAFHorizontalSegments(segs []afLightSeg, maxStemW int32) {
 			if overlap <= 0 {
 				continue
 			}
+			if dist > maxSerifW && (overlap < minTallOverlap || dist > overlap*32) {
+				continue
+			}
 			score := int64(dist) + (4096 / int64(overlap+1))
 			if score < bestScore[i] {
 				bestScore[i] = score
 				segs[i].link = j
+				segs[i].linkScore = score
 			}
 			if score < bestScore[j] {
 				bestScore[j] = score
 				segs[j].link = i
+				segs[j].linkScore = score
 			}
 		}
 	}
 
 	// Distinguish mutual links (stems) from one-way links (serifs).
+	// One-way links only qualify as serifs when they are within maxSerifW of
+	// their base segment (a bottom notch on 'b' or 'g' 15px below the top bowl
+	// is not a serif of the top bowl).
 	for i := 0; i < n; i++ {
 		j := segs[i].link
 		if j >= 0 && segs[j].link != i {
-			segs[i].serif = j
+			if abs(segs[j].pos-segs[i].pos) <= maxSerifW {
+				segs[i].serif = j
+			}
 			segs[i].link = -1
 		}
 	}
 }
 
-func estimateAFEdgeDistThreshold(segs []afLightSeg, size int32) int32 {
+func estimateAFEdgeDistThreshold(segs []afLightSeg, size, maxStemW int32) int32 {
 	var widths []int32
 	for i := range segs {
 		if !segs[i].isTop && segs[i].link >= 0 {
 			j := segs[i].link
 			if j > i || segs[j].isTop {
-				if w := segs[j].pos - segs[i].pos; w > 0 {
+				if w := segs[j].pos - segs[i].pos; w > 0 && w <= maxStemW {
 					widths = append(widths, w)
 				}
 			}
@@ -1288,6 +1352,10 @@ func computeAFHorizontalEdges(segs []afLightSeg, edgeDistThresh int32) []afLight
 				found = eIdx
 			}
 		}
+		span := s.maxX - s.minX
+		if span < 1 {
+			span = 1
+		}
 		if found < 0 {
 			e := afLightEdge{
 				fpos:    s.pos,
@@ -1303,8 +1371,10 @@ func computeAFHorizontalEdges(segs []afLightSeg, edgeDistThresh int32) []afLight
 			}
 			if s.isRound {
 				e.roundCnt = 1
+				e.roundSpan = span
 			} else {
 				e.flatCnt = 1
+				e.flatSpan = span
 			}
 			edges = append(edges, e)
 			s.edgeIdx = len(edges) - 1
@@ -1317,18 +1387,18 @@ func computeAFHorizontalEdges(segs []afLightSeg, edgeDistThresh int32) []afLight
 			if s.maxX > e.maxX {
 				e.maxX = s.maxX
 			}
-			// In FreeType af_latin_hints_compute_edges, flat segments override
-			// round segments for the edge's representative fpos and roundness.
 			if !s.isRound {
 				if e.flatCnt == 0 {
 					e.fpos = s.pos
 					e.pos = s.pos
-					e.isRound = false
 				}
 				e.flatCnt++
+				e.flatSpan += span
 			} else {
 				e.roundCnt++
+				e.roundSpan += span
 			}
+			e.isRound = e.roundSpan > e.flatSpan
 			s.edgeIdx = found
 		}
 	}
@@ -1346,20 +1416,22 @@ func computeAFHorizontalEdges(segs []afLightSeg, edgeDistThresh int32) []afLight
 		}
 	}
 
-	// Propagate segment stem/serif links to edges.
+	// Propagate segment stem/serif links to edges, preferring the lowest
+	// link score (shortest stem with strong X overlap, matching FreeType
+	// af_latin_hints_compute_edges) so tall vertical stems never steal an
+	// edge's link from a thinner horizontal bowl/bar stem.
 	for eIdx := range edges {
 		e := &edges[eIdx]
 		bestLink := -1
-		bestLinkSpan := int32(-1)
+		bestLinkScore := int64(1 << 60)
 		bestSerif := -1
 		for _, sIdx := range e.segIdxs {
 			s := &segs[sIdx]
 			if s.link >= 0 {
 				otherEdge := segs[s.link].edgeIdx
 				if otherEdge >= 0 && otherEdge != eIdx && edges[otherEdge].isTop != e.isTop {
-					span := s.maxX - s.minX
-					if span > bestLinkSpan {
-						bestLinkSpan = span
+					if s.linkScore < bestLinkScore {
+						bestLinkScore = s.linkScore
 						bestLink = otherEdge
 					}
 				}
@@ -1389,7 +1461,7 @@ func computeAFHorizontalEdges(segs []afLightSeg, edgeDistThresh int32) []afLight
 	return edges
 }
 
-func matchAFBlueZones(edges []afLightEdge, blueZones []LightBlueZone, size int32) {
+func matchAFBlueZones(edges []afLightEdge, blueZones []LightBlueZone, size, yScaleFix int32) {
 	if len(blueZones) == 0 {
 		return
 	}
@@ -1401,55 +1473,91 @@ func matchAFBlueZones(edges []afLightEdge, blueZones []LightBlueZone, size int32
 		blueThresh = 32
 	}
 
+	// When yScaleFix >= 1.0 (1<<16), converting edge.fpos back to FUnits is
+	// injective, so we can evaluate FreeType's exact FT_MulFix(|edgeFU-blueFU|, scale)
+	// without double-rounding 26.6 subtraction error at the 32-unit boundary
+	// (e.g. OpenSans 48px i/j vs JetBrainsMono 34px '+').
+	mulFix16 := func(v, scale int32) int32 {
+		p := int64(v) * int64(scale)
+		if p >= 0 {
+			return int32((p + 0x8000) >> 16)
+		}
+		return -int32((-p + 0x8000) >> 16)
+	}
+
 	for i := range edges {
 		e := &edges[i]
-		bestIdx := -1
-		bestDist := blueThresh + 1
-		for bIdx, bz := range blueZones {
+		// Match FreeType af_latin_hints_compute_blue_edges strict `< blue_threshold`.
+		bestDist := blueThresh
+		bestFound := false
+		var bestPos int32
+		var edgeFU int32
+		hasEdgeFU := yScaleFix >= 65536
+		if hasEdgeFU {
+			edgeFU = mulDivRound26(e.fpos, 65536, yScaleFix)
+		}
+		for _, bz := range blueZones {
 			if bz.IsTop != e.isTop {
 				continue
 			}
-			lo, hi := bz.Ref, bz.Shoot
-			if lo > hi {
-				lo, hi = hi, lo
+			// Match FreeType af_latin_metrics_scale_dim AF_LATIN_BLUE_ACTIVE:
+			// a blue zone is disabled once its scaled overshoot exceeds 3/4 px (48).
+			// When HasShootFitted is set, sfnt already checked MulFix(|shoot-ref|, scale) <= 48.
+			overshoot := bz.Shoot - bz.Ref
+			if !bz.HasShootFitted && abs(overshoot) > 48 {
+				continue
 			}
-			var dist int32
-			if e.fpos >= lo && e.fpos <= hi {
-				dist = 0
-			} else if e.fpos < lo {
-				dist = lo - e.fpos
+			// Match FreeType af_latin_hints_compute_blue_edges:
+			// Compare distance to blue.ref for all edges; for round edges also
+			// compare distance to blue.shoot so a round edge below ref (like '0'
+			// in SourceCodePro) snaps to ref.fit rather than shoot.fit, and
+			// separate cap/small baselines resolve cleanly by proximity.
+			var distRef int32
+			if hasEdgeFU && bz.HasShootFitted {
+				distRef = mulFix16(abs(edgeFU-bz.RefFU), yScaleFix)
 			} else {
-				dist = e.fpos - hi
+				distRef = abs(e.fpos - bz.Ref)
 			}
-			if dist < bestDist {
-				bestDist = dist
-				bestIdx = bIdx
+			if distRef < bestDist {
+				bestDist = distRef
+				bestPos = bz.Fitted
+				bestFound = true
+			}
+			if e.isRound && bz.Shoot != bz.Ref {
+				var distShoot int32
+				if hasEdgeFU && bz.HasShootFitted {
+					distShoot = mulFix16(abs(edgeFU-bz.ShootFU), yScaleFix)
+				} else {
+					distShoot = abs(e.fpos - bz.Shoot)
+				}
+				if distShoot < bestDist {
+					bestDist = distShoot
+					if bz.HasShootFitted {
+						bestPos = bz.ShootFitted
+					} else if abs(overshoot) >= 32 {
+						var halfDelta int32
+						if overshoot >= 0 {
+							halfDelta = (overshoot + 16) &^ 31
+						} else {
+							halfDelta = -((-overshoot + 16) &^ 31)
+						}
+						bestPos = bz.Fitted + halfDelta
+					} else {
+						bestPos = bz.Fitted
+					}
+					bestFound = true
+				}
 			}
 		}
-		if bestIdx >= 0 {
-			bz := blueZones[bestIdx]
-			overshoot := bz.Shoot - bz.Ref
-			overshootDiff := abs(overshoot)
-			if e.isRound && overshootDiff >= 32 {
-				// FreeType aflatin.c suppresses round overshoots below 0.5px (32 units)
-				// and snaps larger overshoots to half-pixel (32-unit) offsets from Fitted.
-				var halfDelta int32
-				if overshoot >= 0 {
-					halfDelta = (overshoot + 16) &^ 31
-				} else {
-					halfDelta = -((-overshoot + 16) &^ 31)
-				}
-				e.pos = bz.Fitted + halfDelta
-			} else {
-				e.pos = bz.Fitted
-			}
+		if bestFound {
+			e.pos = bestPos
 			e.isBlue = true
 			e.isDone = true
 		}
 	}
 }
 
-func hintAFEdgesLight(edges []afLightEdge, hasBlueZones bool) {
+func hintAFEdgesLight(edges []afLightEdge, hasBlueZones bool, stdHW26 int32) {
 	n := len(edges)
 	if n == 0 {
 		return
@@ -1467,17 +1575,23 @@ func hintAFEdgesLight(edges []afLightEdge, hasBlueZones bool) {
 	}
 
 	// Pass 2: Hint linked stem pairs (bottom -> top) in ascending order.
+	// In FreeType aflatin.c af_latin_hint_edges, Pass 1 aligns blue edges and
+	// initializes anchor to the first blue edge before Pass 2 runs; anchor is
+	// never overwritten by subsequent edges.
 	anchorIdx := -1
-	for i := 0; i < n; i++ {
-		if edges[i].isDone && anchorIdx < 0 {
-			anchorIdx = i
+	if hasBlueZones {
+		for i := 0; i < n; i++ {
+			if edges[i].isDone {
+				anchorIdx = i
+				break
+			}
 		}
 	}
 
 	for i := 0; i < n; i++ {
 		b := &edges[i]
 		if b.isTop || b.link < 0 {
-			if b.isDone {
+			if b.isDone && anchorIdx < 0 && hasBlueZones {
 				anchorIdx = i
 			}
 			continue
@@ -1536,30 +1650,37 @@ func hintAFEdgesLight(edges []afLightEdge, hasBlueZones bool) {
 			}
 		default:
 			// Neither edge is aligned: position using FreeType's light-mode
-			// stem alignment rules (aflatin.c af_latin_hint_edges). Non-blue
-			// stems anchor from their own scaled fpos (only non-blue anchors
-			// propagate relative offsets so blue zones like cap-height never
-			// drag an independent ring accent above them).
+			// stem alignment rules (aflatin.c af_latin_hint_edges).
 			orgPos := b.fpos
-			if anchorIdx >= 0 && !edges[anchorIdx].isBlue {
+			if anchorIdx >= 0 && hasBlueZones {
 				orgPos = edges[anchorIdx].pos + (b.fpos - edges[anchorIdx].fpos)
 			}
 			if curLen < 96 {
-				offset := int32(32)
-				if curLen >= 64 {
-					offset = 26
+				var uOff, dOff int32
+				if curLen <= 64 {
+					uOff, dOff = 32, 32
+				} else {
+					uOff, dOff = 38, 26
 				}
 				orgCenter := orgPos + (orgLen >> 1)
-				center := round26Dot6(orgCenter-offset) + offset
-				half := curLen >> 1
-				b.pos = center - half
-				t.pos = center + half
+				curPos1 := round26Dot6(orgCenter)
+				err1 := abs(orgCenter - (curPos1 - uOff))
+				err2 := abs(orgCenter - (curPos1 + dOff))
+				if err1 < err2 {
+					curPos1 -= uOff
+				} else {
+					curPos1 += dOff
+				}
+				b.pos = curPos1 - curLen/2
+				t.pos = b.pos + curLen
 			} else {
 				pos1 := round26Dot6(orgPos)
 				delta1 := abs(pos1 - orgPos)
 				pos2 := round26Dot6(orgPos+orgLen) - curLen
 				delta2 := abs(pos2 - orgPos)
-				if delta1 < delta2 {
+				if anchorIdx < 0 && hasBlueZones {
+					b.pos = pos1
+				} else if delta1 < delta2 {
 					b.pos = pos1
 				} else {
 					b.pos = pos2
@@ -1578,7 +1699,7 @@ func hintAFEdgesLight(edges []afLightEdge, hasBlueZones bool) {
 			t.isDone = true
 		}
 
-		if hasBlueZones && !b.isBlue && !t.isBlue {
+		if anchorIdx < 0 && hasBlueZones {
 			anchorIdx = i
 		}
 	}

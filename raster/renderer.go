@@ -1,6 +1,8 @@
 package raster
 
 import (
+	"math"
+
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/autofit"
 	"github.com/dh-kam/freetype-go/core"
@@ -216,6 +218,23 @@ func (r *Canvas2DRenderer) RenderOutline(outline api.Outline, req api.RenderRequ
 		return nil, nil
 	}
 
+	rast := r.rasterizer
+	if rast == nil {
+		rast = NewSkiaSuperScanRasterizer()
+	}
+
+	// Fast path when the outline supplies unrounded float32 pixel coordinates
+	// (FloatOutlineProvider) and we are rendering grayscale via SkiaSuperScanRasterizer:
+	// compute Skia SkIRect::roundOut() bounds directly in float32 space and pass
+	// bitmap-local Y-down float32 coordinates without 26.6 truncation.
+	if skiaRast, ok := rast.(*SkiaSuperScanRasterizer); ok && (req.Mode == api.RenderModeNormal || req.Mode == api.RenderModeLight) {
+		if fp, ok := outline.(FloatOutlineProvider); ok {
+			if fpts := fp.GetFloatPoints(); len(fpts) > 0 {
+				return r.renderFloatOutline(skiaRast, fpts, outline.GetTags(), outline.GetContours(), req)
+			}
+		}
+	}
+
 	target := outline
 	if req.SubpixelX26 != 0 || req.SubpixelY26 != 0 {
 		shifted := cloneOutlineWithShift(outline, req.SubpixelX26, req.SubpixelY26)
@@ -232,11 +251,96 @@ func (r *Canvas2DRenderer) RenderOutline(outline api.Outline, req api.RenderRequ
 	if req.PPEM > 0 && req.PPEM < 24 {
 		renderOutline.Flags |= monoOutlineHighPrecision
 	}
-	rast := r.rasterizer
-	if rast == nil {
-		rast = NewSkiaSuperScanRasterizer()
-	}
 	if err := rast.Render(renderOutline, bitmap); err != nil {
+		return nil, err
+	}
+	if bitmap.GetPixelMode() == api.MODE_GRAY && r.gammaLUT != nil {
+		ApplySkiaMaskLUT(bitmap.GetBuffer(), r.gammaLUT)
+	}
+	return bitmap, nil
+}
+
+func (r *Canvas2DRenderer) renderFloatOutline(
+	skiaRast *SkiaSuperScanRasterizer,
+	fpts [][2]float32,
+	tags []byte,
+	contours []int,
+	req api.RenderRequest,
+) (api.Bitmap, error) {
+	ptCount := len(fpts)
+	if req.PointCount >= 0 && req.PointCount < ptCount {
+		ptCount = req.PointCount
+	}
+	if ptCount > len(tags) {
+		ptCount = len(tags)
+	}
+	if ptCount <= 0 {
+		_, bitmap, _, ok := core.PrepareBitmapForOutline(&core.Outline{}, 0, req.Mode)
+		if !ok {
+			return nil, nil
+		}
+		return bitmap, nil
+	}
+
+	dx := float32(req.SubpixelX26) * (1.0 / 64.0)
+	dy := float32(req.SubpixelY26) * (1.0 / 64.0)
+
+	minX := fpts[0][0] + dx
+	maxX := minX
+	minY := fpts[0][1] + dy
+	maxY := minY
+	for i := 1; i < ptCount; i++ {
+		x := fpts[i][0] + dx
+		y := fpts[i][1] + dy
+		if x < minX {
+			minX = x
+		}
+		if x > maxX {
+			maxX = x
+		}
+		if y < minY {
+			minY = y
+		}
+		if y > maxY {
+			maxY = y
+		}
+	}
+
+	left := int(math.Floor(float64(minX)))
+	right := int(math.Ceil(float64(maxX)))
+	bottom := int(math.Floor(float64(minY)))
+	top := int(math.Ceil(float64(maxY)))
+
+	// Use core.PrepareBitmapForOutline with integer-pixel bounds so we obtain a
+	// properly placed *core.Bitmap (with bitmap.placed = true).
+	boundsOutline := &core.Outline{
+		Points: []api.Vector{
+			{X: int32(left) << 6, Y: int32(bottom) << 6},
+			{X: int32(right) << 6, Y: int32(top) << 6},
+		},
+		Tags:     []byte{1, 1},
+		Contours: []int{1},
+	}
+	_, bitmap, _, ok := core.PrepareBitmapForOutline(boundsOutline, 2, req.Mode)
+	if !ok {
+		return nil, nil
+	}
+	if bitmap.GetWidth() == 0 || bitmap.GetRows() == 0 {
+		return bitmap, nil
+	}
+
+	// Translate into bitmap-local Y-down float32 coordinates.
+	leftF := float32(left)
+	topF := float32(top)
+	bmpPts := make([][2]float32, len(fpts))
+	for i, p := range fpts {
+		bmpPts[i] = [2]float32{
+			(p[0] + dx) - leftF,
+			topF - (p[1] + dy),
+		}
+	}
+
+	if err := skiaRast.RenderFloat(bmpPts, tags, contours, bitmap); err != nil {
 		return nil, err
 	}
 	if bitmap.GetPixelMode() == api.MODE_GRAY && r.gammaLUT != nil {

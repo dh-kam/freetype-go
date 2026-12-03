@@ -1,6 +1,7 @@
 package raster
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/dh-kam/freetype-go/api"
@@ -91,57 +92,182 @@ func TestSkiaSrcOverAlpha(t *testing.T) {
 func TestSkiaSuperScanRasterizerSubrowQuantizationAndHorizontalPrecision(t *testing.T) {
 	r := NewSkiaSuperScanRasterizer()
 
-	// Horizontal edge inside pixel row 0: Y from 0 to h26 (out of 64).
-	// 4 sub-scanlines at y + 1/8, 3/8, 5/8, 7/8 -> thresholds at 8, 24, 40, 56 in 26.6.
+	// 1. Non-convex path (two bars) exercises SkScan_AAAPath aaa_walk_edges:
+	//    - 1/4-pixel SnapY quantization with 3/4 decomposed into 1/4 + 1/2 -> 64 + 128 = 192
+	//    - 64-level horizontal precision via trapezoid_to_alpha (area >> 8 = 4*k)
 	yCases := []struct {
 		top26 int32
 		want  byte
 	}{
-		{4, 0},    // 0/4 sub-scanlines
-		{16, 64},  // 1/4 sub-scanline
-		{32, 128}, // 2/4 sub-scanlines
-		{48, 192}, // 3/4 sub-scanlines
-		{60, 255}, // 4/4 sub-scanlines
+		{4, 0},    // snaps to 0/4
+		{16, 64},  // snaps to 1/4
+		{32, 128}, // snaps to 2/4
+		{48, 192}, // snaps to 3/4 (1/4 + 1/2 -> 64 + 128)
+		{60, 255}, // snaps to 4/4
 	}
 	for _, tc := range yCases {
+		// Two disjoint rectangles -> multi-contour (non-convex), exercises aaa_walk_edges.
 		outline := &core.Outline{
 			Points: []api.Vector{
-				{X: 0, Y: 0},
-				{X: 128, Y: 0},
-				{X: 128, Y: tc.top26},
-				{X: 0, Y: tc.top26},
+				{X: 0, Y: 0}, {X: 64, Y: 0}, {X: 64, Y: tc.top26}, {X: 0, Y: tc.top26},
+				{X: 128, Y: 0}, {X: 192, Y: 0}, {X: 192, Y: tc.top26}, {X: 128, Y: tc.top26},
 			},
-			Tags:     []byte{1, 1, 1, 1},
-			Contours: []int{3},
+			Tags:     []byte{1, 1, 1, 1, 1, 1, 1, 1},
+			Contours: []int{3, 7},
 		}
-		bmp := core.NewBitmap(2, 1)
+		bmp := core.NewBitmap(3, 1)
 		if err := r.Render(outline, bmp); err != nil {
 			t.Fatalf("Render failed: %v", err)
 		}
 		if got := bmp.GetBuffer()[0]; got != tc.want {
-			t.Errorf("top26=%d: got coverage %d, want %d", tc.top26, got, tc.want)
+			t.Errorf("non-convex top26=%d: got coverage %d, want %d", tc.top26, got, tc.want)
 		}
 	}
 
-	// Vertical edge at X = k/64 should yield 64-level horizontal precision (4*k).
+	// Vertical edge at X = k/64 on non-convex outline yields exact 4*k via trapezoid_to_alpha.
 	for _, k := range []int32{1, 5, 13, 23, 32, 45, 55, 63} {
 		outline := &core.Outline{
 			Points: []api.Vector{
-				{X: 0, Y: 0},
-				{X: k, Y: 0},
-				{X: k, Y: 64},
-				{X: 0, Y: 64},
+				{X: 0, Y: 0}, {X: k, Y: 0}, {X: k, Y: 64}, {X: 0, Y: 64},
+				{X: 128, Y: 0}, {X: 192, Y: 0}, {X: 192, Y: 64}, {X: 128, Y: 64},
+			},
+			Tags:     []byte{1, 1, 1, 1, 1, 1, 1, 1},
+			Contours: []int{3, 7},
+		}
+		bmp := core.NewBitmap(3, 1)
+		if err := r.Render(outline, bmp); err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		want := byte(k * 4)
+		if got := bmp.GetBuffer()[0]; got != want {
+			t.Errorf("non-convex x=%d/64: got coverage %d, want %d", k, got, want)
+		}
+	}
+
+	// 2. Narrow convex rectangle (< 3px wide) exercises aaa_walk_convex_edges:
+	//    fixed_to_alpha(w) = SkFixedRoundToInt(255 * w).
+	for _, k := range []int32{1, 5, 13, 23, 32, 45, 55, 63} {
+		outline := &core.Outline{
+			Points: []api.Vector{
+				{X: 0, Y: 0}, {X: k, Y: 0}, {X: k, Y: 64}, {X: 0, Y: 64},
 			},
 			Tags:     []byte{1, 1, 1, 1},
 			Contours: []int{3},
 		}
 		bmp := core.NewBitmap(1, 1)
 		if err := r.Render(outline, bmp); err != nil {
-			t.Fatalf("Render failed: %v", err)
+			t.Fatalf("Render convex failed: %v", err)
 		}
-		want := byte(k * 4)
+		want := skFixedToAlpha(k << 10)
 		if got := bmp.GetBuffer()[0]; got != want {
-			t.Errorf("x=%d/64: got coverage %d, want %d", k, got, want)
+			t.Errorf("convex x=%d/64: got coverage %d, want %d", k, got, want)
 		}
 	}
+
+	// 3. Fat axis-aligned rectangle (width >= 3px) exercises SkBlitter::blitFatAntiRect:
+	//    no 1/4-px SnapY, scalar_to_alpha(a) = snapAlpha(uint8(a * 255)).
+	fatRect := &core.Outline{
+		Points: []api.Vector{
+			{X: 0, Y: 4}, {X: 256, Y: 4}, {X: 256, Y: 128}, {X: 0, Y: 128},
+		},
+		Tags:     []byte{1, 1, 1, 1},
+		Contours: []int{3},
+	}
+	bmpFat := core.NewBitmap(4, 2)
+	if err := r.Render(fatRect, bmpFat); err != nil {
+		t.Fatalf("Render fat rect failed: %v", err)
+	}
+	// partialT = 1 - 4/64 = 0.9375 -> uint8(0.9375 * 255) = 239 (NOT 255 from SnapY!).
+	if got := bmpFat.GetBuffer()[1]; got != 239 {
+		t.Errorf("fat rect top row = %d, want 239", got)
+	}
+	if got := bmpFat.GetBuffer()[4+1]; got != 255 {
+		t.Errorf("fat rect bottom row = %d, want 255", got)
+	}
+}
+
+func TestSkiaSuperScanRasterizerCurvesAndLargeMaskSnapAlpha(t *testing.T) {
+	r := NewSkiaSuperScanRasterizer()
+
+	// Quadratic Bezier diamond/circle with non-zero winding hole (exercises
+	// SkChopQuadAtYExtrema, SkAnalyticQuadraticEdge, and SafeRLEAdditiveBlitter
+	// because 40x40 > MaskAdditiveBlitter::kMAX_WIDTH=32).
+	outer := [][2]float32{
+		{20, 1}, {39, 1}, {39, 20}, {39, 39},
+		{20, 39}, {1, 39}, {1, 20}, {1, 1},
+	}
+	inner := [][2]float32{
+		{20, 10}, {10, 10}, {10, 20}, {10, 30},
+		{20, 30}, {30, 30}, {30, 20}, {30, 10},
+	}
+	pts := append(outer, inner...)
+	tags := []byte{1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0}
+	contours := []int{7, 15}
+
+	bmp := core.NewBitmap(40, 40)
+	if err := r.RenderFloat(pts, tags, contours, bmp); err != nil {
+		t.Fatalf("RenderFloat quad ring failed: %v", err)
+	}
+	buf := bmp.GetBuffer()
+	// Center of hole must be 0.
+	if got := buf[20*40+20]; got != 0 {
+		t.Errorf("quad ring center = %d, want 0", got)
+	}
+	// Ring body at (20, 5) and (5, 20) must be 255.
+	if got := buf[5*40+20]; got != 255 {
+		t.Errorf("quad ring top = %d, want 255", got)
+	}
+	if got := buf[20*40+5]; got != 255 {
+		t.Errorf("quad ring left = %d, want 255", got)
+	}
+
+	// Cubic Bezier circle (exercises SkChopCubicAtYExtrema + SkAnalyticCubicEdge).
+	const k = float32(0.55228475 * 14.0)
+	const cx, cy, rad = float32(16), float32(16), float32(14)
+	cubicPts := [][2]float32{
+		{cx, cy - rad},
+		{cx + k, cy - rad}, {cx + rad, cy - k}, {cx + rad, cy},
+		{cx + rad, cy + k}, {cx + k, cy + rad}, {cx, cy + rad},
+		{cx - k, cy + rad}, {cx - rad, cy + k}, {cx - rad, cy},
+		{cx - rad, cy - k}, {cx - k, cy - rad},
+	}
+	cubicTags := []byte{1, 2, 2, 1, 2, 2, 1, 2, 2, 1, 2, 2}
+	bmpCubic := core.NewBitmap(32, 32)
+	if err := r.RenderFloat(cubicPts, cubicTags, []int{11}, bmpCubic); err != nil {
+		t.Fatalf("RenderFloat cubic circle failed: %v", err)
+	}
+	cbuf := bmpCubic.GetBuffer()
+	if got := cbuf[16*32+16]; got != 255 {
+		t.Errorf("cubic circle center = %d, want 255", got)
+	}
+	if got := cbuf[0]; got != 0 {
+		t.Errorf("cubic circle corner = %d, want 0", got)
+	}
+}
+
+func TestSkiaSuperScanRasterizerClippedAndConcurrentSafety(t *testing.T) {
+	r := NewSkiaSuperScanRasterizer()
+
+	// Outline partially extending outside bitmap bounds (negative Y and > w, h).
+	pts := [][2]float32{
+		{-4.25, -3.5}, {12.75, -2.0}, {14.5, 13.25}, {-2.5, 11.75},
+	}
+	tags := []byte{1, 1, 1, 1}
+	contours := []int{3}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			bmp := core.NewBitmap(10, 10)
+			if err := r.RenderFloat(pts, tags, contours, bmp); err != nil {
+				t.Errorf("concurrent RenderFloat failed: %v", err)
+			}
+			if bmp.GetBuffer()[5*10+5] != 255 {
+				t.Errorf("expected center pixel to be covered, got %d", bmp.GetBuffer()[5*10+5])
+			}
+		}()
+	}
+	wg.Wait()
 }

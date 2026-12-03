@@ -256,3 +256,115 @@ func TestLightHinterFreeTypeCrossbarAndIDotSeparation(t *testing.T) {
 		t.Fatalf("i dot top = %d, want ~582", iOutline.Points[1].Y)
 	}
 }
+
+func TestRound26Dot6FreeTypePixRound(t *testing.T) {
+	cases := []struct {
+		in   int32
+		want int32
+	}{
+		{0, 0},
+		{31, 0},
+		{32, 64},
+		{-31, 0},
+		{-32, 0},    // FreeType FT_PIX_ROUND(-32) == 0 (rounds half-pixel ties toward +inf)
+		{-33, -64},
+		{-288, -256}, // -4.5px -> -4.0px (e.g. JetBrainsMono 24px 'g' descender)
+		{-480, -448}, // -7.5px -> -7.0px (e.g. FiraCode 34px 'g' descender)
+		{-481, -512},
+	}
+	for _, tc := range cases {
+		if got := round26Dot6(tc.in); got != tc.want {
+			t.Fatalf("round26Dot6(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestLightHinterBlueZoneOvershootCutoffAndRoundProximity(t *testing.T) {
+	// 1. Blue zone with overshoot > 48 (3/4 px) must be inactive (AF_LATIN_BLUE_ACTIVE).
+	edges := []afLightEdge{
+		{fpos: 1000, pos: 1000, isTop: true, isRound: true},
+	}
+	inactiveZones := []LightBlueZone{
+		{Ref: 950, Shoot: 1000, Fitted: 960, IsTop: true}, // overshoot = 50 > 48
+	}
+	matchAFBlueZones(edges, inactiveZones, 34, 0)
+	if edges[0].isBlue {
+		t.Fatalf("expected inactive blue zone (overshoot=50 > 48) not to snap edge")
+	}
+
+	// 2. Round edge closer to Ref than Shoot (e.g. SourceCodePro 48px '0' below flat cap)
+	// must snap to ref.fit (Fitted), not shoot.fit (Fitted + 32).
+	edges2 := []afLightEdge{
+		{fpos: 1998, pos: 1998, isTop: true, isRound: true},
+	}
+	activeZones := []LightBlueZone{
+		{Ref: 2010, Shoot: 2046, Fitted: 2048, ShootFitted: 2080, HasShootFitted: true, IsTop: true},
+	}
+	matchAFBlueZones(edges2, activeZones, 48, 0)
+	if !edges2[0].isBlue || edges2[0].pos != 2048 {
+		t.Fatalf("round edge below ref: isBlue=%v pos=%d, want isBlue=true pos=2048", edges2[0].isBlue, edges2[0].pos)
+	}
+
+	// 3. Strict `< blueThresh` (32): edge exactly 32 units away must NOT snap.
+	edges3 := []afLightEdge{
+		{fpos: 1226, pos: 1226, isTop: true, isRound: false},
+	}
+	strictZones := []LightBlueZone{
+		{Ref: 1194, Shoot: 1216, Fitted: 1216, IsTop: true},
+	}
+	matchAFBlueZones(edges3, strictZones, 34, 0)
+	if edges3[0].isBlue {
+		t.Fatalf("edge at exact distance 32 must not snap under strict < blueThresh")
+	}
+}
+
+func TestLightHinterDoubleStoryAnchorPreservation(t *testing.T) {
+	// Emulate a double-story 'g' vertical edge stack:
+	//   edge 0 (blue bottom descender, fpos=-300 -> pos=-256, delta=+44) <-> edge 1 (fpos=-200)
+	//   edge 2 (middle bowl bottom, fpos=300) <-> edge 3 (middle bowl top, fpos=420, curLen=120 >= 96)
+	//   edge 4 (upper bowl bottom, fpos=900) <-> edge 5 (blue x-height top, fpos=1020 -> pos=1024)
+	// Pass 1 sets anchor to edge 0 (delta=+44), so edge 2..3 gets orgPos = 300 + 44 = 344
+	// and snaps pos1=round(344)=320 (delta1=24) vs pos2=round(464)-120=448-120=328 (delta2=16) -> [328, 448].
+	edges := []afLightEdge{
+		{fpos: -300, pos: -256, isTop: false, isBlue: true, isDone: true, link: 1, serif: -1, minX: 100, maxX: 600},
+		{fpos: -200, pos: -200, isTop: true, link: 0, serif: -1, minX: 100, maxX: 600},
+		{fpos: 300, pos: 300, isTop: false, link: 3, serif: -1, minX: 100, maxX: 600},
+		{fpos: 420, pos: 420, isTop: true, link: 2, serif: -1, minX: 100, maxX: 600},
+		{fpos: 900, pos: 900, isTop: false, link: 5, serif: -1, minX: 100, maxX: 600},
+		{fpos: 1020, pos: 1024, isTop: true, isBlue: true, isDone: true, link: 4, serif: -1, minX: 100, maxX: 600},
+	}
+	hintAFEdgesLight(edges, true, 0)
+	if edges[2].pos != 328 || edges[3].pos != 448 {
+		t.Fatalf("middle stem = [%d..%d], want [328..448] anchored on first blue edge", edges[2].pos, edges[3].pos)
+	}
+}
+
+func TestLightHinterPreScaledYNoDoubleRounding(t *testing.T) {
+	// When PreScaledY is true, HintWithMetrics must not rescale outline Y again
+	// even if YScaleNum != YScaleDen.
+	outline := &core.Outline{
+		Points: []api.Vector{
+			{X: 100, Y: 0},
+			{X: 100, Y: 816},
+			{X: 500, Y: 816},
+			{X: 500, Y: 0},
+		},
+		Tags:     []byte{1, 1, 1, 1},
+		Contours: []int{3},
+	}
+	metrics := &LightFontMetrics{
+		YScaleNum:  832,
+		YScaleDen:  827,
+		PreScaledY: true,
+		BlueZones: []LightBlueZone{
+			{Ref: 0, Shoot: 0, Fitted: 0, ShootFitted: 0, HasShootFitted: true, IsTop: false},
+			{Ref: 816, Shoot: 832, Fitted: 832, ShootFitted: 832, HasShootFitted: true, IsTop: true, IsXHeight: true},
+		},
+	}
+	if err := NewLightHinter().HintWithMetrics(outline, 24, metrics); err != nil {
+		t.Fatalf("HintWithMetrics failed: %v", err)
+	}
+	if outline.Points[0].Y != 0 || outline.Points[1].Y != 832 {
+		t.Fatalf("pre-scaled outline Y = (%d, %d), want (0, 832)", outline.Points[0].Y, outline.Points[1].Y)
+	}
+}

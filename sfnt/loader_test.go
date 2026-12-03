@@ -3183,3 +3183,66 @@ func TestDefaultRenderPathEmptyGlyphBitmapParity(t *testing.T) {
 		})
 	}
 }
+
+func TestLightFontMetricsSingleScaleAndActiveCutoff(t *testing.T) {
+	// 1. LiberationSans-like UPM=2048 at 24px: x-height ref=1082, shoot=1102,
+	//    collapsed ascender ref=shoot=1483. FreeType's single-scale y_scale
+	//    (832/827 * 49152 = 49449) maps 1483 -> 1119 -> Fitted=1088 (not 1152).
+	faceLib := &Face{
+		head:            HeadTable{UnitsPerEm: 2048},
+		latinBluesReady: true,
+		latinBlues: []latinBlueZoneFU{
+			{ref: 1409, shoot: 1430, isTop: true, isCap: true},
+			{ref: 0, shoot: -20, isTop: false, isBase: true},
+			{ref: 1483, shoot: 1483, isTop: true, isAsc: true},
+			{ref: 1082, shoot: 1102, isTop: true, isXHeight: true},
+		},
+	}
+	if err := faceLib.SetPixelSizes(24, 24); err != nil {
+		t.Fatalf("SetPixelSizes(24) failed: %v", err)
+	}
+	metrics24, adjScale24 := faceLib.lightFontMetricsLocked(1)
+	if metrics24 == nil {
+		t.Fatal("expected non-nil LightFontMetrics")
+	}
+	if adjScale24 != 49449 {
+		t.Fatalf("adjYScale = %d, want 49449", adjScale24)
+	}
+	if len(metrics24.BlueZones) != 4 {
+		t.Fatalf("blue zone count = %d, want 4", len(metrics24.BlueZones))
+	}
+	ascZone := metrics24.BlueZones[2]
+	if ascZone.Ref != 1119 || ascZone.Fitted != 1088 {
+		t.Fatalf("ascender zone = (Ref=%d, Fitted=%d), want (1119, 1088)", ascZone.Ref, ascZone.Fitted)
+	}
+
+	// 2. JetBrainsMono-like UPM=1000: x-height ref=550, shoot=560; ascender ref=730, shoot=777 (delta=47).
+	//    At 16px: MulFix(47, adjYScale) == 48 (<= 48 -> ACTIVE, Fitted=768, ShootFitted=832).
+	//    At 24px: MulFix(47, adjYScale) > 48 (-> INACTIVE, omitted).
+	faceJB := &Face{
+		head:            HeadTable{UnitsPerEm: 1000},
+		latinBluesReady: true,
+		latinBlues: []latinBlueZoneFU{
+			{ref: 730, shoot: 777, isTop: true, isAsc: true},
+			{ref: 550, shoot: 560, isTop: true, isXHeight: true},
+		},
+	}
+	if err := faceJB.SetPixelSizes(16, 16); err != nil {
+		t.Fatalf("SetPixelSizes(16) failed: %v", err)
+	}
+	m16, _ := faceJB.lightFontMetricsLocked(1)
+	if len(m16.BlueZones) != 2 {
+		t.Fatalf("16px active blue zones = %d, want 2 (ascender delta2=48 must stay active)", len(m16.BlueZones))
+	}
+	if !m16.BlueZones[0].HasShootFitted || m16.BlueZones[0].Fitted != 768 || m16.BlueZones[0].ShootFitted != 832 {
+		t.Fatalf("16px ascender zone = %+v, want Fitted=768 ShootFitted=832", m16.BlueZones[0])
+	}
+
+	if err := faceJB.SetPixelSizes(24, 24); err != nil {
+		t.Fatalf("SetPixelSizes(24) failed: %v", err)
+	}
+	m24, _ := faceJB.lightFontMetricsLocked(1)
+	if len(m24.BlueZones) != 1 || !m24.BlueZones[0].IsXHeight {
+		t.Fatalf("24px active blue zones = %+v, want only x-height zone (ascender delta2>48 inactive)", m24.BlueZones)
+	}
+}

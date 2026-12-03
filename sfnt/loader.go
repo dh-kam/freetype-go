@@ -563,6 +563,7 @@ type Face struct {
 	loadedMetrics   map[int]glyphMetrics26Dot6
 	latinBluesReady bool
 	latinBlues      []latinBlueZoneFU
+	latinStdHWFU    int32
 	locaBuf         [8]byte
 	hdrBuf          [10]byte
 	simpleBuf       []byte
@@ -2156,7 +2157,24 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 		internalLoadFlags |= api.LoadNoHinting
 	}
 
+	var precomputedLightMetrics *autofit.LightFontMetrics
+	var precomputedAdjYScale int32
+	origYScale266 := f.yScale266
+	if bypassNativeTTHints && loadFlags&api.LoadNoScale == 0 {
+		precomputedLightMetrics, precomputedAdjYScale = f.lightFontMetricsLocked(glyphIndex)
+		if precomputedLightMetrics != nil {
+			precomputedLightMetrics.PreScaledY = true
+			if precomputedAdjYScale != 0 {
+				// Scale glyph Y coordinates once directly from FUnits using
+				// FreeType's adjusted x-height y_scale so light hinting avoids
+				// double-rounding Y stem widths and blue zones.
+				f.yScale266 = precomputedAdjYScale
+			}
+		}
+	}
+
 	result, err := f.loadGlyphInternal(glyphIndex, internalLoadFlags)
+	f.yScale266 = origYScale266
 	if err != nil {
 		if decodedImage != nil {
 			slot := &GlyphSlot{image: decodedImage}
@@ -2193,7 +2211,10 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 	}
 	outline := stripGlyphPhantomsAndApplyOrigin(result.outline, result.realPointCount)
 	if forceDefaultLight {
-		lightMetrics, adjYScale := f.lightFontMetricsLocked(glyphIndex)
+		lightMetrics, adjYScale := precomputedLightMetrics, precomputedAdjYScale
+		if lightMetrics == nil && adjYScale == 0 {
+			lightMetrics, adjYScale = f.lightFontMetricsLocked(glyphIndex)
+		}
 		if err := autofit.NewLightHinter().HintWithMetrics(outline, int32(f.yPPEM), lightMetrics); err != nil {
 			return nil, err
 		}
@@ -2221,7 +2242,10 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 	var canvas2DAdjYScale int32
 	if renderer != nil && loadFlags&api.LoadNoScale == 0 {
 		if useCanvas2DLight {
-			lightMetrics, adjYScale := f.lightFontMetricsLocked(glyphIndex)
+			lightMetrics, adjYScale := precomputedLightMetrics, precomputedAdjYScale
+			if lightMetrics == nil && adjYScale == 0 {
+				lightMetrics, adjYScale = f.lightFontMetricsLocked(glyphIndex)
+			}
 			canvas2DAdjYScale = adjYScale
 			if lightMetrics == nil && f.GetNumGlyphs() > 4 {
 				// Non-Latin / icon font: pass an explicit empty LightFontMetrics
@@ -2571,25 +2595,148 @@ func medianInt32(vals []int32) (int32, bool) {
 	return vals[len(vals)/2], true
 }
 
+func (f *Face) glyphExtremumFUnits(ch rune, isTop bool) (yFU int32, isRound bool, ok bool) {
+	if f.cmap == nil {
+		return 0, false, false
+	}
+	gid := int(f.cmap.Lookup(ch))
+	if gid <= 0 || gid >= f.GetNumGlyphs() {
+		return 0, false, false
+	}
+	res, err := f.loadGlyphInternal(gid, api.LoadNoScale|api.LoadNoHinting)
+	if err != nil || res.outline == nil || res.realPointCount == 0 || len(res.outline.Contours) == 0 {
+		return 0, false, false
+	}
+	pts := res.outline.Points[:res.realPointCount]
+	tags := res.outline.Tags[:res.realPointCount]
+	contours := res.outline.Contours
+
+	bestIdx := -1
+	bestStart := 0
+	bestEnd := 0
+	var bestY int32
+
+	start := 0
+	for _, end := range contours {
+		if end < start || end >= len(pts) {
+			start = end + 1
+			continue
+		}
+		for i := start; i <= end; i++ {
+			y := pts[i].Y
+			if bestIdx < 0 || (isTop && y > bestY) || (!isTop && y < bestY) {
+				bestIdx = i
+				bestY = y
+				bestStart = start
+				bestEnd = end
+			}
+		}
+		start = end + 1
+	}
+	if bestIdx < 0 {
+		return 0, false, false
+	}
+
+	// Classify flat vs round extremum matching FreeType af_latin_metrics_init_blues:
+	// an extremum is round if any point at bestY along the run or either immediate
+	// neighbor outside the run is off-curve.
+	n := bestEnd - bestStart + 1
+	if n < 2 {
+		return bestY >> 6, false, true
+	}
+	if tags[bestIdx]&1 == 0 {
+		return bestY >> 6, true, true
+	}
+	off := bestIdx - bestStart
+	firstOff := off
+	for step := 1; step < n; step++ {
+		prevOff := (firstOff + n - 1) % n
+		if pts[bestStart+prevOff].Y != bestY {
+			break
+		}
+		if tags[bestStart+prevOff]&1 == 0 {
+			return bestY >> 6, true, true
+		}
+		firstOff = prevOff
+	}
+	lastOff := off
+	for step := 1; step < n; step++ {
+		nextOff := (lastOff + 1) % n
+		if pts[bestStart+nextOff].Y != bestY {
+			break
+		}
+		if tags[bestStart+nextOff]&1 == 0 {
+			return bestY >> 6, true, true
+		}
+		lastOff = nextOff
+	}
+	prevOut := bestStart + (firstOff+n-1)%n
+	nextOut := bestStart + (lastOff+1)%n
+	if tags[prevOut]&1 == 0 || tags[nextOut]&1 == 0 {
+		return bestY >> 6, true, true
+	}
+	return bestY >> 6, false, true
+}
+
+func (f *Face) estimateLatinStdHWFUnitsLocked() int32 {
+	if f.cmap == nil {
+		return 0
+	}
+	for _, ch := range []rune{'o', 'O'} {
+		gid := int(f.cmap.Lookup(ch))
+		if gid <= 0 || gid >= f.GetNumGlyphs() {
+			continue
+		}
+		res, err := f.loadGlyphInternal(gid, api.LoadNoScale|api.LoadNoHinting)
+		if err != nil || res.outline == nil || len(res.outline.Contours) < 2 {
+			continue
+		}
+		pts := res.outline.Points[:res.realPointCount]
+		c0End := res.outline.Contours[0]
+		c1End := res.outline.Contours[1]
+		if c0End < 2 || c1End <= c0End || c1End >= len(pts) {
+			continue
+		}
+		contourBoundsY := func(start, end int) (minY, maxY int32) {
+			minY, maxY = pts[start].Y, pts[start].Y
+			for i := start + 1; i <= end; i++ {
+				if pts[i].Y < minY {
+					minY = pts[i].Y
+				}
+				if pts[i].Y > maxY {
+					maxY = pts[i].Y
+				}
+			}
+			return minY >> 6, maxY >> 6
+		}
+		min0, max0 := contourBoundsY(0, c0End)
+		min1, max1 := contourBoundsY(c0End+1, c1End)
+		outerMin, outerMax := min0, max0
+		innerMin, innerMax := min1, max1
+		if max1-min1 > max0-min0 {
+			outerMin, outerMax = min1, max1
+			innerMin, innerMax = min0, max0
+		}
+		topW := outerMax - innerMax
+		botW := innerMin - outerMin
+		if topW > 0 && botW > 0 {
+			return (topW + botW + 1) / 2
+		}
+		if topW > 0 {
+			return topW
+		}
+		if botW > 0 {
+			return botW
+		}
+	}
+	return 0
+}
+
 func (f *Face) ensureLatinBluesLocked() []latinBlueZoneFU {
 	if f.latinBluesReady {
 		return f.latinBlues
 	}
 	f.latinBluesReady = true
-
-	sampleY := func(chars string, useMax bool) (int32, bool) {
-		var vals []int32
-		for _, ch := range chars {
-			if bb, ok := f.glyphBBoxFUnits(ch); ok {
-				if useMax {
-					vals = append(vals, bb.yMax)
-				} else {
-					vals = append(vals, bb.yMin)
-				}
-			}
-		}
-		return medianInt32(vals)
-	}
 
 	// Icon / symbol fonts either lack an ASCII space glyph or map Latin letters
 	// to uniform-height icon boxes (x-height >= cap-height). Do not fabricate
@@ -2599,60 +2746,104 @@ func (f *Face) ensureLatinBluesLocked() []latinBlueZoneFU {
 		return nil
 	}
 
+	// FreeType afblue.dat AF_BLUE_STRINGSET_LATN defines 6 vertical alignment
+	// zones in this exact order:
+	//   0: CAPITAL_TOP    ("THEZOCQS")
+	//   1: CAPITAL_BOTTOM ("HEZLOCUS")
+	//   2: SMALL_F_TOP    ("fijkdbh")
+	//   3: SMALL_TOP      ("xzroesc")  [x-height adjustment zone]
+	//   4: SMALL_BOTTOM   ("xzroesc")
+	//   5: SMALL_MINOR    ("pqgjy")    [descender zone]
+	type blueSpec struct {
+		chars     string
+		isTop     bool
+		isCap     bool
+		isAsc     bool
+		isXHeight bool
+		isBase    bool
+	}
+	specs := []blueSpec{
+		{chars: "THEZOCQS", isTop: true, isCap: true},
+		{chars: "HEZLOCUS", isTop: false, isBase: true},
+		{chars: "fijkdbh", isTop: true, isAsc: true},
+		{chars: "xzroesc", isTop: true, isXHeight: true},
+		{chars: "xzroesc", isTop: false, isBase: true},
+		{chars: "pqgjy", isTop: false},
+	}
+
 	var blues []latinBlueZoneFU
+	var capFlat, xFlat int32
+	hasCap, hasX := false, false
 
-	// Baseline zone (flat = 0, shoot from round bottoms).
-	baseShoot, ok := sampleY("OCGSoce", false)
-	if !ok || baseShoot > 0 {
-		baseShoot = 0
-	}
-	blues = append(blues, latinBlueZoneFU{ref: 0, shoot: baseShoot, isTop: false, isBase: true})
-
-	// Small x-height zone (flat from x, z, v, w; shoot from o, c, e, s).
-	xFlat, hasX := sampleY("xzvw", true)
-	if !hasX && f.hasBaseOS2 && f.os2.SxHeight > 0 {
-		xFlat = int32(f.os2.SxHeight)
-		hasX = true
-	}
-	if hasX && xFlat > 0 {
-		xShoot, ok := sampleY("oces", true)
-		if !ok || xShoot < xFlat {
-			xShoot = xFlat
+	for _, spec := range specs {
+		var flats, rounds []int32
+		for _, ch := range spec.chars {
+			if y, isRound, ok := f.glyphExtremumFUnits(ch, spec.isTop); ok {
+				if isRound {
+					rounds = append(rounds, y)
+				} else {
+					flats = append(flats, y)
+				}
+			}
 		}
-		blues = append(blues, latinBlueZoneFU{ref: xFlat, shoot: xShoot, isTop: true, isXHeight: true})
+		if len(flats) == 0 && len(rounds) == 0 {
+			if spec.isXHeight && f.hasBaseOS2 && f.os2.SxHeight > 0 {
+				flats = append(flats, int32(f.os2.SxHeight))
+			} else if spec.isCap && f.hasBaseOS2 && f.os2.SCapHeight > 0 {
+				flats = append(flats, int32(f.os2.SCapHeight))
+			} else {
+				continue
+			}
+		}
+
+		var ref, shoot int32
+		if m, ok := medianInt32(flats); ok {
+			ref = m
+		} else {
+			ref, _ = medianInt32(rounds)
+		}
+		if m, ok := medianInt32(rounds); ok {
+			shoot = m
+		} else {
+			shoot = ref
+		}
+
+		// FreeType af_latin_metrics_init_blues: when round overshoot lies on
+		// the wrong side of flat ref (e.g. 'i'/'j' dot below 'b'/'d'/'h'/'k'
+		// ascenders), collapse ref and shoot to their midpoint.
+		if shoot != ref {
+			overRef := shoot > ref
+			if spec.isTop != overRef {
+				ref = (shoot + ref) / 2
+				shoot = ref
+			}
+		}
+
+		if spec.isCap {
+			capFlat = ref
+			hasCap = true
+		}
+		if spec.isXHeight {
+			xFlat = ref
+			hasX = true
+		}
+		blues = append(blues, latinBlueZoneFU{
+			ref:       ref,
+			shoot:     shoot,
+			isTop:     spec.isTop,
+			isXHeight: spec.isXHeight,
+			isCap:     spec.isCap,
+			isAsc:     spec.isAsc,
+			isBase:    spec.isBase,
+		})
 	}
 
-	// Cap-height zone (flat from H, E, F, I, T, Z; shoot from O, C, G, Q, S).
-	capFlat, hasCap := sampleY("HEFITZ", true)
-	if !hasCap && f.hasBaseOS2 && f.os2.SCapHeight > 0 {
-		capFlat = int32(f.os2.SCapHeight)
-		hasCap = true
-	}
 	if hasX && hasCap && xFlat >= capFlat {
 		return nil
 	}
-	if hasCap && capFlat > 0 {
-		capShoot, ok := sampleY("OCGQS", true)
-		if !ok || capShoot < capFlat {
-			capShoot = capFlat
-		}
-		blues = append(blues, latinBlueZoneFU{ref: capFlat, shoot: capShoot, isTop: true, isCap: true})
-	}
-
-	// Descender zone: FreeType afblue.dat separates flat descenders ("pq")
-	// from round descender overshoots ("gjy") so round bowls like 'g' do not
-	// pull the flat descender reference down by a pixel.
-	if descFlat, ok := sampleY("pq", false); ok && descFlat < 0 {
-		descShoot, ok := sampleY("gjy", false)
-		if !ok || descShoot > descFlat {
-			descShoot = descFlat
-		}
-		blues = append(blues, latinBlueZoneFU{ref: descFlat, shoot: descShoot, isTop: false})
-	} else if descFlat, ok := sampleY("pgjqy", false); ok && descFlat < 0 {
-		blues = append(blues, latinBlueZoneFU{ref: descFlat, shoot: descFlat, isTop: false})
-	}
 
 	f.latinBlues = blues
+	f.latinStdHWFU = f.estimateLatinStdHWFUnitsLocked()
 	return blues
 }
 
@@ -2681,57 +2872,84 @@ func (f *Face) lightFontMetricsLocked(glyphIndex int) (*autofit.LightFontMetrics
 		return nil, f.yScale266
 	}
 
+	// Match FreeType aflatin.c af_latin_metrics_scale_dim:
+	// Adjust y_scale so the x-height overshoot (shoot) rounds with the +40 bias
+	// to an integer pixel, then scale all blue zones once at adjYScale.
 	adjYScale := f.yScale266
 	var scaleNum, scaleDen int32
 	for _, b := range bluesFU {
-		if !b.isXHeight || b.ref <= 0 {
+		if !b.isXHeight || b.shoot <= 0 {
 			continue
 		}
-		scaledX := ftmath.MulFix(b.ref, f.yScale266)
-		fittedX := (scaledX + 48) &^ 63
-		if scaledX > 0 && fittedX > 0 && fittedX != scaledX {
-			adjYScale = mulDivRound(f.yScale266, fittedX, scaledX)
+		scaledX := ftmath.MulFix(b.shoot, f.yScale266)
+		fittedX := (scaledX + 40) &^ 63
+		if scaledX > 0 && fittedX > 0 {
+			if fittedX != scaledX {
+				adjYScale = mulDivRound(f.yScale266, fittedX, scaledX)
+			}
 			scaleNum = fittedX
 			scaleDen = scaledX
 		}
 		break
 	}
 
-	var capRef26, capFitted int32
-	hasCapZone := false
 	zones := make([]autofit.LightBlueZone, 0, len(bluesFU))
 	for _, b := range bluesFU {
+		// Match FreeType af_latin_metrics_scale_dim AF_LATIN_BLUE_ACTIVE:
+		// compute scaled zone height directly from FUnits (shoot - ref) and
+		// disable the zone when it exceeds 3/4 px (48).
+		delta1 := b.shoot - b.ref
+		absDelta1 := delta1
+		if absDelta1 < 0 {
+			absDelta1 = -absDelta1
+		}
+		delta2 := ftmath.MulFix(absDelta1, adjYScale)
+		if delta2 > 48 {
+			continue
+		}
+		if delta2 < 32 {
+			delta2 = 0
+		} else if delta2 < 64 {
+			delta2 = 32 + (((delta2 - 32) + 16) &^ 31)
+		} else {
+			delta2 = roundToPixel26Dot6(delta2)
+		}
+		if delta1 < 0 {
+			delta2 = -delta2
+		}
+
 		ref26 := ftmath.MulFix(b.ref, adjYScale)
 		shoot26 := ftmath.MulFix(b.shoot, adjYScale)
 		var fitted int32
-		switch {
-		case b.isBase:
+		if b.isBase && b.ref == 0 {
 			fitted = 0
-		case b.isXHeight && scaleNum > 0:
-			fitted = scaleNum
-		case b.isAsc && hasCapZone && ref26-capRef26 < 48:
-			// Ascender is within 0.75px of cap height: align with cap zone rather than jumping +1px.
-			fitted = capFitted
-		default:
+		} else {
 			fitted = roundToPixel26Dot6(ref26)
 		}
-		if b.isCap {
-			capRef26 = ref26
-			capFitted = fitted
-			hasCapZone = true
-		}
 		zones = append(zones, autofit.LightBlueZone{
-			Ref:    ref26,
-			Shoot:  shoot26,
-			Fitted: fitted,
-			IsTop:  b.isTop,
+			Ref:            ref26,
+			Shoot:          shoot26,
+			Fitted:         fitted,
+			ShootFitted:    fitted + delta2,
+			RefFU:          b.ref,
+			ShootFU:        b.shoot,
+			HasShootFitted: true,
+			IsTop:          b.isTop,
+			IsXHeight:      b.isXHeight,
 		})
+	}
+
+	var stdHW26 int32
+	if f.latinStdHWFU > 0 {
+		stdHW26 = ftmath.MulFix(f.latinStdHWFU, adjYScale)
 	}
 
 	return &autofit.LightFontMetrics{
 		BlueZones: zones,
+		StdHW26:   stdHW26,
 		YScaleNum: scaleNum,
 		YScaleDen: scaleDen,
+		YScaleFix: adjYScale,
 	}, adjYScale
 }
 

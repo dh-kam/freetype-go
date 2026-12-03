@@ -124,3 +124,54 @@ func TestCanvas2DRendererSubpixelPhaseShiftsCoverageWithoutMutatingOutline(t *te
 		t.Fatalf("unexpected half-pixel coverage row: %v", row)
 	}
 }
+
+type testFloatOutline struct {
+	*core.Outline
+	floatPts [][2]float32
+}
+
+func (o *testFloatOutline) GetFloatPoints() [][2]float32 {
+	return o.floatPts
+}
+
+func TestCanvas2DRendererFloatOutlineProviderPrecisionAndPlacement(t *testing.T) {
+	// Two disjoint bars (non-convex) whose X coordinate has sub-1/64 fractional precision
+	// (0.25390625 = 65/256) that would truncate in 26.6.
+	base := &core.Outline{
+		Points: []api.Vector{
+			{X: 16, Y: 0}, {X: 64, Y: 0}, {X: 64, Y: 128}, {X: 16, Y: 128},
+			{X: 192, Y: 0}, {X: 256, Y: 0}, {X: 256, Y: 128}, {X: 192, Y: 128},
+		},
+		Tags:     []byte{1, 1, 1, 1, 1, 1, 1, 1},
+		Contours: []int{3, 7},
+	}
+	fo := &testFloatOutline{
+		Outline: base,
+		floatPts: [][2]float32{
+			{1.25390625, 0.0}, {2.0, 0.0}, {2.0, 2.0}, {1.25390625, 2.0},
+			{4.0, 0.0}, {5.0, 0.0}, {5.0, 2.0}, {4.0, 2.0},
+		},
+	}
+
+	c2d := NewCanvas2DRenderer()
+	c2d.SetGammaLUT(nil)
+	bmp, err := c2d.RenderOutline(fo, api.RenderRequest{
+		PointCount: 8,
+		Mode:       api.RenderModeNormal,
+		LoadFlags:  api.LoadRender,
+	})
+	if err != nil {
+		t.Fatalf("RenderOutline(FloatOutlineProvider) failed: %v", err)
+	}
+	left, top, placed := api.GetBitmapPlacement(bmp)
+	if !placed || left != 1 || top != 2 {
+		t.Fatalf("placement = (%d,%d,placed=%v), want (1,2,placed=true)", left, top, placed)
+	}
+	if bmp.GetWidth() != 4 || bmp.GetRows() != 2 {
+		t.Fatalf("size = %dx%d, want 4x2", bmp.GetWidth(), bmp.GetRows())
+	}
+	// Left bar spans [0.25390625, 1.0] -> width = 191/256 -> trapezoid_to_alpha = 191.
+	if got := bmp.GetBuffer()[0]; got != 191 {
+		t.Errorf("float sub-1/64 pixel coverage = %d, want 191", got)
+	}
+}

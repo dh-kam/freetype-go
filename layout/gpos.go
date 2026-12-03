@@ -301,14 +301,29 @@ func (g *GPOS) applySinglePos(lookup *LookupTable, glyphs []int, adjustments []a
 	syncPositionsToAdjustments(positions, adjustments)
 }
 
-func (g *GPOS) applySinglePosDetailed(lookup *LookupTable, glyphs []int, positions []GlyphPosition) {
-	for _, off := range lookup.getSubtableOffsets() {
+type parsedSinglePosSubtable struct {
+	format      uint16
+	coverage    CoverageTable
+	valueFormat uint16
+	valueSize   int
+	value1      ValueRecord
+	valueCount  uint16
+	valuesStart int
+}
+
+func (g *GPOS) parseSinglePosSubtables(lookup *LookupTable) []parsedSinglePosSubtable {
+	offsets := lookup.getSubtableOffsets()
+	subtables := make([]parsedSinglePosSubtable, 0, len(offsets))
+	for _, off := range offsets {
 		if !hasBytesAt(g.Data, off, 6) {
 			continue
 		}
 		d := g.Data[off:]
 		format := binary.BigEndian.Uint16(d[0:2])
 		coverageOff := binary.BigEndian.Uint16(d[2:4])
+		if coverageOff == 0 {
+			continue
+		}
 		coverageOffset, ok := resolveOffset(off, coverageOff)
 		if !ok {
 			continue
@@ -317,43 +332,68 @@ func (g *GPOS) applySinglePosDetailed(lookup *LookupTable, glyphs []int, positio
 		if err != nil {
 			continue
 		}
-
 		valueFormat := binary.BigEndian.Uint16(d[4:6])
+		valueSize := ValueRecordSize(valueFormat)
 
 		if format == 1 {
-			valueSize := ValueRecordSize(valueFormat)
 			if !hasBytesAt(g.Data, off, 6+valueSize) {
 				continue
 			}
 			vr, _ := ParseValueRecord(d[6:6+valueSize], valueFormat)
-			for i, gid := range glyphs {
-				if lookupIgnoresGlyph(g.GDEF, lookup, gid) {
-					continue
-				}
-				if coverage.GetIndex(gid) >= 0 {
-					applyValueRecordDetailed(positions, i, vr)
-				}
-			}
+			subtables = append(subtables, parsedSinglePosSubtable{
+				format:      1,
+				coverage:    coverage,
+				valueFormat: valueFormat,
+				valueSize:   valueSize,
+				value1:      vr,
+			})
 		} else if format == 2 {
 			if !hasBytesAt(g.Data, off, 8) {
 				continue
 			}
 			count := binary.BigEndian.Uint16(d[6:8])
-			valueSize := ValueRecordSize(valueFormat)
 			valuesStart := off + 8
 			if !hasBytesAt(g.Data, valuesStart, int(count)*valueSize) {
 				continue
 			}
-			for i, gid := range glyphs {
-				if lookupIgnoresGlyph(g.GDEF, lookup, gid) {
-					continue
-				}
-				idx := coverage.GetIndex(gid)
-				if idx >= 0 && idx < int(count) {
-					valueOff := valuesStart + idx*valueSize
-					vr, _ := ParseValueRecord(g.Data[valueOff:valueOff+valueSize], valueFormat)
-					applyValueRecordDetailed(positions, i, vr)
-				}
+			subtables = append(subtables, parsedSinglePosSubtable{
+				format:      2,
+				coverage:    coverage,
+				valueFormat: valueFormat,
+				valueSize:   valueSize,
+				valueCount:  count,
+				valuesStart: valuesStart,
+			})
+		}
+	}
+	return subtables
+}
+
+func (g *GPOS) applySinglePosDetailed(lookup *LookupTable, glyphs []int, positions []GlyphPosition) {
+	subtables := g.parseSinglePosSubtables(lookup)
+	if len(subtables) == 0 {
+		return
+	}
+
+	for i, gid := range glyphs {
+		if lookupIgnoresGlyph(g.GDEF, lookup, gid) {
+			continue
+		}
+		for si := range subtables {
+			st := &subtables[si]
+			idx := st.coverage.GetIndex(gid)
+			if idx < 0 {
+				continue
+			}
+			if st.format == 1 {
+				applyValueRecordDetailed(positions, i, st.value1)
+				break
+			}
+			if idx < int(st.valueCount) {
+				valueOff := st.valuesStart + idx*st.valueSize
+				vr, _ := ParseValueRecord(g.Data[valueOff:valueOff+st.valueSize], st.valueFormat)
+				applyValueRecordDetailed(positions, i, vr)
+				break
 			}
 		}
 	}
@@ -803,14 +843,35 @@ func (g *GPOS) applyPairAdj(lookup *LookupTable, glyphs []int, adjustments []api
 	syncPositionsToAdjustments(positions, adjustments)
 }
 
-func (g *GPOS) applyPairAdjDetailed(lookup *LookupTable, glyphs []int, positions []GlyphPosition) {
-	for _, off := range lookup.getSubtableOffsets() {
+type parsedPairPosSubtable struct {
+	format             uint16
+	off                int
+	coverage           CoverageTable
+	valFormat1         uint16
+	valFormat2         uint16
+	valueSize1         int
+	valueSize2         int
+	pairSetCount       uint16
+	classDef1          ClassDefTable
+	classDef2          ClassDefTable
+	class1Count        uint16
+	class2Count        uint16
+	classRecordsOffset int
+}
+
+func (g *GPOS) parsePairPosSubtables(lookup *LookupTable) []parsedPairPosSubtable {
+	offsets := lookup.getSubtableOffsets()
+	subtables := make([]parsedPairPosSubtable, 0, len(offsets))
+	for _, off := range offsets {
 		if !hasBytesAt(g.Data, off, 8) {
 			continue
 		}
 		d := g.Data[off:]
 		format := binary.BigEndian.Uint16(d[0:2])
 		coverageOff := binary.BigEndian.Uint16(d[2:4])
+		if coverageOff == 0 {
+			continue
+		}
 		coverageOffset, ok := resolveOffset(off, coverageOff)
 		if !ok {
 			continue
@@ -822,8 +883,10 @@ func (g *GPOS) applyPairAdjDetailed(lookup *LookupTable, glyphs []int, positions
 
 		valFormat1 := binary.BigEndian.Uint16(d[4:6])
 		valFormat2 := binary.BigEndian.Uint16(d[6:8])
+		valueSize1 := ValueRecordSize(valFormat1)
+		valueSize2 := ValueRecordSize(valFormat2)
 
-		if format == 1 { // Adjustments for Glyph Pairs
+		if format == 1 {
 			if !hasBytesAt(g.Data, off, 10) {
 				continue
 			}
@@ -831,48 +894,17 @@ func (g *GPOS) applyPairAdjDetailed(lookup *LookupTable, glyphs []int, positions
 			if !hasBytesAt(g.Data, off, 10+int(pairSetCount)*2) {
 				continue
 			}
-
-			for i := 0; i < len(glyphs); i++ {
-				if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[i]) {
-					continue
-				}
-				secondIndex := nextLookupGlyphIndex(g.GDEF, lookup, glyphs, i+1)
-				if secondIndex < 0 {
-					continue
-				}
-				gid1 := glyphs[i]
-				gid2 := glyphs[secondIndex]
-				covIdx := coverage.GetIndex(gid1)
-				if covIdx >= 0 && covIdx < int(pairSetCount) {
-					pairSetRel := binary.BigEndian.Uint16(d[10+covIdx*2 : 12+covIdx*2])
-					psOff, ok := resolveOffset(off, pairSetRel)
-					if !ok || !hasBytesAt(g.Data, psOff, 2) {
-						continue
-					}
-					psd := g.Data[psOff:]
-					pairValueCount := binary.BigEndian.Uint16(psd[0:2])
-
-					curr := psOff + 2
-					for j := 0; j < int(pairValueCount); j++ {
-						size1 := ValueRecordSize(valFormat1)
-						size2 := ValueRecordSize(valFormat2)
-						if !hasBytesAt(g.Data, curr, 2+size1+size2) {
-							break
-						}
-						secondGlyph := binary.BigEndian.Uint16(g.Data[curr : curr+2])
-						if int(secondGlyph) == gid2 {
-							vr1, size1 := ParseValueRecord(g.Data[curr+2:], valFormat1)
-							vr2, _ := ParseValueRecord(g.Data[curr+2+size1:], valFormat2)
-
-							applyValueRecordDetailed(positions, i, vr1)
-							applyValueRecordDetailed(positions, secondIndex, vr2)
-							break
-						}
-						curr += 2 + size1 + size2
-					}
-				}
-			}
-		} else if format == 2 { // Class Pair Adjustment
+			subtables = append(subtables, parsedPairPosSubtable{
+				format:       1,
+				off:          off,
+				coverage:     coverage,
+				valFormat1:   valFormat1,
+				valFormat2:   valFormat2,
+				valueSize1:   valueSize1,
+				valueSize2:   valueSize2,
+				pairSetCount: pairSetCount,
+			})
+		} else if format == 2 {
 			if !hasBytesAt(g.Data, off, 16) {
 				continue
 			}
@@ -884,59 +916,128 @@ func (g *GPOS) applyPairAdjDetailed(lookup *LookupTable, glyphs []int, positions
 				continue
 			}
 
-			classDef1Offset, ok := resolveOffset(off, classDef1Off)
-			if !ok {
-				continue
+			var classDef1 ClassDefTable = zeroClassDef{}
+			if classDef1Off != 0 {
+				classDef1Offset, ok := resolveOffset(off, classDef1Off)
+				if !ok {
+					continue
+				}
+				classDef1, err = parseClassDef(g.Data, classDef1Offset)
+				if err != nil {
+					continue
+				}
 			}
-			classDef2Offset, ok := resolveOffset(off, classDef2Off)
-			if !ok {
-				continue
+			var classDef2 ClassDefTable = zeroClassDef{}
+			if classDef2Off != 0 {
+				classDef2Offset, ok := resolveOffset(off, classDef2Off)
+				if !ok {
+					continue
+				}
+				classDef2, err = parseClassDef(g.Data, classDef2Offset)
+				if err != nil {
+					continue
+				}
 			}
-			classDef1, err := parseClassDef(g.Data, classDef1Offset)
-			if err != nil {
-				continue
-			}
-			classDef2, err := parseClassDef(g.Data, classDef2Offset)
-			if err != nil {
+
+			subtables = append(subtables, parsedPairPosSubtable{
+				format:             2,
+				off:                off,
+				coverage:           coverage,
+				valFormat1:         valFormat1,
+				valFormat2:         valFormat2,
+				valueSize1:         valueSize1,
+				valueSize2:         valueSize2,
+				classDef1:          classDef1,
+				classDef2:          classDef2,
+				class1Count:        class1Count,
+				class2Count:        class2Count,
+				classRecordsOffset: off + 16,
+			})
+		}
+	}
+	return subtables
+}
+
+func (g *GPOS) applyPairAdjDetailed(lookup *LookupTable, glyphs []int, positions []GlyphPosition) {
+	subtables := g.parsePairPosSubtables(lookup)
+	if len(subtables) == 0 {
+		return
+	}
+
+	for i := 0; i < len(glyphs); i++ {
+		if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[i]) {
+			continue
+		}
+		secondIndex := nextLookupGlyphIndex(g.GDEF, lookup, glyphs, i+1)
+		if secondIndex < 0 {
+			continue
+		}
+		gid1 := glyphs[i]
+		gid2 := glyphs[secondIndex]
+
+		for si := range subtables {
+			st := &subtables[si]
+			covIdx := st.coverage.GetIndex(gid1)
+			if covIdx < 0 {
 				continue
 			}
 
-			valueSize1 := ValueRecordSize(valFormat1)
-			valueSize2 := ValueRecordSize(valFormat2)
-			class2RecordSize := valueSize1 + valueSize2
-			if class2RecordSize == 0 {
-				continue
-			}
-
-			classRecordsOffset := off + 16
-			for i := 0; i < len(glyphs); i++ {
-				if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[i]) {
+			if st.format == 1 {
+				if covIdx >= int(st.pairSetCount) {
 					continue
 				}
-				secondIndex := nextLookupGlyphIndex(g.GDEF, lookup, glyphs, i+1)
-				if secondIndex < 0 {
+				pairSetRel := binary.BigEndian.Uint16(g.Data[st.off+10+covIdx*2 : st.off+12+covIdx*2])
+				psOff, ok := resolveOffset(st.off, pairSetRel)
+				if !ok || !hasBytesAt(g.Data, psOff, 2) {
 					continue
 				}
-				if coverage.GetIndex(glyphs[i]) < 0 {
+				pairValueCount := binary.BigEndian.Uint16(g.Data[psOff : psOff+2])
+				recordSize := 2 + st.valueSize1 + st.valueSize2
+				curr := psOff + 2
+				matched := false
+				for j := 0; j < int(pairValueCount); j++ {
+					if !hasBytesAt(g.Data, curr, recordSize) {
+						break
+					}
+					secondGlyph := binary.BigEndian.Uint16(g.Data[curr : curr+2])
+					if int(secondGlyph) == gid2 {
+						vr1, _ := ParseValueRecord(g.Data[curr+2:curr+2+st.valueSize1], st.valFormat1)
+						vr2, _ := ParseValueRecord(g.Data[curr+2+st.valueSize1:curr+recordSize], st.valFormat2)
+						applyValueRecordDetailed(positions, i, vr1)
+						applyValueRecordDetailed(positions, secondIndex, vr2)
+						matched = true
+						break
+					}
+					curr += recordSize
+				}
+				if matched {
+					if st.valFormat2 != 0 {
+						i = secondIndex
+					}
+					break
+				}
+			} else if st.format == 2 {
+				class1 := st.classDef1.GetClass(gid1)
+				class2 := st.classDef2.GetClass(gid2)
+				if class1 < 0 || class1 >= int(st.class1Count) || class2 < 0 || class2 >= int(st.class2Count) {
 					continue
 				}
-
-				class1 := classDef1.GetClass(glyphs[i])
-				class2 := classDef2.GetClass(glyphs[secondIndex])
-				if class1 < 0 || class1 >= int(class1Count) || class2 < 0 || class2 >= int(class2Count) {
-					continue
+				class2RecordSize := st.valueSize1 + st.valueSize2
+				if class2RecordSize > 0 {
+					pairIndex := class1*int(st.class2Count) + class2
+					recordOffset := st.classRecordsOffset + pairIndex*class2RecordSize
+					if recordOffset < st.classRecordsOffset || !hasBytesAt(g.Data, recordOffset, class2RecordSize) {
+						continue
+					}
+					vr1, _ := ParseValueRecord(g.Data[recordOffset:recordOffset+st.valueSize1], st.valFormat1)
+					vr2, _ := ParseValueRecord(g.Data[recordOffset+st.valueSize1:recordOffset+class2RecordSize], st.valFormat2)
+					applyValueRecordDetailed(positions, i, vr1)
+					applyValueRecordDetailed(positions, secondIndex, vr2)
 				}
-
-				pairIndex := class1*int(class2Count) + class2
-				recordOffset := classRecordsOffset + pairIndex*class2RecordSize
-				if recordOffset < classRecordsOffset || !hasBytesAt(g.Data, recordOffset, class2RecordSize) {
-					continue
+				if st.valFormat2 != 0 {
+					i = secondIndex
 				}
-
-				vr1, _ := ParseValueRecord(g.Data[recordOffset:recordOffset+valueSize1], valFormat1)
-				vr2, _ := ParseValueRecord(g.Data[recordOffset+valueSize1:recordOffset+class2RecordSize], valFormat2)
-				applyValueRecordDetailed(positions, i, vr1)
-				applyValueRecordDetailed(positions, secondIndex, vr2)
+				break
 			}
 		}
 	}
@@ -959,11 +1060,7 @@ func (g *GPOS) applyExtensionPos(lookup *LookupTable, glyphs []int, adjustments 
 }
 
 func (g *GPOS) applyExtensionPosDetailed(lookup *LookupTable, glyphs []int, positions []GlyphPosition) {
-	for _, off := range lookup.getSubtableOffsets() {
-		extensionLookup, ok := parseExtensionLookup(g.Data, off, lookup.Flag, lookup.MarkFilteringSet, 9)
-		if !ok {
-			continue
-		}
-		g.applyLookupDetailed(extensionLookup, glyphs, positions)
+	if resolved, ok := resolveExtensionLookup(g.Data, lookup, 9); ok {
+		g.applyLookupDetailed(resolved, glyphs, positions)
 	}
 }
