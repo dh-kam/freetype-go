@@ -13,7 +13,7 @@ GO_RELEASE_FLAGS ?= -trimpath -ldflags="-s -w"
 CGO_DEBUG_ENABLED ?= 0
 CGO_RELEASE_ENABLED ?= 0
 FUZZTIME ?= 5s
-FUZZ_PKGS ?= ./fuzz
+FUZZ_PKGS ?= ./fuzz ./sfnt ./cff ./type1
 COVERAGE_OUT ?= coverage.out
 CONFORMANCE_TOOL ?= ./tools/conformance
 CONFORMANCE_FONT ?=
@@ -129,8 +129,15 @@ wasm:
 fuzz-smoke:
 	@set -e; \
 	for pkg in $(FUZZ_PKGS); do \
-		echo "==> fuzz $$pkg"; \
-		$(GO) test $$pkg -run=^$$ -fuzz=Fuzz -fuzztime=$(FUZZTIME); \
+		targets="$$($(GO) test -list='^Fuzz' $$pkg | grep '^Fuzz' || true)"; \
+		if [ -z "$$targets" ]; then \
+			echo "==> fuzz $$pkg: no Fuzz* targets found" >&2; \
+			exit 1; \
+		fi; \
+		for target in $$targets; do \
+			echo "==> fuzz $$pkg $$target"; \
+			$(GO) test $$pkg -run=^$$ -fuzz="^$${target}$$" -fuzztime=$(FUZZTIME); \
+		done; \
 	done
 
 coverage:

@@ -34,3 +34,14 @@ jobs:
 
       - name: Fuzz Smoke
         run: make fuzz-smoke FUZZTIME=2s
+
+      - name: Build WASM
+        run: make wasm
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: JS Lint & Tests
+        run: npm run lint && npm run build

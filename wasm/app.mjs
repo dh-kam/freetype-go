@@ -18,6 +18,8 @@ import {
 } from './diff_engine.mjs';
 
 const MANIFEST_URL = 'fonts/manifest.json';
+const MAX_BACKGROUND_PRELOAD_FONTS = 4;
+const MAX_PRELOAD_FONT_BYTES = 128 * 1024;
 
 const state = {
   wasmReady: false,
@@ -27,6 +29,8 @@ const state = {
   categoryFilter: 'all', // 'all' | 'sans' | 'serif' | 'mono' | 'nerd-icons'
   searchQuery: '',
   preloadGeneration: 0,
+  preloadActive: false,
+  preloadTargetCount: 0,
   viewMode: 'compare', // 'compare' | 'single'
   surface: 'light', // 'light' | 'dark'
   diffMode: 'xor', // 'xor' | 'signed' | 'hamming'
@@ -303,19 +307,28 @@ function updateLibraryHeader() {
   const summary = computePreloadSummary(state.fonts);
   els.fontCount.textContent = String(summary.total);
 
-  if (summary.isPreloading) {
+  if (state.preloadActive && state.preloadTargetCount > 0) {
+    const preloaded = Math.min(summary.builtInLoaded, state.preloadTargetCount);
+    const pct = Math.min(100, Math.round((preloaded / state.preloadTargetCount) * 100));
     els.libraryTitlePrefix.textContent = '';
-    els.libraryTitleSuffix.textContent = ` fonts (preloading ${summary.builtInLoaded}/${summary.builtInTotal}...)`;
+    els.libraryTitleSuffix.textContent = ` fonts (preloading ${preloaded}/${state.preloadTargetCount}...)`;
     els.preloadBarWrap.hidden = false;
-    els.preloadBarFill.style.width = `${summary.progressPct}%`;
+    els.preloadBarFill.style.width = `${pct}%`;
+    els.libraryTitle.title = `${summary.total} fonts (preloading ${preloaded}/${state.preloadTargetCount} featured...)`;
+  } else if (summary.builtInPending > 0) {
+    els.libraryTitlePrefix.textContent = 'Fonts (';
+    els.libraryTitleSuffix.textContent = `) · ${summary.loadedTotal} loaded`;
+    els.preloadBarWrap.hidden = true;
+    els.preloadBarFill.style.width = '100%';
+    els.libraryTitle.title = `Fonts (${summary.total}) · ${summary.loadedTotal} loaded, ${summary.builtInPending} on demand`;
   } else {
     els.libraryTitlePrefix.textContent = 'Loaded Fonts (';
     els.libraryTitleSuffix.textContent = ')';
     els.preloadBarWrap.hidden = true;
     els.preloadBarFill.style.width = '100%';
+    els.libraryTitle.title = formatLibraryHeaderText(summary);
   }
 
-  els.libraryTitle.title = formatLibraryHeaderText(summary);
   els.clearFontsBtn.hidden = summary.total === 0;
   const manifestCount = state.manifest && Array.isArray(state.manifest.fonts) ? state.manifest.fonts.length : 0;
   els.reloadBuiltInBtn.hidden = !(manifestCount > 0 && summary.builtInTotal === 0);
@@ -348,6 +361,16 @@ function populateFontItemContent(li, font) {
       errBadge.className = 'font-badge font-badge-error';
       errBadge.textContent = 'Error';
       badgesEl.appendChild(errBadge);
+    } else if (font.loadStatus === 'loaded') {
+      const loadedBadge = document.createElement('span');
+      loadedBadge.className = 'font-badge font-badge-custom';
+      loadedBadge.textContent = 'Loaded';
+      badgesEl.appendChild(loadedBadge);
+    } else {
+      const pendingBadge = document.createElement('span');
+      pendingBadge.className = 'font-badge font-badge-builtin';
+      pendingBadge.textContent = 'Click to load';
+      badgesEl.appendChild(pendingBadge);
     }
     const originBadge = document.createElement('span');
     originBadge.className = font.builtIn ? 'font-badge font-badge-builtin' : 'font-badge font-badge-custom';
@@ -386,7 +409,7 @@ function populateFontItemContent(li, font) {
       submetaEl.textContent = font.loadError || 'Click to retry loading';
     }
   } else {
-    const statusLabel = font.loadStatus === 'loading' ? 'Loading into WASM...' : 'Queued · click to load';
+    const statusLabel = font.loadStatus === 'loading' ? 'Loading into WASM...' : 'Click to load';
     if (metaEl) {
       metaEl.textContent = [font.format || 'WOFF2', formatBytes(font.byteLength || 0), statusLabel].join(' · ');
     }
@@ -620,23 +643,48 @@ async function selectFont(font) {
 }
 
 async function startBackgroundPreload(generation) {
-  // Progressive background preloading with main-thread yields so clicks and
-  // scrolling stay responsive; clicking any pending font jumps the queue.
-  while (generation === state.preloadGeneration && state.wasmReady) {
-    const nextPending = state.fonts.find((f) => f.builtIn && f.loadStatus === 'pending');
-    if (!nextPending) {
-      break;
+  // Bounded smart preload: warm only a small set of lightweight featured fonts
+  // (up to MAX_BACKGROUND_PRELOAD_FONTS total, skipping multi-MB Nerd Fonts)
+  // so mobile/low-RAM devices never OOM. All remaining catalog fonts stay
+  // listed in the sidebar and load instantly on click.
+  const lightweightPending = state.fonts
+    .filter((f) => f.builtIn && f.loadStatus === 'pending' && (f.byteLength || 0) <= MAX_PRELOAD_FONT_BYTES);
+  const alreadyLoaded = state.fonts.filter((f) => f.builtIn && f.loadStatus === 'loaded').length;
+  const remainingBudget = Math.max(0, MAX_BACKGROUND_PRELOAD_FONTS - alreadyLoaded);
+  const preloadQueue = lightweightPending.slice(0, remainingBudget);
+
+  if (preloadQueue.length === 0) {
+    if (generation === state.preloadGeneration) {
+      state.preloadActive = false;
+      state.preloadTargetCount = 0;
+      updateLibraryHeader();
     }
-    await yieldForBackground();
-    if (generation !== state.preloadGeneration || !state.wasmReady) {
-      break;
-    }
-    if (nextPending.loadStatus === 'pending') {
-      await ensureFontLoaded(nextPending);
-    }
+    return;
   }
-  if (generation === state.preloadGeneration) {
-    updateLibraryHeader();
+
+  state.preloadActive = true;
+  state.preloadTargetCount = alreadyLoaded + preloadQueue.length;
+  updateLibraryHeader();
+
+  try {
+    for (const nextPending of preloadQueue) {
+      if (generation !== state.preloadGeneration || !state.wasmReady) {
+        break;
+      }
+      await yieldForBackground();
+      if (generation !== state.preloadGeneration || !state.wasmReady) {
+        break;
+      }
+      if (nextPending.loadStatus === 'pending') {
+        await ensureFontLoaded(nextPending);
+      }
+    }
+  } finally {
+    if (generation === state.preloadGeneration) {
+      state.preloadActive = false;
+      state.preloadTargetCount = 0;
+      updateLibraryHeader();
+    }
   }
 }
 
@@ -744,6 +792,8 @@ function removeFont(fontId) {
 
 function clearAllFonts() {
   state.preloadGeneration++;
+  state.preloadActive = false;
+  state.preloadTargetCount = 0;
   for (const font of state.fonts) {
     disposeFontResources(font);
   }
@@ -1197,14 +1247,15 @@ async function onDropFiles(e) {
 
 window.addEventListener('drop', onDropFiles);
 
-// Initialize WASM
+// Initialize WASM (use standard HTTP caching + ETag revalidation so browsers
+// reuse compiled WebAssembly modules across visits).
 updateDiffLegend();
 const go = new Go();
-const wasmUrl = `freetype.wasm?v=${Date.now()}`;
-const wasmFetch = fetch(wasmUrl, { cache: 'no-store' });
+const wasmUrl = 'freetype.wasm';
+const wasmFetch = fetch(wasmUrl);
 (typeof WebAssembly.instantiateStreaming === 'function'
   ? WebAssembly.instantiateStreaming(wasmFetch, go.importObject).catch(async () => {
-      const resp = await fetch(wasmUrl, { cache: 'no-store' });
+      const resp = await fetch(wasmUrl);
       const bytes = await resp.arrayBuffer();
       return WebAssembly.instantiate(bytes, go.importObject);
     })
