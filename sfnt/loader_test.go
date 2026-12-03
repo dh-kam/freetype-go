@@ -2141,18 +2141,27 @@ func TestLoadGlyphDoesNotSetScanModeTagWhenScanControlDisabled(t *testing.T) {
 
 func TestLoadGlyphPassesRenderTargetToVM(t *testing.T) {
 	glyph := simpleOnePointGlyphData(50, 0, []byte{
-		0xB0, 0, // PUSHB CVT index
+		0xB0, 0, // PUSHB CVT index 0
 		0xB0, 0x20, // PUSHB GETINFO grayscale selector
-		0x88, // GETINFO
-		0x44, // WCVTP
+		0x88,    // GETINFO (returns 1<<12 = 4096 for LCD)
+		0x44,    // WCVTP (writes 4096 into glyph-local VM CVT[0])
+		0x00,    // SVTCA[y] (Y-axis moves are permitted under v40 LCD subpixel hinting)
+		0xB0, 0, // PUSHB point 0
+		0xB0, 0, // PUSHB CVT index 0
+		0x3E, // MIAP[0] (moves point 0 Y to VM CVT[0])
 	})
 	face := loadSingleGlyphProgramFace(t, glyph)
 
-	if _, err := face.LoadGlyph(0, api.LoadTargetLCD); err != nil {
+	slot, err := face.LoadGlyph(0, api.LoadTargetLCD)
+	if err != nil {
 		t.Fatalf("LoadGlyph failed: %v", err)
 	}
-	if got, want := face.scaledCVT[0], int32(1<<12); got != want {
-		t.Fatalf("GETINFO grayscale CVT[0] = %d, want %d", got, want)
+	pts := slot.GetOutline().GetPoints()
+	if len(pts) != 1 || pts[0].Y != int32(1<<12) {
+		t.Fatalf("GETINFO grayscale point Y = %+v, want %d", pts, int32(1<<12))
+	}
+	if got := face.scaledCVT[0]; got != 0 {
+		t.Fatalf("glyph WCVTP polluted shared face.scaledCVT[0] = %d, want 0", got)
 	}
 }
 
@@ -3244,5 +3253,310 @@ func TestLightFontMetricsSingleScaleAndActiveCutoff(t *testing.T) {
 	m24, _ := faceJB.lightFontMetricsLocked(1)
 	if len(m24.BlueZones) != 1 || !m24.BlueZones[0].IsXHeight {
 		t.Fatalf("24px active blue zones = %+v, want only x-height zone (ascender delta2>48 inactive)", m24.BlueZones)
+	}
+}
+
+func TestGlyphProgramCVTWritesDoNotPolluteSubsequentGlyphs(t *testing.T) {
+	// Glyph 0 writes 5120 into CVT[0] via WCVTP, then applies MIAP[0].
+	g0 := simpleOnePointGlyphData(10, 0, []byte{
+		0xB0, 0, // PUSHB CVT index 0
+		0xB8, 0x14, 0x00, // PUSHW 5120
+		0x44,    // WCVTP
+		0x01,    // SVTCA[x]
+		0xB0, 0, // PUSHB point 0
+		0xB0, 0, // PUSHB CVT index 0
+		0x3E, // MIAP[0]
+	})
+	// Glyph 1 reads CVT[0] via MIAP[0] without writing it; must see prep's 128, not glyph 0's 5120.
+	g1 := simpleOnePointGlyphData(10, 0, []byte{
+		0x01,    // SVTCA[x]
+		0xB0, 0, // PUSHB point 0
+		0xB0, 0, // PUSHB CVT index 0
+		0x3E, // MIAP[0]
+	})
+	prep := []byte{
+		0xB0, 0, // PUSHB CVT index 0
+		0xB0, 128, // PUSHB 128
+		0x44, // WCVTP
+	}
+	cvt := make([]byte, 2)
+	glyf, loca := buildGlyfAndLongLoca(g0, g1)
+	font := buildMinimalSFNT(t, []sfntTestTable{
+		{tag: "head", data: buildTestHead(1000, 1)},
+		{tag: "maxp", data: buildTestMaxp(2)},
+		{tag: "hhea", data: buildTestHhea(2)},
+		{tag: "hmtx", data: buildTestHmtx([]HMetric{{AdvanceWidth: 500}, {AdvanceWidth: 500}})},
+		{tag: "loca", data: loca},
+		{tag: "glyf", data: glyf},
+		{tag: "cvt ", data: cvt},
+		{tag: "prep", data: prep},
+	})
+	loader := NewLoader(core.NewSystem())
+	loaded, err := loader.LoadFace(&mockStream{data: font})
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	face := loaded.(*Face)
+	if err := face.SetPixelSizes(16, 16); err != nil {
+		t.Fatalf("SetPixelSizes failed: %v", err)
+	}
+
+	slot0, err := face.LoadGlyph(0, api.LoadTargetMono)
+	if err != nil {
+		t.Fatalf("LoadGlyph(0) failed: %v", err)
+	}
+	if got := slot0.GetOutline().GetPoints()[0].X; got != 5120 {
+		t.Fatalf("glyph 0 X = %d, want 5120", got)
+	}
+	if got := face.scaledCVT[0]; got != 128 {
+		t.Fatalf("face.scaledCVT[0] after glyph 0 = %d, want prep value 128", got)
+	}
+
+	slot1, err := face.LoadGlyph(1, api.LoadTargetMono)
+	if err != nil {
+		t.Fatalf("LoadGlyph(1) failed: %v", err)
+	}
+	if got := slot1.GetOutline().GetPoints()[0].X; got != 128 {
+		t.Fatalf("glyph 1 X = %d, want prep value 128 (glyph 0 polluted CVT!)", got)
+	}
+}
+
+func TestCompositeGlyphTwoByTwoAndScaledComponentOffset(t *testing.T) {
+	// Matches C FreeType verified outputs on point (100, 200) with offset (40, 80):
+	//   2x2 unscaled_off (a=1, b=0.5, c=0.25, d=1):          (190, 330)
+	//   2x2 SCALED_OFF   (a=1, b=0.5, c=0.25, d=1):          (191, 339)
+	//   scale 0.5 unscaled_off:                              (90, 180)
+	//   scale 0.5 SCALED_OFF:                                (70, 140)
+	//   xy_scale (0.5, 1.5) SCALED_OFF:                      (70, 420)
+	//   2x2 rot90 (a=0, b=1, c=-1, d=0) SCALED_OFF:          (-160, 180)
+	buildComp := func(flags uint16, arg1, arg2 int16, matrix ...int16) []byte {
+		buf := make([]byte, 10+4+4+len(matrix)*2)
+		binary.BigEndian.PutUint16(buf[0:2], 0xFFFF) // composite
+		off := 10
+		binary.BigEndian.PutUint16(buf[off:off+2], flags)
+		binary.BigEndian.PutUint16(buf[off+2:off+4], 0) // subGlyphIndex = 0
+		off += 4
+		binary.BigEndian.PutUint16(buf[off:off+2], uint16(arg1))
+		binary.BigEndian.PutUint16(buf[off+2:off+4], uint16(arg2))
+		off += 4
+		for _, m := range matrix {
+			binary.BigEndian.PutUint16(buf[off:off+2], uint16(m))
+			off += 2
+		}
+		return buf
+	}
+
+	g0 := simpleOnePointGlyphData(100, 200, nil)
+	cases := []struct {
+		name  string
+		glyph []byte
+		wantX int32
+		wantY int32
+	}{
+		{
+			name:  "2x2_unscaled_offset",
+			glyph: buildComp(ARG_1_AND_2_ARE_WORDS|ARGS_ARE_XY_VALUES|WE_HAVE_A_TWO_BY_TWO, 40, 80, 16384, 8192, 4096, 16384),
+			wantX: 190, wantY: 330,
+		},
+		{
+			name:  "2x2_scaled_offset",
+			glyph: buildComp(ARG_1_AND_2_ARE_WORDS|ARGS_ARE_XY_VALUES|WE_HAVE_A_TWO_BY_TWO|SCALED_COMPONENT_OFFSET, 40, 80, 16384, 8192, 4096, 16384),
+			wantX: 191, wantY: 339,
+		},
+		{
+			name:  "scale_unscaled_offset",
+			glyph: buildComp(ARG_1_AND_2_ARE_WORDS|ARGS_ARE_XY_VALUES|WE_HAVE_A_SCALE, 40, 80, 8192),
+			wantX: 90, wantY: 180,
+		},
+		{
+			name:  "scale_scaled_offset",
+			glyph: buildComp(ARG_1_AND_2_ARE_WORDS|ARGS_ARE_XY_VALUES|WE_HAVE_A_SCALE|SCALED_COMPONENT_OFFSET, 40, 80, 8192),
+			wantX: 70, wantY: 140,
+		},
+		{
+			name:  "xy_scale_scaled_offset",
+			glyph: buildComp(ARG_1_AND_2_ARE_WORDS|ARGS_ARE_XY_VALUES|WE_HAVE_AN_X_AND_Y_SCALE|SCALED_COMPONENT_OFFSET, 40, 80, 8192, 24576),
+			wantX: 70, wantY: 420,
+		},
+		{
+			name:  "rot90_scaled_offset",
+			glyph: buildComp(ARG_1_AND_2_ARE_WORDS|ARGS_ARE_XY_VALUES|WE_HAVE_A_TWO_BY_TWO|SCALED_COMPONENT_OFFSET, 40, 80, 0, 16384, -16384, 0),
+			wantX: -160, wantY: 180,
+		},
+	}
+
+	glyphs := make([][]byte, 1+len(cases))
+	glyphs[0] = g0
+	hmetrics := make([]HMetric, 1+len(cases))
+	hmetrics[0] = HMetric{AdvanceWidth: 500}
+	for i, tc := range cases {
+		glyphs[1+i] = tc.glyph
+		hmetrics[1+i] = HMetric{AdvanceWidth: 500}
+	}
+
+	glyf, loca := buildGlyfAndLongLoca(glyphs...)
+	font := buildMinimalSFNT(t, []sfntTestTable{
+		{tag: "head", data: buildTestHead(1000, 1)},
+		{tag: "maxp", data: buildTestMaxp(uint16(len(glyphs)))},
+		{tag: "hhea", data: buildTestHhea(uint16(len(glyphs)))},
+		{tag: "hmtx", data: buildTestHmtx(hmetrics)},
+		{tag: "loca", data: loca},
+		{tag: "glyf", data: glyf},
+	})
+	loader := NewLoader(core.NewSystem())
+	face, err := loader.LoadFace(&mockStream{data: font})
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			slot, err := face.LoadGlyph(1+i, api.LoadNoScale)
+			if err != nil {
+				t.Fatalf("LoadGlyph(%d) failed: %v", 1+i, err)
+			}
+			pts := slot.GetOutline().GetPoints()
+			if len(pts) != 1 {
+				t.Fatalf("point count = %d, want 1", len(pts))
+			}
+			gotX := pts[0].X >> 6
+			gotY := pts[0].Y >> 6
+			if gotX != tc.wantX || gotY != tc.wantY {
+				t.Fatalf("got (%d, %d), want (%d, %d)", gotX, gotY, tc.wantX, tc.wantY)
+			}
+		})
+	}
+}
+
+func TestDriverHandlesAppleSFNTMagic(t *testing.T) {
+	loader := NewLoader(core.NewSystem())
+	for _, tc := range []struct {
+		name  string
+		magic uint32
+		want  bool
+	}{
+		{"ttf", 0x00010000, true},
+		{"otto", 0x4F54544F, true},
+		{"ttcf", tagTTCF, true},
+		{"apple_true", 0x74727565, true},
+		{"apple_typ1", 0x74797031, true},
+		{"invalid", 0xDEADBEEF, false},
+	} {
+		buf := make([]byte, 4)
+		binary.BigEndian.PutUint32(buf, tc.magic)
+		if got := loader.Handles(&mockStream{data: buf}); got != tc.want {
+			t.Errorf("Handles(%s %#x) = %v, want %v", tc.name, tc.magic, got, tc.want)
+		}
+	}
+
+	// Verify an Apple 'true' SFNT actually loads via LoadFace.
+	font := buildMinimalSFNT(t, []sfntTestTable{
+		{tag: "head", data: buildTestHead(1000, 1)},
+		{tag: "maxp", data: buildTestMaxp(1)},
+	})
+	binary.BigEndian.PutUint32(font[0:4], 0x74727565) // 'true'
+	if !loader.Handles(&mockStream{data: font}) {
+		t.Fatal("expected loader to handle 'true' font")
+	}
+	if _, err := loader.LoadFace(&mockStream{data: font}); err != nil {
+		t.Fatalf("LoadFace on 'true' SFNT failed: %v", err)
+	}
+}
+
+func TestFaceGetGlyphVariationIndex(t *testing.T) {
+	base := makeCMapFormat4Range('A', 'C', -int16('A')+1) // A->1, B->2, C->3
+
+	variation := make([]byte, 49)
+	binary.BigEndian.PutUint16(variation[0:2], 14)
+	binary.BigEndian.PutUint32(variation[2:6], uint32(len(variation)))
+	binary.BigEndian.PutUint32(variation[6:10], 1)
+	putCMapUint24(variation[10:13], 0xfe0e)
+	binary.BigEndian.PutUint32(variation[13:17], 21) // default UVS offset
+	binary.BigEndian.PutUint32(variation[17:21], 40) // non-default UVS offset
+	// Default UVS at 21: 1 range starting at 'A' (count 0 -> just 'A')
+	binary.BigEndian.PutUint32(variation[21:25], 1)
+	putCMapUint24(variation[25:28], 'A')
+	variation[28] = 0
+	// Non-default UVS at 40: 1 mapping ('B', 0xFE0E) -> GID 7
+	binary.BigEndian.PutUint32(variation[40:44], 1)
+	putCMapUint24(variation[44:47], 'B')
+	binary.BigEndian.PutUint16(variation[47:49], 7)
+
+	cmapData := make([]byte, 20+len(base)+len(variation))
+	binary.BigEndian.PutUint16(cmapData[2:4], 2)
+	binary.BigEndian.PutUint16(cmapData[4:6], 3)
+	binary.BigEndian.PutUint16(cmapData[6:8], 1)
+	binary.BigEndian.PutUint32(cmapData[8:12], 20)
+	binary.BigEndian.PutUint16(cmapData[12:14], 0)
+	binary.BigEndian.PutUint16(cmapData[14:16], 5)
+	binary.BigEndian.PutUint32(cmapData[16:20], uint32(20+len(base)))
+	copy(cmapData[20:], base)
+	copy(cmapData[20+len(base):], variation)
+
+	font := buildMinimalSFNT(t, []sfntTestTable{
+		{tag: "head", data: buildTestHead(1000, 1)},
+		{tag: "maxp", data: buildTestMaxp(10)},
+		{tag: "cmap", data: cmapData},
+	})
+	loader := NewLoader(core.NewSystem())
+	loaded, err := loader.LoadFace(&mockStream{data: font})
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	face := loaded.(*Face)
+
+	if gid, ok := face.GetGlyphVariationIndex('A', 0xfe0e); !ok || gid != 1 {
+		t.Fatalf("GetGlyphVariationIndex('A', FE0E) = (%d, %v), want (1, true)", gid, ok)
+	}
+	if gid, ok := face.GetGlyphVariationIndex('B', 0xfe0e); !ok || gid != 7 {
+		t.Fatalf("GetGlyphVariationIndex('B', FE0E) = (%d, %v), want (7, true)", gid, ok)
+	}
+	if gid, ok := face.GetGlyphVariationIndex('C', 0xfe0e); ok || gid != 0 {
+		t.Fatalf("GetGlyphVariationIndex('C', FE0E) = (%d, %v), want (0, false)", gid, ok)
+	}
+	if gid, ok := face.GetGlyphVariationIndex('A', 0xfe0f); ok || gid != 0 {
+		t.Fatalf("GetGlyphVariationIndex('A', FE0F) = (%d, %v), want (0, false)", gid, ok)
+	}
+}
+
+func TestVorgOriginYFUnitsBinarySearch(t *testing.T) {
+	// Include intentionally unsorted metrics to ensure parseVORG sorts them for binary search.
+	vorgData := buildMetricsTestVORGTable(880, []VertOriginYMetric{
+		{GlyphIndex: 50, VertOriginY: 950},
+		{GlyphIndex: 5, VertOriginY: 905},
+		{GlyphIndex: 20, VertOriginY: 920},
+		{GlyphIndex: 100, VertOriginY: 1000},
+	})
+	vorg, err := parseVORG(&mockStream{data: vorgData})
+	if err != nil {
+		t.Fatalf("parseVORG failed: %v", err)
+	}
+	face := &Face{vorg: vorg, hasVORG: true}
+
+	for _, tc := range []struct {
+		gid  int
+		want int32
+	}{
+		{0, 880},
+		{5, 905},
+		{19, 880},
+		{20, 920},
+		{50, 950},
+		{100, 1000},
+		{101, 880},
+	} {
+		if got := face.vorgOriginYFUnits(tc.gid); got != tc.want {
+			t.Errorf("vorgOriginYFUnits(%d) = %d, want %d", tc.gid, got, tc.want)
+		}
+	}
+}
+
+func TestLoadedMetricsBounded(t *testing.T) {
+	face := &Face{}
+	for i := 0; i < maxLoadedMetricsEntries*3; i++ {
+		face.rememberLoadedMetrics(i, glyphMetrics26Dot6{advance: int32(i), lsb: 0})
+		if len(face.loadedMetrics) > maxLoadedMetricsEntries {
+			t.Fatalf("loadedMetrics grew to %d, exceeding cap %d", len(face.loadedMetrics), maxLoadedMetricsEntries)
+		}
 	}
 }

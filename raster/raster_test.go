@@ -1,6 +1,7 @@
 package raster
 
 import (
+	"math"
 	"testing"
 
 	"github.com/dh-kam/freetype-go/api"
@@ -361,4 +362,48 @@ func TestSmoothRasterizerOverlapRenderToggle(t *testing.T) {
 	if reenabledCov != defaultCov {
 		t.Fatalf("overlap-reenabled coverage = %d, want %d", reenabledCov, defaultCov)
 	}
+}
+
+func TestSmoothRasterizer_ExtremeCoordinatesTerminateWithoutOverflow(t *testing.T) {
+	rasterizer := NewSmoothRasterizer()
+	outline := &core.Outline{
+		Points: []api.Vector{
+			{X: math.MinInt32 / 2, Y: 0},
+			{X: math.MaxInt32 / 2, Y: 16 << 6},
+			{X: math.MaxInt32 / 2, Y: math.MaxInt32 / 2},
+			{X: math.MinInt32 / 2, Y: math.MinInt32 / 2},
+		},
+		Tags:     []byte{1, 1, 0, 1},
+		Contours: []int{3},
+	}
+	bitmap := core.NewBitmap(32, 32)
+	if err := rasterizer.Render(outline, bitmap); err != nil {
+		t.Fatalf("Render with extreme coordinates failed: %v", err)
+	}
+}
+
+func TestWorkerRenderLineAndScanline_Int32SubtractionOverflowTerminates(t *testing.T) {
+	buf := acquireWorkerBuffers(16)
+	defer releaseWorkerBuffers(buf, 0, 15)
+
+	w := TWorker{
+		cellNodes:   buf.cells,
+		ycells:      buf.ycells,
+		touchedMinY: 16,
+		touchedMaxY: -1,
+		MinEx:       0,
+		MinEy:       0,
+		MaxEx:       16,
+		MaxEy:       16,
+	}
+
+	// Previously int32(toX - w.x) wrapped negative for toX=1<<30, w.x=-1<<30,
+	// causing an infinite loop stepping ex1 away from ex2.
+	w.x = -1 << 29
+	w.y = 1 * onePixel
+	w.X = int(w.x >> pixelBits)
+	w.Y = int(w.y >> pixelBits)
+	w.renderLine(1<<29, 3*onePixel)
+
+	w.renderScanline(2, -1<<29, 0, 1<<29, onePixel)
 }

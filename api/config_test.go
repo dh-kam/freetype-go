@@ -113,6 +113,27 @@ func TestConfigNormalizedHandlesZeroAndPartialConfigs(t *testing.T) {
 	if err := normPartial.Validate(); err != nil {
 		t.Fatalf("normPartial.Validate() = %v, want nil", err)
 	}
+
+	// Partial zero-Profile literal (e.g. setting only Hinting.Mode) must not
+	// silently disable all font drivers or raster/cache defaults.
+	hintingOnly := (api.Config{
+		Hinting: api.HintingConfig{Mode: api.HintingNone},
+	}).Normalized()
+	if hintingOnly.Profile != api.RenderProfileFreeType {
+		t.Fatalf("hintingOnly.Profile = %q, want %q", hintingOnly.Profile, api.RenderProfileFreeType)
+	}
+	if hintingOnly.Hinting.Mode != api.HintingNone {
+		t.Fatalf("hintingOnly.Hinting.Mode = %q, want %q", hintingOnly.Hinting.Mode, api.HintingNone)
+	}
+	if !hintingOnly.Drivers.EnableSFNT || !hintingOnly.Drivers.EnableType1 || !hintingOnly.Drivers.AutoDecodeWOFF {
+		t.Fatalf("hintingOnly did not inherit default drivers: %+v", hintingOnly.Drivers)
+	}
+	if !hintingOnly.Cache.Enabled || hintingOnly.Cache.GlyphCapacity != api.DefaultGlyphCacheCapacity {
+		t.Fatalf("hintingOnly did not inherit default cache: %+v", hintingOnly.Cache)
+	}
+	if err := hintingOnly.Validate(); err != nil {
+		t.Fatalf("hintingOnly.Validate() = %v, want nil", err)
+	}
 }
 
 func TestConfigOptions(t *testing.T) {

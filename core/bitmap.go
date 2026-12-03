@@ -6,7 +6,12 @@ import "github.com/dh-kam/freetype-go/api"
 // api.MODE_LCD_V.
 const PixelModeLCDV uint8 = api.MODE_LCD_V
 
-const lcdFilterPadding26Dot6 int32 = 43
+const (
+	lcdFilterPadding26Dot6 int32 = 43
+	maxBitmapDim                 = 8192
+	maxBitmapBytes               = 32 << 20
+	maxLegacyBitmapBytes         = 64 << 20
+)
 
 // BitmapMetrics describes the bitmap surface implied by an outline render.
 // Width and Rows are the rounded render box in pixels. SurfaceWidth and
@@ -102,11 +107,15 @@ func NewBitmap(width, rows int) *Bitmap {
 	width = clampBitmapDimension(width)
 	rows = clampBitmapDimension(rows)
 	pitch := width
+	bufLen, ok := bitmapBufferBudgetWithLimit(width, rows, pitch, maxLegacyBitmapBytes)
+	if !ok {
+		return &Bitmap{PixelMode: api.MODE_GRAY}
+	}
 	return &Bitmap{
 		Rows:      rows,
 		Width:     width,
 		Pitch:     pitch,
-		Buffer:    make([]byte, bitmapBufferLen(pitch, rows)),
+		Buffer:    make([]byte, bufLen),
 		PixelMode: api.MODE_GRAY,
 	}
 }
@@ -116,12 +125,25 @@ func NewBitmap(width, rows int) *Bitmap {
 func NewBitmapWithPixelMode(width, rows int, pixelMode uint8) *Bitmap {
 	width = clampBitmapDimension(width)
 	rows = clampBitmapDimension(rows)
+	if width > maxBitmapDim || rows > maxBitmapDim {
+		return &Bitmap{
+			PixelMode:  pixelMode,
+			packedMono: pixelMode == api.MODE_MONO,
+		}
+	}
 	pitch := BitmapPitch(width, pixelMode)
+	bufLen, ok := bitmapBufferBudget(width, rows, pitch)
+	if !ok {
+		return &Bitmap{
+			PixelMode:  pixelMode,
+			packedMono: pixelMode == api.MODE_MONO,
+		}
+	}
 	return &Bitmap{
 		Rows:       rows,
 		Width:      width,
 		Pitch:      pitch,
-		Buffer:     make([]byte, bitmapBufferLen(pitch, rows)),
+		Buffer:     make([]byte, bufLen),
 		PixelMode:  pixelMode,
 		packedMono: pixelMode == api.MODE_MONO,
 	}
@@ -177,9 +199,17 @@ func BitmapSurfaceForRenderMode(width, rows int, mode api.RenderMode) (surfaceWi
 	pixelMode = PixelModeForRenderMode(mode)
 	switch mode {
 	case api.RenderModeLCD:
-		surfaceWidth *= 3
+		if surfaceWidth > maxBitmapDim/3 {
+			surfaceWidth = maxBitmapDim + 1
+		} else {
+			surfaceWidth *= 3
+		}
 	case api.RenderModeLCDV:
-		surfaceRows *= 3
+		if surfaceRows > maxBitmapDim/3 {
+			surfaceRows = maxBitmapDim + 1
+		} else {
+			surfaceRows *= 3
+		}
 	}
 	return surfaceWidth, surfaceRows, pixelMode
 }
@@ -334,15 +364,27 @@ func OutlineBitmapMetrics(outline api.Outline, pointCount int, mode api.RenderMo
 		}, true
 	}
 	box := presetBitmapBox26Dot6(minX, minY, maxX, maxY, mode)
-	width := int(box.xMax - box.xMin)
-	rows := int(box.yMax - box.yMin)
-	if width < 0 {
-		width = 0
+	width64 := int64(box.xMax) - int64(box.xMin)
+	rows64 := int64(box.yMax) - int64(box.yMin)
+	if width64 < 0 {
+		width64 = 0
 	}
-	if rows < 0 {
-		rows = 0
+	if rows64 < 0 {
+		rows64 = 0
 	}
+	if width64 > maxBitmapDim || rows64 > maxBitmapDim {
+		return BitmapMetrics{}, false
+	}
+	width := int(width64)
+	rows := int(rows64)
 	surfaceWidth, surfaceRows, pixelMode := BitmapSurfaceForRenderMode(width, rows, mode)
+	if surfaceWidth > maxBitmapDim || surfaceRows > maxBitmapDim {
+		return BitmapMetrics{}, false
+	}
+	pitch := BitmapPitch(surfaceWidth, pixelMode)
+	if _, ok := bitmapBufferBudget(surfaceWidth, surfaceRows, pitch); !ok {
+		return BitmapMetrics{}, false
+	}
 	return BitmapMetrics{
 		Left:         int(box.xMin),
 		Top:          int(box.yMax),
@@ -350,7 +392,7 @@ func OutlineBitmapMetrics(outline api.Outline, pointCount int, mode api.RenderMo
 		Rows:         rows,
 		SurfaceWidth: surfaceWidth,
 		SurfaceRows:  surfaceRows,
-		Pitch:        BitmapPitch(surfaceWidth, pixelMode),
+		Pitch:        pitch,
 		PixelMode:    pixelMode,
 	}, true
 }
@@ -361,6 +403,13 @@ func OutlineBitmapMetrics(outline api.Outline, pointCount int, mode api.RenderMo
 func PrepareBitmapForOutline(outline api.Outline, pointCount int, mode api.RenderMode) (*Outline, *Bitmap, BitmapMetrics, bool) {
 	metrics, ok := OutlineBitmapMetrics(outline, pointCount, mode)
 	if !ok {
+		return nil, nil, BitmapMetrics{}, false
+	}
+	if metrics.Width > maxBitmapDim || metrics.Rows > maxBitmapDim ||
+		metrics.SurfaceWidth > maxBitmapDim || metrics.SurfaceRows > maxBitmapDim {
+		return nil, nil, BitmapMetrics{}, false
+	}
+	if _, ok := bitmapBufferBudget(metrics.SurfaceWidth, metrics.SurfaceRows, metrics.Pitch); !ok {
 		return nil, nil, BitmapMetrics{}, false
 	}
 	bitmap := NewBitmapWithPixelMode(metrics.SurfaceWidth, metrics.SurfaceRows, metrics.PixelMode)
@@ -516,9 +565,34 @@ func padBitmapDimension(v, alignment int) int {
 	return (v + alignment - 1) &^ (alignment - 1)
 }
 
+func bitmapBufferBudget(width, rows, pitch int) (int, bool) {
+	return bitmapBufferBudgetWithLimit(width, rows, pitch, maxBitmapBytes)
+}
+
+func bitmapBufferBudgetWithLimit(width, rows, pitch int, maxBytes uint64) (int, bool) {
+	if width < 0 || rows < 0 || pitch < 0 {
+		return 0, false
+	}
+	if width > maxBitmapDim || rows > maxBitmapDim {
+		return 0, false
+	}
+	if pitch == 0 || rows == 0 {
+		return 0, true
+	}
+	total := uint64(pitch) * uint64(rows)
+	if total > maxBytes {
+		return 0, false
+	}
+	return int(total), true
+}
+
 func bitmapBufferLen(pitch, rows int) int {
 	if pitch <= 0 || rows <= 0 {
 		return 0
 	}
-	return pitch * rows
+	total := uint64(pitch) * uint64(rows)
+	if total > maxBitmapBytes {
+		return 0
+	}
+	return int(total)
 }

@@ -48,8 +48,10 @@ const (
 	CompositeHSLColor      uint8 = 26
 	CompositeHSLLuminosity uint8 = 27
 
-	defaultMaxCanvasDimension = 4096
-	maxSafeRasterCoordPx      = 16384.0
+	defaultMaxCanvasDimension    = 4096
+	defaultMaxActiveSurfaceBytes = int64(64 << 20) // 64 MiB cumulative temporary surface & mask budget
+	bytesPerPremulPixel          = 16              // 4 * float32
+	maxSafeRasterCoordPx         = 16384.0
 )
 
 var (
@@ -65,6 +67,8 @@ var (
 	ErrPaintDepthExceeded = errors.New("COLR paint graph depth limit exceeded")
 	// ErrPaintNodeLimitExceeded is returned when COLR v1 rendering visits too many paint nodes.
 	ErrPaintNodeLimitExceeded = errors.New("COLR paint graph node limit exceeded")
+	// ErrSurfaceMemoryBudgetExceeded is returned when active temporary surfaces/masks exceed the memory budget.
+	ErrSurfaceMemoryBudgetExceeded = errors.New("COLR surface memory budget exceeded")
 )
 
 // Rect describes an integer pixel bounding box in Y-up glyph pixel space.
@@ -103,6 +107,15 @@ func (r Rect) Empty() bool {
 // Returning (nil, nil) represents an empty glyph with no contours.
 type OutlineLoader interface {
 	LoadGlyphOutline(glyphID uint16) (api.Outline, error)
+}
+
+// Outline26Dot6Loader is an optional extension interface that an OutlineLoader
+// may implement to return unscaled glyph outlines in 26.6 fixed-point font
+// design units (1 FUnit = 64 units). When implemented, the renderer preserves
+// sub-FUnit fractional precision (for example from gvar/CFF2 variations or
+// fractional CFF charstring operands) without integer FUnit rounding.
+type Outline26Dot6Loader interface {
+	LoadGlyphOutline26Dot6(glyphID uint16) (api.Outline, error)
 }
 
 // OutlineLoaderFunc adapts a function to OutlineLoader.
@@ -167,6 +180,10 @@ type RenderOptions struct {
 	// MaxCanvasDimension caps both canvas width and height to guard against
 	// adversarial clip boxes or extreme transforms. Defaults to 4096 when <= 0.
 	MaxCanvasDimension int
+
+	// MaxSurfaceMemoryBytes caps cumulative live bytes allocated for temporary
+	// COLR v1 composite/layer surfaces and glyph masks. Defaults to 64 MiB when <= 0.
+	MaxSurfaceMemoryBytes int64
 }
 
 // RenderedGlyph holds the RGBA pixel buffer and FreeType-compatible placement
@@ -259,9 +276,11 @@ type premulRGBA struct {
 }
 
 type rgbaSurface struct {
-	width  int
-	height int
-	pixels []premulRGBA
+	originX int // top-down canvas X coordinate of pixels[0]
+	originY int // top-down canvas Y coordinate of pixels[0]
+	width   int
+	height  int
+	pixels  []premulRGBA
 }
 
 func newRGBASurface(width, height int) *rgbaSurface {
@@ -272,9 +291,45 @@ func newRGBASurface(width, height int) *rgbaSurface {
 	}
 }
 
+func newRGBASurfaceForBox(box pixelBox) *rgbaSurface {
+	w, h := box.width(), box.height()
+	if w <= 0 || h <= 0 {
+		return &rgbaSurface{originX: box.x0, originY: box.y0}
+	}
+	return &rgbaSurface{
+		originX: box.x0,
+		originY: box.y0,
+		width:   w,
+		height:  h,
+		pixels:  make([]premulRGBA, w*h),
+	}
+}
+
+type alphaMask struct {
+	originX int
+	originY int
+	width   int
+	height  int
+	buf     []byte
+}
+
 type pixelBox struct {
 	x0, y0 int // inclusive, top-down canvas indices
 	x1, y1 int // exclusive, top-down canvas indices
+}
+
+func (b pixelBox) width() int {
+	if b.x1 <= b.x0 {
+		return 0
+	}
+	return b.x1 - b.x0
+}
+
+func (b pixelBox) height() int {
+	if b.y1 <= b.y0 {
+		return 0
+	}
+	return b.y1 - b.y0
 }
 
 func (b pixelBox) empty() bool {
@@ -462,6 +517,13 @@ func maxCanvasDim(opts RenderOptions) int {
 	return defaultMaxCanvasDimension
 }
 
+func maxSurfaceBytes(opts RenderOptions) int64 {
+	if opts.MaxSurfaceMemoryBytes > 0 {
+		return opts.MaxSurfaceMemoryBytes
+	}
+	return defaultMaxActiveSurfaceBytes
+}
+
 func validateCanvas(canvas Rect, maxDim int) error {
 	w, h := canvas.Width(), canvas.Height()
 	if w == 0 || h == 0 {
@@ -510,39 +572,52 @@ func encodeSurface(s *rgbaSurface, canvas Rect, premultiplied bool) *RenderedGly
 		}
 	}
 	pixels := make([]byte, w*h*4)
-	for i, p := range s.pixels {
-		a := clamp01(float64(p.a))
-		off := i * 4
-		if a <= 0 {
+	for dy := 0; dy < s.height; dy++ {
+		canvasY := s.originY + dy
+		if canvasY < 0 || canvasY >= h {
 			continue
 		}
-		if premultiplied {
-			r := clamp01(float64(p.r))
-			g := clamp01(float64(p.g))
-			b := clamp01(float64(p.b))
-			if r > a {
-				r = a
-			}
-			if g > a {
-				g = a
-			}
-			if b > a {
-				b = a
-			}
-			pixels[off] = floatToUint8(r)
-			pixels[off+1] = floatToUint8(g)
-			pixels[off+2] = floatToUint8(b)
-			pixels[off+3] = floatToUint8(a)
-		} else {
-			aByte := floatToUint8(a)
-			if aByte == 0 {
+		srcRow := dy * s.width
+		dstRow := canvasY * w
+		for dx := 0; dx < s.width; dx++ {
+			canvasX := s.originX + dx
+			if canvasX < 0 || canvasX >= w {
 				continue
 			}
-			invA := 1.0 / a
-			pixels[off] = floatToUint8(clamp01(float64(p.r) * invA))
-			pixels[off+1] = floatToUint8(clamp01(float64(p.g) * invA))
-			pixels[off+2] = floatToUint8(clamp01(float64(p.b) * invA))
-			pixels[off+3] = aByte
+			p := s.pixels[srcRow+dx]
+			a := clamp01(float64(p.a))
+			if a <= 0 {
+				continue
+			}
+			off := (dstRow + canvasX) * 4
+			if premultiplied {
+				r := clamp01(float64(p.r))
+				g := clamp01(float64(p.g))
+				b := clamp01(float64(p.b))
+				if r > a {
+					r = a
+				}
+				if g > a {
+					g = a
+				}
+				if b > a {
+					b = a
+				}
+				pixels[off] = floatToUint8(r)
+				pixels[off+1] = floatToUint8(g)
+				pixels[off+2] = floatToUint8(b)
+				pixels[off+3] = floatToUint8(a)
+			} else {
+				aByte := floatToUint8(a)
+				if aByte == 0 {
+					continue
+				}
+				invA := 1.0 / a
+				pixels[off] = floatToUint8(clamp01(float64(p.r) * invA))
+				pixels[off+1] = floatToUint8(clamp01(float64(p.g) * invA))
+				pixels[off+2] = floatToUint8(clamp01(float64(p.b) * invA))
+				pixels[off+3] = aByte
+			}
 		}
 	}
 	return &RenderedGlyph{
@@ -622,20 +697,100 @@ func fontToCanvasMat(canvas Rect, scaleX, scaleY float64) mat2x3 {
 	}
 }
 
+type loadedOutline struct {
+	outline    api.Outline
+	coordScale float64 // 1.0 for integer FUnits, 1/64.0 for 26.6 FUnits
+}
+
+// outlineCanvasBounds computes the integer pixel bounding box of ol mapped
+// through totalM (font units -> top-down canvas pixels), clamped to region.
+func outlineCanvasBounds(ol loadedOutline, totalM mat2x3, region pixelBox) (pixelBox, bool) {
+	if ol.outline == nil || region.empty() {
+		return pixelBox{}, false
+	}
+	if !totalM.isFinite() || math.Abs(totalM.det()) < 1e-12 {
+		return pixelBox{}, false
+	}
+	pts := ol.outline.GetPoints()
+	contours := ol.outline.GetContours()
+	if len(pts) == 0 || len(contours) == 0 {
+		return pixelBox{}, false
+	}
+
+	minX, minY := math.Inf(1), math.Inf(1)
+	maxX, maxY := math.Inf(-1), math.Inf(-1)
+	for _, p := range pts {
+		x, y := totalM.apply(float64(p.X)*ol.coordScale, float64(p.Y)*ol.coordScale)
+		if !isFinite(x) || !isFinite(y) {
+			return pixelBox{}, false
+		}
+		if x < minX {
+			minX = x
+		}
+		if x > maxX {
+			maxX = x
+		}
+		if y < minY {
+			minY = y
+		}
+		if y > maxY {
+			maxY = y
+		}
+	}
+	if maxX <= float64(region.x0) || minX >= float64(region.x1) ||
+		maxY <= float64(region.y0) || minY >= float64(region.y1) {
+		return pixelBox{}, false
+	}
+
+	bx0 := region.x0
+	if lo := math.Floor(minX) - 1; lo > float64(bx0) {
+		if lo >= float64(region.x1) {
+			return pixelBox{}, false
+		}
+		bx0 = int(lo)
+	}
+	bx1 := region.x1
+	if hi := math.Ceil(maxX) + 1; hi < float64(bx1) {
+		if hi <= float64(region.x0) {
+			return pixelBox{}, false
+		}
+		bx1 = int(hi)
+	}
+	by0 := region.y0
+	if lo := math.Floor(minY) - 1; lo > float64(by0) {
+		if lo >= float64(region.y1) {
+			return pixelBox{}, false
+		}
+		by0 = int(lo)
+	}
+	by1 := region.y1
+	if hi := math.Ceil(maxY) + 1; hi < float64(by1) {
+		if hi <= float64(region.y0) {
+			return pixelBox{}, false
+		}
+		by1 = int(hi)
+	}
+	box := pixelBox{x0: bx0, y0: by0, x1: bx1, y1: by1}
+	if box.empty() {
+		return pixelBox{}, false
+	}
+	return box, true
+}
+
 // transformOutlineToCanvas maps an outline from font design units through totalM
-// (which maps font units directly to top-down canvas pixels) into 26.6 fixed-point
+// (which maps font units directly to top-down target bitmap pixels) into 26.6 fixed-point
 // coordinates suitable for api.Rasterizer. Returns (nil, false) if the outline is
-// empty, degenerate, or does not intersect the canvas.
-func transformOutlineToCanvas(outline api.Outline, totalM mat2x3, width, height int) (*transformedOutline, bool) {
-	if outline == nil || width <= 0 || height <= 0 {
+// empty, degenerate, or does not intersect [0, width) x [0, height).
+func transformOutlineToCanvas(ol loadedOutline, totalM mat2x3, width, height int) (*transformedOutline, bool) {
+	if ol.outline == nil || width <= 0 || height <= 0 {
 		return nil, false
 	}
 	if !totalM.isFinite() || math.Abs(totalM.det()) < 1e-12 {
 		return nil, false
 	}
-	srcPts := outline.GetPoints()
-	srcTags := outline.GetTags()
-	srcContours := outline.GetContours()
+	srcPts := ol.outline.GetPoints()
+	srcTags := ol.outline.GetTags()
+	srcContours := ol.outline.GetContours()
 	if len(srcPts) == 0 || len(srcContours) == 0 {
 		return nil, false
 	}
@@ -645,7 +800,7 @@ func transformOutlineToCanvas(outline api.Outline, totalM mat2x3, width, height 
 	allOnCurve := true
 	ptsF := make([]floatPoint, len(srcPts))
 	for i, p := range srcPts {
-		x, y := totalM.apply(float64(p.X), float64(p.Y))
+		x, y := totalM.apply(float64(p.X)*ol.coordScale, float64(p.Y)*ol.coordScale)
 		if !isFinite(x) || !isFinite(y) {
 			return nil, false
 		}
@@ -797,12 +952,12 @@ func (r *Renderer) renderV0(record BaseGlyphRecord, opts RenderOptions) (*Render
 	fg := resolveForeground(opts)
 	maxDim := maxCanvasDim(opts)
 
-	var outlines []api.Outline
+	var outlines []loadedOutline
 	var canvas Rect
 	if opts.Canvas != nil {
 		canvas = *opts.Canvas
 	} else {
-		outlines = make([]api.Outline, int(record.NumLayers))
+		outlines = make([]loadedOutline, int(record.NumLayers))
 		var bb boundsBuilder
 		for i := 0; i < int(record.NumLayers); i++ {
 			lr := r.colr.LayerRecords[int(record.FirstLayerIndex)+i]
@@ -837,7 +992,7 @@ func (r *Renderer) renderV0(record BaseGlyphRecord, opts RenderOptions) (*Render
 
 	for i := 0; i < int(record.NumLayers); i++ {
 		lr := r.colr.LayerRecords[int(record.FirstLayerIndex)+i]
-		var ol api.Outline
+		var ol loadedOutline
 		if outlines != nil {
 			ol = outlines[i]
 		} else {
@@ -885,30 +1040,94 @@ func (r *Renderer) renderV0(record BaseGlyphRecord, opts RenderOptions) (*Render
 // --- COLR v1 Rendering ---
 
 type renderV1State struct {
-	colr         *COLR
-	cpal         *CPAL
-	opts         RenderOptions
-	fg           RGBA
-	scaleX       float64
-	scaleY       float64
-	canvas       Rect
-	f2c          mat2x3
-	activePaints map[Paint]bool
-	activeGlyphs map[uint16]bool
-	visitedNodes int
-	outlineCache map[uint16]api.Outline
+	colr               *COLR
+	cpal               *CPAL
+	opts               RenderOptions
+	fg                 RGBA
+	scaleX             float64
+	scaleY             float64
+	canvas             Rect
+	f2c                mat2x3
+	activePaints       map[Paint]bool
+	activeGlyphs       map[uint16]bool
+	visitedNodes       int
+	outlineCache       map[uint16]loadedOutline
+	activeSurfaceBytes int64
+	maxSurfaceBytes    int64
 }
 
-func (st *renderV1State) getOutline(glyphID uint16) (api.Outline, error) {
+func (st *renderV1State) getOutline(glyphID uint16) (loadedOutline, error) {
 	if ol, ok := st.outlineCache[glyphID]; ok {
 		return ol, nil
 	}
 	ol, err := loadOutline(st.opts.OutlineLoader, glyphID)
 	if err != nil {
-		return nil, err
+		return loadedOutline{}, err
 	}
 	st.outlineCache[glyphID] = ol
 	return ol, nil
+}
+
+func (st *renderV1State) reserveSurfaceBytes(nBytes int64) (func(), error) {
+	if nBytes <= 0 {
+		return func() {}, nil
+	}
+	if nBytes > st.maxSurfaceBytes-st.activeSurfaceBytes {
+		return nil, fmt.Errorf("%w: requesting %d bytes with %d/%d bytes active",
+			ErrSurfaceMemoryBudgetExceeded, nBytes, st.activeSurfaceBytes, st.maxSurfaceBytes)
+	}
+	st.activeSurfaceBytes += nBytes
+	released := false
+	return func() {
+		if !released {
+			released = true
+			st.activeSurfaceBytes -= nBytes
+		}
+	}, nil
+}
+
+func (st *renderV1State) allocSurface(box pixelBox) (*rgbaSurface, func(), error) {
+	w, h := box.width(), box.height()
+	if w <= 0 || h <= 0 {
+		return &rgbaSurface{originX: box.x0, originY: box.y0}, func() {}, nil
+	}
+	if int64(w) > math.MaxInt64/bytesPerPremulPixel/int64(h) {
+		return nil, nil, fmt.Errorf("%w: surface %dx%d overflows byte count", ErrSurfaceMemoryBudgetExceeded, w, h)
+	}
+	nBytes := int64(w) * int64(h) * bytesPerPremulPixel
+	release, err := st.reserveSurfaceBytes(nBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &rgbaSurface{
+		originX: box.x0,
+		originY: box.y0,
+		width:   w,
+		height:  h,
+		pixels:  make([]premulRGBA, w*h),
+	}, release, nil
+}
+
+func (st *renderV1State) allocMask(box pixelBox) (*alphaMask, func(), error) {
+	w, h := box.width(), box.height()
+	if w <= 0 || h <= 0 {
+		return &alphaMask{originX: box.x0, originY: box.y0}, func() {}, nil
+	}
+	if int64(w) > math.MaxInt64/int64(h) {
+		return nil, nil, fmt.Errorf("%w: mask %dx%d overflows byte count", ErrSurfaceMemoryBudgetExceeded, w, h)
+	}
+	nBytes := int64(w) * int64(h)
+	release, err := st.reserveSurfaceBytes(nBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &alphaMask{
+		originX: box.x0,
+		originY: box.y0,
+		width:   w,
+		height:  h,
+		buf:     make([]byte, w*h),
+	}, release, nil
 }
 
 func (r *Renderer) renderV1(glyphID uint16, rootPaint Paint, opts RenderOptions) (*RenderedGlyph, error) {
@@ -917,15 +1136,16 @@ func (r *Renderer) renderV1(glyphID uint16, rootPaint Paint, opts RenderOptions)
 	maxDim := maxCanvasDim(opts)
 
 	st := &renderV1State{
-		colr:         r.colr,
-		cpal:         r.cpal,
-		opts:         opts,
-		fg:           fg,
-		scaleX:       scaleX,
-		scaleY:       scaleY,
-		activePaints: make(map[Paint]bool),
-		activeGlyphs: make(map[uint16]bool),
-		outlineCache: make(map[uint16]api.Outline),
+		colr:            r.colr,
+		cpal:            r.cpal,
+		opts:            opts,
+		fg:              fg,
+		scaleX:          scaleX,
+		scaleY:          scaleY,
+		activePaints:    make(map[Paint]bool),
+		activeGlyphs:    make(map[uint16]bool),
+		outlineCache:    make(map[uint16]loadedOutline),
+		maxSurfaceBytes: maxSurfaceBytes(opts),
 	}
 
 	// Evaluate top-level ClipBox if present in ClipList.
@@ -999,8 +1219,9 @@ func (r *Renderer) renderV1(glyphID uint16, rootPaint Paint, opts RenderOptions)
 		region = region.intersect(pixelBox{x0: cx0, y0: cy0, x1: cx1, y1: cy1})
 	}
 
-	dst := newRGBASurface(w, h)
+	var dst *rgbaSurface
 	if !region.empty() {
+		dst = newRGBASurfaceForBox(region)
 		st.activeGlyphs[glyphID] = true
 		err := st.renderPaint(rootPaint, identityMat(), dst, region, nil, 0)
 		delete(st.activeGlyphs, glyphID)
@@ -1018,24 +1239,26 @@ func (r *Renderer) renderV1(glyphID uint16, rootPaint Paint, opts RenderOptions)
 }
 
 func applyClipBox(dst *rgbaSurface, canvas Rect, fxMin, fyMin, fxMax, fyMax float64) {
-	for row := 0; row < dst.height; row++ {
+	for dy := 0; dy < dst.height; dy++ {
+		row := dst.originY + dy
 		yHi := float64(canvas.MaxY - row)
 		yLo := yHi - 1.0
 		yCov := math.Min(yHi, fyMax) - math.Max(yLo, fyMin)
+		rowOff := dy * dst.width
 		if yCov <= 0 {
-			clear(dst.pixels[row*dst.width : (row+1)*dst.width])
+			clear(dst.pixels[rowOff : rowOff+dst.width])
 			continue
 		}
 		if yCov > 1 {
 			yCov = 1
 		}
-		rowOff := row * dst.width
-		for col := 0; col < dst.width; col++ {
+		for dx := 0; dx < dst.width; dx++ {
+			col := dst.originX + dx
 			xLo := float64(canvas.MinX + col)
 			xHi := xLo + 1.0
 			xCov := math.Min(xHi, fxMax) - math.Max(xLo, fxMin)
 			if xCov <= 0 {
-				dst.pixels[rowOff+col] = premulRGBA{}
+				dst.pixels[rowOff+dx] = premulRGBA{}
 				continue
 			}
 			if xCov > 1 {
@@ -1043,8 +1266,8 @@ func applyClipBox(dst *rgbaSurface, canvas Rect, fxMin, fyMin, fxMax, fyMax floa
 			}
 			cov := float32(xCov * yCov)
 			if cov < 1 {
-				p := dst.pixels[rowOff+col]
-				dst.pixels[rowOff+col] = premulRGBA{
+				p := dst.pixels[rowOff+dx]
+				dst.pixels[rowOff+dx] = premulRGBA{
 					r: p.r * cov,
 					g: p.g * cov,
 					b: p.b * cov,
@@ -1065,7 +1288,7 @@ func (st *renderV1State) collectBounds(p Paint, ctm mat2x3, depth int, bb *bound
 		return ErrPaintDepthExceeded
 	}
 	st.visitedNodes++
-	if st.visitedNodes > maxPaintNodes {
+	if st.visitedNodes > maxGlyphPaintNodes {
 		return ErrPaintNodeLimitExceeded
 	}
 	comp := isComparablePaint(p)
@@ -1108,6 +1331,9 @@ func (st *renderV1State) collectBounds(p Paint, ctm mat2x3, depth int, bb *bound
 		defer delete(st.activeGlyphs, paint.GlyphID)
 		return st.collectBounds(rec.Paint, ctm, depth+1, bb)
 	case *PaintComposite:
+		if err := validateCompositeMode(paint.CompositeMode); err != nil {
+			return err
+		}
 		if err := st.collectBounds(paint.BackdropPaint, ctm, depth+1, bb); err != nil {
 			return err
 		}
@@ -1131,9 +1357,9 @@ func (st *renderV1State) collectBounds(p Paint, ctm mat2x3, depth int, bb *bound
 }
 
 // renderPaint renders p into dst (compositing SrcOver onto dst within region).
-// If mask != nil, it has length dst.width*dst.height and modulates source alpha
-// by mask[idx]/255.0.
-func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, region pixelBox, mask []byte, depth int) error {
+// If mask != nil, it covers at least region and modulates source alpha
+// by mask.buf[(y-mask.originY)*mask.width + (x-mask.originX)] / 255.0.
+func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, region pixelBox, mask *alphaMask, depth int) error {
 	if p == nil || region.empty() {
 		return nil
 	}
@@ -1141,7 +1367,7 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 		return ErrPaintDepthExceeded
 	}
 	st.visitedNodes++
-	if st.visitedNodes > maxPaintNodes {
+	if st.visitedNodes > maxGlyphPaintNodes {
 		return ErrPaintNodeLimitExceeded
 	}
 	comp := isComparablePaint(p)
@@ -1167,8 +1393,12 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 			}
 			return nil
 		}
-		// Masked PaintColrLayers: render layers unmasked into temp, then apply mask.
-		tmp := newRGBASurface(dst.width, dst.height)
+		// Masked PaintColrLayers: render layers unmasked into temp tightly sized to region, then apply mask.
+		tmp, releaseTmp, err := st.allocSurface(region)
+		if err != nil {
+			return err
+		}
+		defer releaseTmp()
 		for _, layer := range layers {
 			if err := st.renderPaint(layer, ctm, tmp, region, nil, depth+1); err != nil {
 				return err
@@ -1257,22 +1487,42 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 		return st.renderPaint(rec.Paint, ctm, dst, region, mask, depth+1)
 
 	case *PaintComposite:
-		backdrop := newRGBASurface(dst.width, dst.height)
+		if err := validateCompositeMode(paint.CompositeMode); err != nil {
+			return err
+		}
+		backdrop, releaseBackdrop, err := st.allocSurface(region)
+		if err != nil {
+			return err
+		}
+		defer releaseBackdrop()
 		if err := st.renderPaint(paint.BackdropPaint, ctm, backdrop, region, nil, depth+1); err != nil {
 			return err
 		}
-		source := newRGBASurface(dst.width, dst.height)
+		source, releaseSource, err := st.allocSurface(region)
+		if err != nil {
+			return err
+		}
+		defer releaseSource()
 		if err := st.renderPaint(paint.SourcePaint, ctm, source, region, nil, depth+1); err != nil {
 			return err
 		}
-		mode := normalizeCompositeMode(paint.CompositeMode)
+		mode := paint.CompositeMode
 		for y := region.y0; y < region.y1; y++ {
-			rowOff := y * dst.width
+			dstRow := (y - dst.originY) * dst.width
+			srcRow := (y - source.originY) * source.width
+			bgRow := (y - backdrop.originY) * backdrop.width
+			var maskRow int
+			if mask != nil {
+				maskRow = (y - mask.originY) * mask.width
+			}
 			for x := region.x0; x < region.x1; x++ {
-				idx := rowOff + x
-				blended := compositePixel(source.pixels[idx], backdrop.pixels[idx], mode)
+				blended := compositePixel(
+					source.pixels[srcRow+(x-source.originX)],
+					backdrop.pixels[bgRow+(x-backdrop.originX)],
+					mode,
+				)
 				if mask != nil {
-					cov := mask[idx]
+					cov := mask.buf[maskRow+(x-mask.originX)]
 					if cov == 0 {
 						continue
 					}
@@ -1285,7 +1535,8 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 					}
 				}
 				if blended.a > 0 {
-					dst.pixels[idx] = compositeSrcOver(blended, dst.pixels[idx])
+					dstIdx := dstRow + (x - dst.originX)
+					dst.pixels[dstIdx] = compositeSrcOver(blended, dst.pixels[dstIdx])
 				}
 			}
 		}
@@ -1318,11 +1569,11 @@ func (st *renderV1State) evalTransformPaint(p Paint) (child Paint, m mat2x3, ok 
 		t := paint.Transform
 		m = mat2x3{
 			xx: float64(c.addDeltaFixed1616(t.XX, paint.VarIndexBase, 0, coords)),
-			xy: float64(c.addDeltaFixed1616(t.XY, paint.VarIndexBase, 1, coords)),
-			yx: float64(c.addDeltaFixed1616(t.YX, paint.VarIndexBase, 2, coords)),
+			yx: float64(c.addDeltaFixed1616(t.YX, paint.VarIndexBase, 1, coords)),
+			xy: float64(c.addDeltaFixed1616(t.XY, paint.VarIndexBase, 2, coords)),
 			yy: float64(c.addDeltaFixed1616(t.YY, paint.VarIndexBase, 3, coords)),
-			dx: float64(c.addDeltaFixed248(t.DX, paint.VarIndexBase, 4, coords)),
-			dy: float64(c.addDeltaFixed248(t.DY, paint.VarIndexBase, 5, coords)),
+			dx: float64(c.addDeltaFixed1616(t.DX, paint.VarIndexBase, 4, coords)),
+			dy: float64(c.addDeltaFixed1616(t.DY, paint.VarIndexBase, 5, coords)),
 		}
 		return paint.Paint, m, m.isFinite(), nil
 	case *PaintTranslate:
@@ -1394,13 +1645,19 @@ func (st *renderV1State) evalTransformPaint(p Paint) (child Paint, m mat2x3, ok 
 	}
 }
 
-func (st *renderV1State) renderPaintGlyph(paint *PaintGlyph, ctm mat2x3, dst *rgbaSurface, region pixelBox, parentMask []byte, depth int) error {
+func (st *renderV1State) renderPaintGlyph(paint *PaintGlyph, ctm mat2x3, dst *rgbaSurface, region pixelBox, parentMask *alphaMask, depth int) error {
 	ol, err := st.getOutline(paint.GlyphID)
 	if err != nil {
 		return err
 	}
 	totalM := st.f2c.mul(ctm)
-	tOutline, ok := transformOutlineToCanvas(ol, totalM, dst.width, dst.height)
+	maskBox, ok := outlineCanvasBounds(ol, totalM, region)
+	if !ok {
+		return nil
+	}
+	maskW, maskH := maskBox.width(), maskBox.height()
+	localM := translateMat(-float64(maskBox.x0), -float64(maskBox.y0)).mul(totalM)
+	tOutline, ok := transformOutlineToCanvas(ol, localM, maskW, maskH)
 	if !ok {
 		return nil
 	}
@@ -1408,22 +1665,31 @@ func (st *renderV1State) renderPaintGlyph(paint *PaintGlyph, ctm mat2x3, dst *rg
 		return ErrNilRasterizer
 	}
 
-	glyphMask := make([]byte, dst.width*dst.height)
-	bmp := &alphaMaskBitmap{width: dst.width, rows: dst.height, buf: glyphMask, mode: api.MODE_GRAY}
+	glyphMask, releaseMask, err := st.allocMask(maskBox)
+	if err != nil {
+		return err
+	}
+	defer releaseMask()
+
+	bmp := &alphaMaskBitmap{width: maskW, rows: maskH, buf: glyphMask.buf, mode: api.MODE_GRAY}
 	if err := st.opts.Rasterizer.Render(tOutline, bmp); err != nil {
 		return err
 	}
 
 	// Combine with parent mask (if nested PaintGlyph) and compute tight active box.
-	tight := pixelBox{x0: region.x1, y0: region.y1, x1: region.x0, y1: region.y0}
-	for y := region.y0; y < region.y1; y++ {
-		rowOff := y * dst.width
-		for x := region.x0; x < region.x1; x++ {
-			idx := rowOff + x
-			cov := glyphMask[idx]
+	tight := pixelBox{x0: maskBox.x1, y0: maskBox.y1, x1: maskBox.x0, y1: maskBox.y0}
+	for y := maskBox.y0; y < maskBox.y1; y++ {
+		mRow := (y - glyphMask.originY) * glyphMask.width
+		var pRow int
+		if parentMask != nil {
+			pRow = (y - parentMask.originY) * parentMask.width
+		}
+		for x := maskBox.x0; x < maskBox.x1; x++ {
+			mIdx := mRow + (x - glyphMask.originX)
+			cov := glyphMask.buf[mIdx]
 			if parentMask != nil {
-				cov = byte((uint32(cov)*uint32(parentMask[idx]) + 127) / 255)
-				glyphMask[idx] = cov
+				cov = byte((uint32(cov)*uint32(parentMask.buf[pRow+(x-parentMask.originX)]) + 127) / 255)
+				glyphMask.buf[mIdx] = cov
 			}
 			if cov != 0 {
 				if x < tight.x0 {
@@ -1448,17 +1714,20 @@ func (st *renderV1State) renderPaintGlyph(paint *PaintGlyph, ctm mat2x3, dst *rg
 	return st.renderPaint(paint.Paint, ctm, dst, tight, glyphMask, depth+1)
 }
 
-func fillSolid(dst *rgbaSurface, col premulRGBA, mask []byte, region pixelBox) {
+func fillSolid(dst *rgbaSurface, col premulRGBA, mask *alphaMask, region pixelBox) {
 	if col.a <= 0 {
 		return
 	}
 	for y := region.y0; y < region.y1; y++ {
-		rowOff := y * dst.width
+		dstRow := (y - dst.originY) * dst.width
+		var maskRow int
+		if mask != nil {
+			maskRow = (y - mask.originY) * mask.width
+		}
 		for x := region.x0; x < region.x1; x++ {
-			idx := rowOff + x
 			src := col
 			if mask != nil {
-				cov := mask[idx]
+				cov := mask.buf[maskRow+(x-mask.originX)]
 				if cov == 0 {
 					continue
 				}
@@ -1470,21 +1739,23 @@ func fillSolid(dst *rgbaSurface, col premulRGBA, mask []byte, region pixelBox) {
 					src.a *= cf
 				}
 			}
-			dst.pixels[idx] = compositeSrcOver(src, dst.pixels[idx])
+			dstIdx := dstRow + (x - dst.originX)
+			dst.pixels[dstIdx] = compositeSrcOver(src, dst.pixels[dstIdx])
 		}
 	}
 }
 
-func compositeSurfaceMasked(dst, src *rgbaSurface, mask []byte, region pixelBox) {
+func compositeSurfaceMasked(dst, src *rgbaSurface, mask *alphaMask, region pixelBox) {
 	for y := region.y0; y < region.y1; y++ {
-		rowOff := y * dst.width
+		dstRow := (y - dst.originY) * dst.width
+		srcRow := (y - src.originY) * src.width
+		maskRow := (y - mask.originY) * mask.width
 		for x := region.x0; x < region.x1; x++ {
-			idx := rowOff + x
-			cov := mask[idx]
+			cov := mask.buf[maskRow+(x-mask.originX)]
 			if cov == 0 {
 				continue
 			}
-			p := src.pixels[idx]
+			p := src.pixels[srcRow+(x-src.originX)]
 			if p.a <= 0 {
 				continue
 			}
@@ -1495,7 +1766,8 @@ func compositeSurfaceMasked(dst, src *rgbaSurface, mask []byte, region pixelBox)
 				p.b *= cf
 				p.a *= cf
 			}
-			dst.pixels[idx] = compositeSrcOver(p, dst.pixels[idx])
+			dstIdx := dstRow + (x - dst.originX)
+			dst.pixels[dstIdx] = compositeSrcOver(p, dst.pixels[dstIdx])
 		}
 	}
 }
@@ -1645,7 +1917,7 @@ func (cl *preparedColorLine) interpolateClamped(t float64) premulRGBA {
 	}
 }
 
-func (st *renderV1State) renderLinearGradient(dst *rgbaSurface, ctm mat2x3, region pixelBox, mask []byte, line ColorLine, x0, y0, x1, y1, x2, y2 float64) {
+func (st *renderV1State) renderLinearGradient(dst *rgbaSurface, ctm mat2x3, region pixelBox, mask *alphaMask, line ColorLine, x0, y0, x1, y1, x2, y2 float64) {
 	cl := st.prepareColorLine(line)
 	if len(cl.stops) == 0 {
 		return
@@ -1668,12 +1940,15 @@ func (st *renderV1State) renderLinearGradient(dst *rgbaSurface, ctm mat2x3, regi
 
 	for y := region.y0; y < region.y1; y++ {
 		py := float64(y) + 0.5
-		rowOff := y * dst.width
+		dstRow := (y - dst.originY) * dst.width
+		var maskRow int
+		if mask != nil {
+			maskRow = (y - mask.originY) * mask.width
+		}
 		for x := region.x0; x < region.x1; x++ {
-			idx := rowOff + x
 			var cov byte = 255
 			if mask != nil {
-				cov = mask[idx]
+				cov = mask.buf[maskRow+(x-mask.originX)]
 				if cov == 0 {
 					continue
 				}
@@ -1691,12 +1966,13 @@ func (st *renderV1State) renderLinearGradient(dst *rgbaSurface, ctm mat2x3, regi
 				col.b *= cf
 				col.a *= cf
 			}
-			dst.pixels[idx] = compositeSrcOver(col, dst.pixels[idx])
+			dstIdx := dstRow + (x - dst.originX)
+			dst.pixels[dstIdx] = compositeSrcOver(col, dst.pixels[dstIdx])
 		}
 	}
 }
 
-func (st *renderV1State) renderRadialGradient(dst *rgbaSurface, ctm mat2x3, region pixelBox, mask []byte, line ColorLine, x0, y0, r0, x1, y1, r1 float64) {
+func (st *renderV1State) renderRadialGradient(dst *rgbaSurface, ctm mat2x3, region pixelBox, mask *alphaMask, line ColorLine, x0, y0, r0, x1, y1, r1 float64) {
 	cl := st.prepareColorLine(line)
 	if len(cl.stops) == 0 {
 		return
@@ -1718,12 +1994,15 @@ func (st *renderV1State) renderRadialGradient(dst *rgbaSurface, ctm mat2x3, regi
 
 	for y := region.y0; y < region.y1; y++ {
 		py := float64(y) + 0.5
-		rowOff := y * dst.width
+		dstRow := (y - dst.originY) * dst.width
+		var maskRow int
+		if mask != nil {
+			maskRow = (y - mask.originY) * mask.width
+		}
 		for x := region.x0; x < region.x1; x++ {
-			idx := rowOff + x
 			var cov byte = 255
 			if mask != nil {
-				cov = mask[idx]
+				cov = mask.buf[maskRow+(x-mask.originX)]
 				if cov == 0 {
 					continue
 				}
@@ -1782,12 +2061,13 @@ func (st *renderV1State) renderRadialGradient(dst *rgbaSurface, ctm mat2x3, regi
 				col.b *= cf
 				col.a *= cf
 			}
-			dst.pixels[idx] = compositeSrcOver(col, dst.pixels[idx])
+			dstIdx := dstRow + (x - dst.originX)
+			dst.pixels[dstIdx] = compositeSrcOver(col, dst.pixels[dstIdx])
 		}
 	}
 }
 
-func (st *renderV1State) renderSweepGradient(dst *rgbaSurface, ctm mat2x3, region pixelBox, mask []byte, line ColorLine, cx, cy, startAngleHalfTurns, endAngleHalfTurns float64) {
+func (st *renderV1State) renderSweepGradient(dst *rgbaSurface, ctm mat2x3, region pixelBox, mask *alphaMask, line ColorLine, cx, cy, startAngleHalfTurns, endAngleHalfTurns float64) {
 	cl := st.prepareColorLine(line)
 	n := len(cl.stops)
 	if n == 0 {
@@ -1847,12 +2127,15 @@ func (st *renderV1State) renderSweepGradient(dst *rgbaSurface, ctm mat2x3, regio
 	const radToDeg = 180.0 / math.Pi
 	for y := region.y0; y < region.y1; y++ {
 		py := float64(y) + 0.5
-		rowOff := y * dst.width
+		dstRow := (y - dst.originY) * dst.width
+		var maskRow int
+		if mask != nil {
+			maskRow = (y - mask.originY) * mask.width
+		}
 		for x := region.x0; x < region.x1; x++ {
-			idx := rowOff + x
 			var cov byte = 255
 			if mask != nil {
-				cov = mask[idx]
+				cov = mask.buf[maskRow+(x-mask.originX)]
 				if cov == 0 {
 					continue
 				}
@@ -1915,7 +2198,8 @@ func (st *renderV1State) renderSweepGradient(dst *rgbaSurface, ctm mat2x3, regio
 				col.b *= cf
 				col.a *= cf
 			}
-			dst.pixels[idx] = compositeSrcOver(col, dst.pixels[idx])
+			dstIdx := dstRow + (x - dst.originX)
+			dst.pixels[dstIdx] = compositeSrcOver(col, dst.pixels[dstIdx])
 		}
 	}
 }
@@ -2054,7 +2338,7 @@ func compositePixel(src, dst premulRGBA, mode uint8) premulRGBA {
 	case CompositeHSLLuminosity:
 		br, bg, bb = setLum(cbr, cbg, cbb, rgbLum(csr, csg, csb))
 	default:
-		return premulRGBA{}
+		return dst
 	}
 
 	invDa := 1.0 - da
@@ -2219,12 +2503,12 @@ func (b *boundsBuilder) addPoint(x, y float64) {
 	}
 }
 
-func (b *boundsBuilder) addOutline(ol api.Outline, ctm mat2x3, scaleX, scaleY float64) {
-	if ol == nil || !ctm.isFinite() || math.Abs(ctm.det()) < 1e-12 {
+func (b *boundsBuilder) addOutline(ol loadedOutline, ctm mat2x3, scaleX, scaleY float64) {
+	if ol.outline == nil || !ctm.isFinite() || math.Abs(ctm.det()) < 1e-12 {
 		return
 	}
-	for _, p := range ol.GetPoints() {
-		x, y := ctm.apply(float64(p.X), float64(p.Y))
+	for _, p := range ol.outline.GetPoints() {
+		x, y := ctm.apply(float64(p.X)*ol.coordScale, float64(p.Y)*ol.coordScale)
 		b.addPoint(x*scaleX, y*scaleY)
 	}
 }
@@ -2258,11 +2542,22 @@ func checkedFloatRect(minX, minY, maxX, maxY float64, maxDim int) (Rect, error) 
 	}, nil
 }
 
-func loadOutline(loader OutlineLoader, glyphID uint16) (api.Outline, error) {
+func loadOutline(loader OutlineLoader, glyphID uint16) (loadedOutline, error) {
 	if loader == nil {
-		return nil, nil
+		return loadedOutline{}, nil
 	}
-	return loader.LoadGlyphOutline(glyphID)
+	if l266, ok := loader.(Outline26Dot6Loader); ok {
+		ol, err := l266.LoadGlyphOutline26Dot6(glyphID)
+		if err != nil {
+			return loadedOutline{}, err
+		}
+		return loadedOutline{outline: ol, coordScale: 1.0 / 64.0}, nil
+	}
+	ol, err := loader.LoadGlyphOutline(glyphID)
+	if err != nil {
+		return loadedOutline{}, err
+	}
+	return loadedOutline{outline: ol, coordScale: 1.0}, nil
 }
 
 func isFinite(v float64) bool {

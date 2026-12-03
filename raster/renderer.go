@@ -2,6 +2,7 @@ package raster
 
 import (
 	"math"
+	"sync"
 
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/autofit"
@@ -12,8 +13,10 @@ import (
 // rendering behavior: integer pixel placement, classic analytic coverage,
 // and no forced autohinting unless explicitly configured by the caller.
 type FreeTypeRenderer struct {
-	rasterizer api.Rasterizer
-	hinter     api.Hinter
+	mu              sync.RWMutex
+	rasterizer      api.Rasterizer
+	hinter          api.Hinter
+	hintingDisabled bool
 }
 
 // NewFreeTypeRenderer constructs a standard FreeType polymorphic glyph renderer.
@@ -39,12 +42,41 @@ func NewFreeTypeRendererWithServices(rasterizer api.Rasterizer, hinter api.Hinte
 	}
 }
 
+// SetHintingEnabled enables or disables outline hinting for this renderer.
+// Hinting is enabled by default.
+func (r *FreeTypeRenderer) SetHintingEnabled(enabled bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.hintingDisabled = !enabled
+	r.mu.Unlock()
+}
+
+// HintingEnabled reports whether outline hinting is enabled for this renderer.
+func (r *FreeTypeRenderer) HintingEnabled() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	disabled := r.hintingDisabled
+	r.mu.RUnlock()
+	return !disabled
+}
+
 func (r *FreeTypeRenderer) Profile() api.RenderProfile {
 	return api.RenderProfileFreeType
 }
 
 func (r *FreeTypeRenderer) HintOutline(outline api.Outline, req api.RenderRequest) error {
-	if outline == nil || r.hinter == nil {
+	if r == nil || outline == nil {
+		return nil
+	}
+	r.mu.RLock()
+	hinter := r.hinter
+	disabled := r.hintingDisabled
+	r.mu.RUnlock()
+	if disabled || hinter == nil {
 		return nil
 	}
 	if req.LoadFlags&(api.LoadNoHinting|api.LoadNoScale) != 0 {
@@ -53,11 +85,11 @@ func (r *FreeTypeRenderer) HintOutline(outline api.Outline, req api.RenderReques
 	if req.LoadFlags&(api.LoadForceAutohint|api.LoadTargetLight) == 0 {
 		return nil
 	}
-	return r.hinter.Hint(outline, req.PPEM)
+	return hinter.Hint(outline, req.PPEM)
 }
 
 func (r *FreeTypeRenderer) RenderOutline(outline api.Outline, req api.RenderRequest) (api.Bitmap, error) {
-	if outline == nil || req.LoadFlags&api.LoadRender == 0 {
+	if r == nil || outline == nil || req.LoadFlags&api.LoadRender == 0 {
 		return nil, nil
 	}
 	renderOutline, bitmap, _, ok := core.PrepareBitmapForOutline(outline, req.PointCount, req.Mode)
@@ -99,12 +131,16 @@ func (r *FreeTypeRenderer) QuantizeSubpixelOffset(pos26Dot6 int32) (wholePx int,
 // light auto-hinting (FT_LOAD_TARGET_LIGHT) for TrueType outlines, configurable
 // 1/4-pixel horizontal subpixel phases, Skia 4-subrow vertical supersampled
 // coverage rasterization, and Skia SkMaskGamma LUT correction.
+//
+// Canvas2DRenderer is safe for concurrent use across goroutines.
 type Canvas2DRenderer struct {
+	mu                  sync.RWMutex
 	rasterizer          api.Rasterizer
 	lightHinter         *autofit.LightHinter
 	customHint          api.Hinter
 	gammaLUT            *[256]byte
 	subpixelPositioning bool
+	hintingDisabled     bool
 }
 
 // NewCanvas2DRenderer constructs a Canvas2D-compatible polymorphic glyph renderer.
@@ -141,21 +177,39 @@ func (r *Canvas2DRenderer) SetGammaLUT(lut *[256]byte) {
 	if r == nil {
 		return
 	}
-	if lut == nil {
-		r.gammaLUT = nil
-		return
+	var cp *[256]byte
+	if lut != nil {
+		v := *lut
+		cp = &v
 	}
-	cp := *lut
-	r.gammaLUT = &cp
+	r.mu.Lock()
+	r.gammaLUT = cp
+	r.mu.Unlock()
 }
 
 // GammaLUT returns a copy of the active SkMaskGamma lookup table, or nil when disabled.
 func (r *Canvas2DRenderer) GammaLUT() *[256]byte {
-	if r == nil || r.gammaLUT == nil {
+	if r == nil {
 		return nil
 	}
-	cp := *r.gammaLUT
+	r.mu.RLock()
+	lut := r.gammaLUT
+	r.mu.RUnlock()
+	if lut == nil {
+		return nil
+	}
+	cp := *lut
 	return &cp
+}
+
+func (r *Canvas2DRenderer) activeGammaLUT() *[256]byte {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	lut := r.gammaLUT
+	r.mu.RUnlock()
+	return lut
 }
 
 // SetSubpixelPositioning toggles 4-phase (1/4-pixel) horizontal subpixel glyph
@@ -165,7 +219,47 @@ func (r *Canvas2DRenderer) SetSubpixelPositioning(enabled bool) {
 	if r == nil {
 		return
 	}
+	r.mu.Lock()
 	r.subpixelPositioning = enabled
+	r.mu.Unlock()
+}
+
+// SetHintingEnabled enables or disables outline hinting for this renderer.
+// Hinting is enabled by default.
+func (r *Canvas2DRenderer) SetHintingEnabled(enabled bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.hintingDisabled = !enabled
+	r.mu.Unlock()
+}
+
+// HintingEnabled reports whether outline hinting is enabled for this renderer.
+func (r *Canvas2DRenderer) HintingEnabled() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	disabled := r.hintingDisabled
+	r.mu.RUnlock()
+	return !disabled
+}
+
+func (r *Canvas2DRenderer) getOrInitLightHinter() *autofit.LightHinter {
+	r.mu.RLock()
+	lh := r.lightHinter
+	r.mu.RUnlock()
+	if lh != nil {
+		return lh
+	}
+	r.mu.Lock()
+	if r.lightHinter == nil {
+		r.lightHinter = autofit.NewLightHinter()
+	}
+	lh = r.lightHinter
+	r.mu.Unlock()
+	return lh
 }
 
 func (r *Canvas2DRenderer) Profile() api.RenderProfile {
@@ -180,14 +274,21 @@ func (r *Canvas2DRenderer) HintOutline(outline api.Outline, req api.RenderReques
 // and x-height Y-scale metrics when available, matching FreeType/Skia
 // FT_LOAD_TARGET_LIGHT vertical-only auto-hinting.
 func (r *Canvas2DRenderer) HintOutlineWithMetrics(outline api.Outline, req api.RenderRequest, metrics *autofit.LightFontMetrics) error {
-	if outline == nil {
+	if r == nil || outline == nil {
 		return nil
 	}
 	if req.LoadFlags&(api.LoadNoHinting|api.LoadNoScale) != 0 {
 		return nil
 	}
-	if r.customHint != nil {
-		return r.customHint.Hint(outline, req.PPEM)
+	r.mu.RLock()
+	disabled := r.hintingDisabled
+	customHint := r.customHint
+	r.mu.RUnlock()
+	if disabled {
+		return nil
+	}
+	if customHint != nil {
+		return customHint.Hint(outline, req.PPEM)
 	}
 	// OpenType CFF outlines follow FreeType's Adobe CFF vertical hinting engine:
 	// fonts without Private DICT hinting metadata (e.g. FA6 OTF) render unhinted;
@@ -204,17 +305,15 @@ func (r *Canvas2DRenderer) HintOutlineWithMetrics(outline api.Outline, req api.R
 		// bytecode in the SFNT loader; avoid double-hinting with LightHinter.
 		return nil
 	}
-	if r.lightHinter == nil {
-		r.lightHinter = autofit.NewLightHinter()
-	}
+	lh := r.getOrInitLightHinter()
 	if metrics != nil {
-		return r.lightHinter.HintWithMetrics(outline, req.PPEM, metrics)
+		return lh.HintWithMetrics(outline, req.PPEM, metrics)
 	}
-	return r.lightHinter.HintWithStdHW(outline, req.PPEM, req.StdHW26)
+	return lh.HintWithStdHW(outline, req.PPEM, req.StdHW26)
 }
 
 func (r *Canvas2DRenderer) RenderOutline(outline api.Outline, req api.RenderRequest) (api.Bitmap, error) {
-	if outline == nil || req.LoadFlags&api.LoadRender == 0 {
+	if r == nil || outline == nil || req.LoadFlags&api.LoadRender == 0 {
 		return nil, nil
 	}
 
@@ -261,8 +360,10 @@ func (r *Canvas2DRenderer) RenderOutline(outline api.Outline, req api.RenderRequ
 	if err := rast.Render(renderOutline, bitmap); err != nil {
 		return nil, err
 	}
-	if bitmap.GetPixelMode() == api.MODE_GRAY && r.gammaLUT != nil {
-		ApplySkiaMaskLUT(bitmap.GetBuffer(), r.gammaLUT)
+	if bitmap.GetPixelMode() == api.MODE_GRAY {
+		if lut := r.activeGammaLUT(); lut != nil {
+			ApplySkiaMaskLUT(bitmap.GetBuffer(), lut)
+		}
 	}
 	return bitmap, nil
 }
@@ -350,21 +451,29 @@ func (r *Canvas2DRenderer) renderFloatOutline(
 	if err := skiaRast.RenderFloat(bmpPts, tags, contours, bitmap); err != nil {
 		return nil, err
 	}
-	if bitmap.GetPixelMode() == api.MODE_GRAY && r.gammaLUT != nil {
-		ApplySkiaMaskLUT(bitmap.GetBuffer(), r.gammaLUT)
+	if bitmap.GetPixelMode() == api.MODE_GRAY {
+		if lut := r.activeGammaLUT(); lut != nil {
+			ApplySkiaMaskLUT(bitmap.GetBuffer(), lut)
+		}
 	}
 	return bitmap, nil
 }
 
 func (r *Canvas2DRenderer) SupportsSubpixelPositioning() bool {
-	return r != nil && r.subpixelPositioning
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	enabled := r.subpixelPositioning
+	r.mu.RUnlock()
+	return enabled
 }
 
 // QuantizeSubpixelOffset decomposes a 26.6 pen coordinate into a whole-pixel
 // origin and optional 4-phase (1/4-pixel = 16 units in 26.6) subpixel phase
 // when subpixel positioning is enabled.
 func (r *Canvas2DRenderer) QuantizeSubpixelOffset(pos26Dot6 int32) (wholePx int, subpixel26Dot6 int32) {
-	if !r.subpixelPositioning {
+	if !r.SupportsSubpixelPositioning() {
 		if pos26Dot6 >= 0 {
 			return int((pos26Dot6 + 32) >> 6), 0
 		}

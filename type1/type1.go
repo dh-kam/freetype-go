@@ -36,14 +36,15 @@ func DecodePFB(data []byte) ([]byte, error) {
 			return nil, errors.New("truncated PFB block header")
 		}
 
-		length := int(data[i+2]) | int(data[i+3])<<8 | int(data[i+4])<<16 | int(data[i+5])<<24
+		length := uint32(data[i+2]) | uint32(data[i+3])<<8 | uint32(data[i+4])<<16 | uint32(data[i+5])<<24
 		i += 6
-		if i+length > len(data) {
+		if uint64(length) > uint64(len(data)-i) {
 			return nil, errors.New("PFB block length exceeds data")
 		}
 
-		result = append(result, data[i:i+length]...)
-		i += length
+		segLen := int(length)
+		result = append(result, data[i:i+segLen]...)
+		i += segLen
 	}
 	return result, nil
 }
@@ -176,10 +177,17 @@ func isNumber(s string) bool {
 	if len(s) == 0 {
 		return false
 	}
-	digits := 0
+	i := 0
+	if s[i] == '+' || s[i] == '-' {
+		i++
+	}
+	mantissaDigits := 0
 	dots := 0
-	for i, c := range s {
-		if (c == '+' || c == '-') && i == 0 {
+	for i < len(s) {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			mantissaDigits++
+			i++
 			continue
 		}
 		if c == '.' {
@@ -187,14 +195,33 @@ func isNumber(s string) bool {
 			if dots > 1 {
 				return false
 			}
+			i++
 			continue
 		}
-		if !unicode.IsDigit(c) {
+		break
+	}
+	if mantissaDigits == 0 {
+		return false
+	}
+	if i == len(s) {
+		return true
+	}
+	if s[i] != 'e' && s[i] != 'E' {
+		return false
+	}
+	i++
+	if i < len(s) && (s[i] == '+' || s[i] == '-') {
+		i++
+	}
+	expDigits := 0
+	for i < len(s) {
+		if s[i] < '0' || s[i] > '9' {
 			return false
 		}
-		digits++
+		expDigits++
+		i++
 	}
-	return digits > 0
+	return expDigits > 0
 }
 
 // ParseDicts basic PostScript dictionary parser returning map of properties.

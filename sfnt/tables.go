@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sort"
+
 	"github.com/dh-kam/freetype-go/api"
 )
 
@@ -157,8 +159,11 @@ type HmtxTable struct {
 func parseHmtx(s api.Stream, numGlyphs int, numberOfHMetrics int) (HmtxTable, error) {
 	var h HmtxTable
 
-	required := numberOfHMetrics*4 + (numGlyphs-numberOfHMetrics)*2
-	if int(s.Size()) < required {
+	if numberOfHMetrics < 0 || numGlyphs < 0 || numberOfHMetrics > numGlyphs {
+		return h, errors.New("invalid hmtx metrics count")
+	}
+	required := int64(numberOfHMetrics)*4 + int64(numGlyphs-numberOfHMetrics)*2
+	if s.Size() < required {
 		return h, errors.New("hmtx table too short")
 	}
 
@@ -166,7 +171,7 @@ func parseHmtx(s api.Stream, numGlyphs int, numberOfHMetrics int) (HmtxTable, er
 	if err != nil {
 		return h, err
 	}
-	if len(data) < required {
+	if int64(len(data)) < required {
 		return h, errors.New("hmtx table too short")
 	}
 
@@ -620,14 +625,7 @@ func parseCMap(s api.Stream) (CMap, error) {
 			return nil, err
 		}
 
-		score := -1
-		if platformID == 3 && encodingID == 10 { // Windows Unicode full repertoire
-			score = 10
-		} else if platformID == 3 && encodingID == 1 { // Windows Unicode BMP
-			score = 5
-		} else if platformID == 0 { // Unicode
-			score = 1
-		}
+		score := cmapSubtableScore(platformID, encodingID)
 
 		cmap, err := parseCMapSubtable(s, int64(offset))
 		if err != nil {
@@ -662,6 +660,36 @@ func parseCMap(s api.Stream) (CMap, error) {
 	}
 
 	return bestCMap, nil
+}
+
+func cmapSubtableScore(platformID, encodingID uint16) int {
+	switch platformID {
+	case 3: // Windows
+		switch encodingID {
+		case 10: // Windows Unicode full repertoire
+			return 100
+		case 1: // Windows Unicode BMP
+			return 50
+		case 0: // Windows Symbol
+			return 20
+		}
+	case 0: // Unicode
+		switch encodingID {
+		case 4: // Unicode 2.0+ full repertoire
+			return 95
+		case 6: // Unicode full repertoire (format 13)
+			return 90
+		case 3: // Unicode 2.0+ BMP
+			return 45
+		default: // Other Unicode (e.g. 0, 1, 2, 5 for UVS)
+			return 40
+		}
+	case 1: // Macintosh
+		if encodingID == 0 { // MacRoman
+			return 10
+		}
+	}
+	return -1
 }
 
 func isCMapFormat2Encoding(platformID uint16, encodingID uint16) bool {
@@ -1101,10 +1129,16 @@ func parseCMapSubtable(s api.Stream, offset int64) (CMap, error) {
 		if err != nil {
 			return nil, err
 		}
+		if recordCount > maxCMap14TotalEntries {
+			return nil, errors.New("cmap format 14 exceeds maximum entry limit")
+		}
 
 		m := &CMapFormat14{
 			VariationSelectors: make([]CMapVariationSelectorRecord, recordCount),
 		}
+		defaultCache := make(map[uint32][]CMapDefaultUVSRange)
+		nonDefaultCache := make(map[uint32][]CMapNonDefaultUVSMapping)
+		remainingEntries := maxCMap14TotalEntries - recordCount
 		var previousSelector uint32
 		for i := 0; i < recordCount; i++ {
 			recordOffset := offset + 10 + int64(i*11)
@@ -1132,15 +1166,27 @@ func parseCMapSubtable(s api.Stream, offset int64) (CMap, error) {
 			record := &m.VariationSelectors[i]
 			record.VarSelector = selector
 			if defaultOffset != 0 {
-				record.DefaultUVS, err = parseCMap14DefaultUVS(s, offset, length, defaultOffset)
-				if err != nil {
-					return nil, err
+				if cached, ok := defaultCache[defaultOffset]; ok {
+					record.DefaultUVS = cached
+				} else {
+					ranges, err := parseCMap14DefaultUVS(s, offset, length, defaultOffset, &remainingEntries)
+					if err != nil {
+						return nil, err
+					}
+					defaultCache[defaultOffset] = ranges
+					record.DefaultUVS = ranges
 				}
 			}
 			if nonDefaultOffset != 0 {
-				record.NonDefaultUVS, err = parseCMap14NonDefaultUVS(s, offset, length, nonDefaultOffset)
-				if err != nil {
-					return nil, err
+				if cached, ok := nonDefaultCache[nonDefaultOffset]; ok {
+					record.NonDefaultUVS = cached
+				} else {
+					mappings, err := parseCMap14NonDefaultUVS(s, offset, length, nonDefaultOffset, &remainingEntries)
+					if err != nil {
+						return nil, err
+					}
+					nonDefaultCache[nonDefaultOffset] = mappings
+					record.NonDefaultUVS = mappings
 				}
 			}
 		}
@@ -1177,7 +1223,13 @@ func validateCMapFormat8Group(is32 *[cmapFormat8Is32Size]byte, start uint32, end
 	return nil
 }
 
-func parseCMap14DefaultUVS(s api.Stream, cmapOffset int64, cmapLength uint32, tableOffset uint32) ([]CMapDefaultUVSRange, error) {
+const (
+	maxCMap14TotalEntries = 1 << 20
+	maxBASETotalEntries   = 262144
+	maxJstfTotalEntries   = 262144
+)
+
+func parseCMap14DefaultUVS(s api.Stream, cmapOffset int64, cmapLength uint32, tableOffset uint32, remainingEntries *int) ([]CMapDefaultUVSRange, error) {
 	offset, available, err := checkedCMap14SubtableOffset(cmapOffset, cmapLength, tableOffset, 4, "cmap format 14 default UVS table")
 	if err != nil {
 		return nil, err
@@ -1192,6 +1244,12 @@ func parseCMap14DefaultUVS(s api.Stream, cmapOffset int64, cmapLength uint32, ta
 	rangeCount, err := cmapCountToInt(numRanges)
 	if err != nil {
 		return nil, err
+	}
+	if remainingEntries != nil {
+		if rangeCount > *remainingEntries {
+			return nil, errors.New("cmap format 14 exceeds maximum entry limit")
+		}
+		*remainingEntries -= rangeCount
 	}
 
 	ranges := make([]CMapDefaultUVSRange, rangeCount)
@@ -1222,7 +1280,7 @@ func parseCMap14DefaultUVS(s api.Stream, cmapOffset int64, cmapLength uint32, ta
 	return ranges, nil
 }
 
-func parseCMap14NonDefaultUVS(s api.Stream, cmapOffset int64, cmapLength uint32, tableOffset uint32) ([]CMapNonDefaultUVSMapping, error) {
+func parseCMap14NonDefaultUVS(s api.Stream, cmapOffset int64, cmapLength uint32, tableOffset uint32, remainingEntries *int) ([]CMapNonDefaultUVSMapping, error) {
 	offset, available, err := checkedCMap14SubtableOffset(cmapOffset, cmapLength, tableOffset, 4, "cmap format 14 non-default UVS table")
 	if err != nil {
 		return nil, err
@@ -1237,6 +1295,12 @@ func parseCMap14NonDefaultUVS(s api.Stream, cmapOffset int64, cmapLength uint32,
 	mappingCount, err := cmapCountToInt(numMappings)
 	if err != nil {
 		return nil, err
+	}
+	if remainingEntries != nil {
+		if mappingCount > *remainingEntries {
+			return nil, errors.New("cmap format 14 exceeds maximum entry limit")
+		}
+		*remainingEntries -= mappingCount
 	}
 
 	mappings := make([]CMapNonDefaultUVSMapping, mappingCount)
@@ -1362,7 +1426,14 @@ func parsePrep(s api.Stream) ([]byte, error) {
 }
 
 func parseCvt(s api.Stream) ([]int32, error) {
-	n := s.Size() / 2
+	size := s.Size()
+	if size < 0 {
+		return nil, errors.New("negative cvt table size")
+	}
+	if size > maxSFNTTableStreamBytes {
+		return nil, fmt.Errorf("cvt table size %d exceeds maximum allowed table size", size)
+	}
+	n := size / 2
 	cvt := make([]int32, n)
 	for i := int64(0); i < n; i++ {
 		val, err := readInt16(s, i*2)
@@ -1649,17 +1720,28 @@ func parsePost(s api.Stream) (PostTable, error) {
 		if err != nil {
 			return t, err
 		}
+		offset := 34 + int64(t.NumGlyphs)*2
+		if offset > s.Size() {
+			return t, errors.New("post table too short for glyph name indices")
+		}
 		t.GlyphNameID = make([]uint16, t.NumGlyphs)
+		maxCustomNames := 0
 		for i := 0; i < int(t.NumGlyphs); i++ {
-			t.GlyphNameID[i], err = readUint16(s, 34+int64(i*2))
+			t.GlyphNameID[i], err = readUint16(s, 34+int64(i)*2)
 			if err != nil {
 				return t, err
 			}
+			if id := int(t.GlyphNameID[i]); id >= len(macintoshPostGlyphNames) {
+				needed := id - len(macintoshPostGlyphNames) + 1
+				if needed > maxCustomNames {
+					maxCustomNames = needed
+				}
+			}
 		}
 
-		// Read Pascal strings
-		offset := 34 + int64(t.NumGlyphs*2)
-		for offset < s.Size() {
+		// Read Pascal strings, capped to the highest custom name index referenced
+		// (and bounded by uint16 glyph name ID space).
+		for offset < s.Size() && len(t.Names) < maxCustomNames {
 			length, err := readByte(s, offset)
 			if err != nil {
 				break
@@ -1771,7 +1853,14 @@ func parseVmtx(s api.Stream, numGlyphs int, numberOfVMetrics int) (VmtxTable, er
 	var v VmtxTable
 	var err error
 
-	if int(s.Size()) < numberOfVMetrics*4+(numGlyphs-numberOfVMetrics)*2 {
+	if numberOfVMetrics < 0 || numGlyphs < 0 || numberOfVMetrics > numGlyphs {
+		return v, errors.New("invalid vmtx metrics count")
+	}
+	required := int64(numberOfVMetrics)*4 + int64(numGlyphs-numberOfVMetrics)*2
+	if required > maxSFNTTableStreamBytes {
+		return v, fmt.Errorf("vmtx table size %d exceeds maximum allowed table size", required)
+	}
+	if s.Size() < required {
 		return v, errors.New("vmtx table too short")
 	}
 
@@ -1947,11 +2036,12 @@ func parseVORG(s api.Stream) (VORGTable, error) {
 		return t, err
 	}
 
-	if int(s.Size()) < 8+int(t.NumVertOriginYMetrics)*4 {
+	if s.Size() < 8+int64(t.NumVertOriginYMetrics)*4 {
 		return t, errors.New("VORG table too short for metrics")
 	}
 
 	t.VertOriginYMetrics = make([]VertOriginYMetric, t.NumVertOriginYMetrics)
+	unsorted := false
 	for i := 0; i < int(t.NumVertOriginYMetrics); i++ {
 		t.VertOriginYMetrics[i].GlyphIndex, err = readUint16(s, int64(8+i*4))
 		if err != nil {
@@ -1961,6 +2051,14 @@ func parseVORG(s api.Stream) (VORGTable, error) {
 		if err != nil {
 			return t, err
 		}
+		if i > 0 && t.VertOriginYMetrics[i].GlyphIndex < t.VertOriginYMetrics[i-1].GlyphIndex {
+			unsorted = true
+		}
+	}
+	if unsorted {
+		sort.Slice(t.VertOriginYMetrics, func(i, j int) bool {
+			return t.VertOriginYMetrics[i].GlyphIndex < t.VertOriginYMetrics[j].GlyphIndex
+		})
 	}
 
 	return t, nil
@@ -2046,6 +2144,41 @@ type BASEFeatMinMaxRecord struct {
 	MaxCoord       *BASECoord
 }
 
+type baseParseState struct {
+	remainingEntries int
+	axes             map[int64]*BASEAxis
+	tagLists         map[int64][]uint32
+	scripts          map[int64]BASEScript
+	values           map[int64]*BASEValues
+	minMax           map[int64]*BASEMinMax
+	coords           map[int64]*BASECoord
+	devices          map[int64]*BASEDevice
+}
+
+func newBASEParseState() *baseParseState {
+	return &baseParseState{
+		remainingEntries: maxBASETotalEntries,
+		axes:             make(map[int64]*BASEAxis),
+		tagLists:         make(map[int64][]uint32),
+		scripts:          make(map[int64]BASEScript),
+		values:           make(map[int64]*BASEValues),
+		minMax:           make(map[int64]*BASEMinMax),
+		coords:           make(map[int64]*BASECoord),
+		devices:          make(map[int64]*BASEDevice),
+	}
+}
+
+func (st *baseParseState) consume(n int) error {
+	if st == nil || n <= 0 {
+		return nil
+	}
+	if n > st.remainingEntries {
+		return errors.New("BASE table exceeds maximum entry limit")
+	}
+	st.remainingEntries -= n
+	return nil
+}
+
 func ParseBASE(s api.Stream) (BASETable, error) {
 	var t BASETable
 	var err error
@@ -2077,14 +2210,15 @@ func ParseBASE(s api.Stream) (BASETable, error) {
 			return t, err
 		}
 	}
+	state := newBASEParseState()
 	if t.HorizAxisOffset != 0 {
-		t.HorizAxis, err = parseBASEAxis(s, int64(t.HorizAxisOffset))
+		t.HorizAxis, err = parseBASEAxis(s, int64(t.HorizAxisOffset), state)
 		if err != nil {
 			return t, err
 		}
 	}
 	if t.VertAxisOffset != 0 {
-		t.VertAxis, err = parseBASEAxis(s, int64(t.VertAxisOffset))
+		t.VertAxis, err = parseBASEAxis(s, int64(t.VertAxisOffset), state)
 		if err != nil {
 			return t, err
 		}
@@ -2092,7 +2226,12 @@ func ParseBASE(s api.Stream) (BASETable, error) {
 	return t, nil
 }
 
-func parseBASEAxis(s api.Stream, offset int64) (*BASEAxis, error) {
+func parseBASEAxis(s api.Stream, offset int64, state *baseParseState) (*BASEAxis, error) {
+	if state != nil {
+		if cached, ok := state.axes[offset]; ok {
+			return cached, nil
+		}
+	}
 	if err := checkTableRange(s, offset, 4, "BASE Axis table"); err != nil {
 		return nil, err
 	}
@@ -2107,7 +2246,7 @@ func parseBASEAxis(s api.Stream, offset int64) (*BASEAxis, error) {
 		return nil, err
 	}
 	if axis.BaseTagListOffset != 0 {
-		axis.BaseTags, err = parseBASETagList(s, offset+int64(axis.BaseTagListOffset))
+		axis.BaseTags, err = parseBASETagList(s, offset+int64(axis.BaseTagListOffset), state)
 		if err != nil {
 			return nil, err
 		}
@@ -2115,14 +2254,22 @@ func parseBASEAxis(s api.Stream, offset int64) (*BASEAxis, error) {
 	if axis.BaseScriptListOffset == 0 {
 		return nil, errors.New("BASE Axis missing BaseScriptList")
 	}
-	axis.BaseScriptRecords, err = parseBASEScriptList(s, offset+int64(axis.BaseScriptListOffset))
+	axis.BaseScriptRecords, err = parseBASEScriptList(s, offset+int64(axis.BaseScriptListOffset), state)
 	if err != nil {
 		return nil, err
+	}
+	if state != nil {
+		state.axes[offset] = axis
 	}
 	return axis, nil
 }
 
-func parseBASETagList(s api.Stream, offset int64) ([]uint32, error) {
+func parseBASETagList(s api.Stream, offset int64, state *baseParseState) ([]uint32, error) {
+	if state != nil {
+		if cached, ok := state.tagLists[offset]; ok {
+			return cached, nil
+		}
+	}
 	if err := checkTableRange(s, offset, 2, "BASE BaseTagList table"); err != nil {
 		return nil, err
 	}
@@ -2133,6 +2280,9 @@ func parseBASETagList(s api.Stream, offset int64) ([]uint32, error) {
 	if err := checkTableRange(s, offset, 2+int64(count)*4, "BASE BaseTagList table"); err != nil {
 		return nil, err
 	}
+	if err := state.consume(int(count)); err != nil {
+		return nil, err
+	}
 	tags := make([]uint32, int(count))
 	for i := 0; i < int(count); i++ {
 		tags[i], err = readUint32(s, offset+2+int64(i*4))
@@ -2140,10 +2290,13 @@ func parseBASETagList(s api.Stream, offset int64) ([]uint32, error) {
 			return nil, err
 		}
 	}
+	if state != nil {
+		state.tagLists[offset] = tags
+	}
 	return tags, nil
 }
 
-func parseBASEScriptList(s api.Stream, offset int64) ([]BASEScriptRecord, error) {
+func parseBASEScriptList(s api.Stream, offset int64, state *baseParseState) ([]BASEScriptRecord, error) {
 	if err := checkTableRange(s, offset, 2, "BASE BaseScriptList table"); err != nil {
 		return nil, err
 	}
@@ -2152,6 +2305,9 @@ func parseBASEScriptList(s api.Stream, offset int64) ([]BASEScriptRecord, error)
 		return nil, err
 	}
 	if err := checkTableRange(s, offset, 2+int64(count)*6, "BASE BaseScriptList table"); err != nil {
+		return nil, err
+	}
+	if err := state.consume(int(count)); err != nil {
 		return nil, err
 	}
 	records := make([]BASEScriptRecord, int(count))
@@ -2168,7 +2324,7 @@ func parseBASEScriptList(s api.Stream, offset int64) ([]BASEScriptRecord, error)
 		if records[i].BaseScriptOffset == 0 {
 			return nil, errors.New("BASE BaseScriptRecord has null BaseScript offset")
 		}
-		records[i].BaseScript, err = parseBASEScript(s, offset+int64(records[i].BaseScriptOffset))
+		records[i].BaseScript, err = parseBASEScript(s, offset+int64(records[i].BaseScriptOffset), state)
 		if err != nil {
 			return nil, err
 		}
@@ -2176,7 +2332,12 @@ func parseBASEScriptList(s api.Stream, offset int64) ([]BASEScriptRecord, error)
 	return records, nil
 }
 
-func parseBASEScript(s api.Stream, offset int64) (BASEScript, error) {
+func parseBASEScript(s api.Stream, offset int64, state *baseParseState) (BASEScript, error) {
+	if state != nil {
+		if cached, ok := state.scripts[offset]; ok {
+			return cached, nil
+		}
+	}
 	var script BASEScript
 	if err := checkTableRange(s, offset, 6, "BASE BaseScript table"); err != nil {
 		return script, err
@@ -2197,15 +2358,18 @@ func parseBASEScript(s api.Stream, offset int64) (BASEScript, error) {
 	if err := checkTableRange(s, offset, 6+int64(script.BaseLangSysCount)*6, "BASE BaseScript table"); err != nil {
 		return script, err
 	}
+	if err := state.consume(int(script.BaseLangSysCount)); err != nil {
+		return script, err
+	}
 	if script.BaseValuesOffset != 0 {
-		values, err := parseBASEValues(s, offset+int64(script.BaseValuesOffset))
+		values, err := parseBASEValues(s, offset+int64(script.BaseValuesOffset), state)
 		if err != nil {
 			return script, err
 		}
 		script.BaseValues = values
 	}
 	if script.DefaultMinMaxOffset != 0 {
-		minMax, err := parseBASEMinMax(s, offset+int64(script.DefaultMinMaxOffset))
+		minMax, err := parseBASEMinMax(s, offset+int64(script.DefaultMinMaxOffset), state)
 		if err != nil {
 			return script, err
 		}
@@ -2225,16 +2389,24 @@ func parseBASEScript(s api.Stream, offset int64) (BASEScript, error) {
 		if script.BaseLangSysRecords[i].MinMaxOffset == 0 {
 			return script, errors.New("BASE BaseLangSysRecord has null MinMax offset")
 		}
-		minMax, err := parseBASEMinMax(s, offset+int64(script.BaseLangSysRecords[i].MinMaxOffset))
+		minMax, err := parseBASEMinMax(s, offset+int64(script.BaseLangSysRecords[i].MinMaxOffset), state)
 		if err != nil {
 			return script, err
 		}
 		script.BaseLangSysRecords[i].MinMax = minMax
 	}
+	if state != nil {
+		state.scripts[offset] = script
+	}
 	return script, nil
 }
 
-func parseBASEValues(s api.Stream, offset int64) (*BASEValues, error) {
+func parseBASEValues(s api.Stream, offset int64, state *baseParseState) (*BASEValues, error) {
+	if state != nil {
+		if cached, ok := state.values[offset]; ok {
+			return cached, nil
+		}
+	}
 	if err := checkTableRange(s, offset, 4, "BASE BaseValues table"); err != nil {
 		return nil, err
 	}
@@ -2254,6 +2426,9 @@ func parseBASEValues(s api.Stream, offset int64) (*BASEValues, error) {
 	if err := checkTableRange(s, offset, 4+int64(values.BaseCoordCount)*2, "BASE BaseValues table"); err != nil {
 		return nil, err
 	}
+	if err := state.consume(int(values.BaseCoordCount)); err != nil {
+		return nil, err
+	}
 	values.BaseCoordOffsets = make([]uint16, int(values.BaseCoordCount))
 	values.BaseCoords = make([]*BASECoord, int(values.BaseCoordCount))
 	for i := 0; i < int(values.BaseCoordCount); i++ {
@@ -2264,17 +2439,32 @@ func parseBASEValues(s api.Stream, offset int64) (*BASEValues, error) {
 		if values.BaseCoordOffsets[i] == 0 {
 			continue
 		}
-		coord, err := parseBASECoord(s, offset+int64(values.BaseCoordOffsets[i]))
+		coord, err := parseBASECoordWithState(s, offset+int64(values.BaseCoordOffsets[i]), state)
 		if err != nil {
 			return nil, err
 		}
 		values.BaseCoords[i] = coord
 	}
+	if state != nil {
+		state.values[offset] = values
+	}
 	return values, nil
 }
 
 func parseBASECoord(s api.Stream, offset int64) (*BASECoord, error) {
+	return parseBASECoordWithState(s, offset, nil)
+}
+
+func parseBASECoordWithState(s api.Stream, offset int64, state *baseParseState) (*BASECoord, error) {
+	if state != nil {
+		if cached, ok := state.coords[offset]; ok {
+			return cached, nil
+		}
+	}
 	if err := checkTableRange(s, offset, 4, "BASE BaseCoord table"); err != nil {
+		return nil, err
+	}
+	if err := state.consume(1); err != nil {
 		return nil, err
 	}
 	coord := &BASECoord{}
@@ -2289,6 +2479,9 @@ func parseBASECoord(s api.Stream, offset int64) (*BASECoord, error) {
 	}
 	switch coord.Format {
 	case 1:
+		if state != nil {
+			state.coords[offset] = coord
+		}
 		return coord, nil
 	case 2:
 		if err := checkTableRange(s, offset, 8, "BASE BaseCoord format 2 table"); err != nil {
@@ -2302,6 +2495,9 @@ func parseBASECoord(s api.Stream, offset int64) (*BASECoord, error) {
 		if err != nil {
 			return nil, err
 		}
+		if state != nil {
+			state.coords[offset] = coord
+		}
 		return coord, nil
 	case 3:
 		if err := checkTableRange(s, offset, 6, "BASE BaseCoord format 3 table"); err != nil {
@@ -2312,10 +2508,13 @@ func parseBASECoord(s api.Stream, offset int64) (*BASECoord, error) {
 			return nil, err
 		}
 		if coord.DeviceOffset != 0 {
-			coord.Device, err = parseBASEDevice(s, offset+int64(coord.DeviceOffset))
+			coord.Device, err = parseBASEDevice(s, offset+int64(coord.DeviceOffset), state)
 			if err != nil {
 				return nil, err
 			}
+		}
+		if state != nil {
+			state.coords[offset] = coord
 		}
 		return coord, nil
 	default:
@@ -2323,7 +2522,12 @@ func parseBASECoord(s api.Stream, offset int64) (*BASECoord, error) {
 	}
 }
 
-func parseBASEDevice(s api.Stream, offset int64) (*BASEDevice, error) {
+func parseBASEDevice(s api.Stream, offset int64, state *baseParseState) (*BASEDevice, error) {
+	if state != nil {
+		if cached, ok := state.devices[offset]; ok {
+			return cached, nil
+		}
+	}
 	if err := checkTableRange(s, offset, 6, "BASE Device table"); err != nil {
 		return nil, err
 	}
@@ -2345,6 +2549,9 @@ func parseBASEDevice(s api.Stream, offset int64) (*BASEDevice, error) {
 	if device.DeltaFormat == 0x8000 {
 		device.DeltaSetOuterIndex = device.StartSize
 		device.DeltaSetInnerIndex = device.EndSize
+		if state != nil {
+			state.devices[offset] = device
+		}
 		return device, nil
 	}
 	if device.EndSize < device.StartSize {
@@ -2368,6 +2575,9 @@ func parseBASEDevice(s api.Stream, offset int64) (*BASEDevice, error) {
 	if err := checkTableRange(s, offset+6, int64(words*2), "BASE Device delta values"); err != nil {
 		return nil, err
 	}
+	if err := state.consume(count); err != nil {
+		return nil, err
+	}
 	device.DeltaValues = make([]int16, count)
 	for i := 0; i < count; i++ {
 		bitOffset := i * bitsPerDelta
@@ -2383,10 +2593,18 @@ func parseBASEDevice(s api.Stream, offset int64) (*BASEDevice, error) {
 		}
 		device.DeltaValues[i] = raw
 	}
+	if state != nil {
+		state.devices[offset] = device
+	}
 	return device, nil
 }
 
-func parseBASEMinMax(s api.Stream, offset int64) (*BASEMinMax, error) {
+func parseBASEMinMax(s api.Stream, offset int64, state *baseParseState) (*BASEMinMax, error) {
+	if state != nil {
+		if cached, ok := state.minMax[offset]; ok {
+			return cached, nil
+		}
+	}
 	if err := checkTableRange(s, offset, 6, "BASE MinMax table"); err != nil {
 		return nil, err
 	}
@@ -2407,14 +2625,17 @@ func parseBASEMinMax(s api.Stream, offset int64) (*BASEMinMax, error) {
 	if err := checkTableRange(s, offset, 6+int64(minMax.FeatMinMaxCount)*8, "BASE MinMax table"); err != nil {
 		return nil, err
 	}
+	if err := state.consume(int(minMax.FeatMinMaxCount) + 1); err != nil {
+		return nil, err
+	}
 	if minMax.MinCoordOffset != 0 {
-		minMax.MinCoord, err = parseBASECoord(s, offset+int64(minMax.MinCoordOffset))
+		minMax.MinCoord, err = parseBASECoordWithState(s, offset+int64(minMax.MinCoordOffset), state)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if minMax.MaxCoordOffset != 0 {
-		minMax.MaxCoord, err = parseBASECoord(s, offset+int64(minMax.MaxCoordOffset))
+		minMax.MaxCoord, err = parseBASECoordWithState(s, offset+int64(minMax.MaxCoordOffset), state)
 		if err != nil {
 			return nil, err
 		}
@@ -2435,17 +2656,20 @@ func parseBASEMinMax(s api.Stream, offset int64) (*BASEMinMax, error) {
 			return nil, err
 		}
 		if minMax.FeatMinMaxRecords[i].MinCoordOffset != 0 {
-			minMax.FeatMinMaxRecords[i].MinCoord, err = parseBASECoord(s, offset+int64(minMax.FeatMinMaxRecords[i].MinCoordOffset))
+			minMax.FeatMinMaxRecords[i].MinCoord, err = parseBASECoordWithState(s, offset+int64(minMax.FeatMinMaxRecords[i].MinCoordOffset), state)
 			if err != nil {
 				return nil, err
 			}
 		}
 		if minMax.FeatMinMaxRecords[i].MaxCoordOffset != 0 {
-			minMax.FeatMinMaxRecords[i].MaxCoord, err = parseBASECoord(s, offset+int64(minMax.FeatMinMaxRecords[i].MaxCoordOffset))
+			minMax.FeatMinMaxRecords[i].MaxCoord, err = parseBASECoordWithState(s, offset+int64(minMax.FeatMinMaxRecords[i].MaxCoordOffset), state)
 			if err != nil {
 				return nil, err
 			}
 		}
+	}
+	if state != nil {
+		state.minMax[offset] = minMax
 	}
 	return minMax, nil
 }
@@ -2517,6 +2741,39 @@ type JstfMax struct {
 	LookupOffsets []uint16
 }
 
+type jstfParseState struct {
+	remainingEntries int
+	scripts          map[int64]*JstfScript
+	extenders        map[int64][]uint16
+	langSys          map[int64]*JstfLangSys
+	priorities       map[int64]*JstfPriority
+	modLists         map[int64]*JstfModList
+	maxTables        map[int64]*JstfMax
+}
+
+func newJstfParseState() *jstfParseState {
+	return &jstfParseState{
+		remainingEntries: maxJstfTotalEntries,
+		scripts:          make(map[int64]*JstfScript),
+		extenders:        make(map[int64][]uint16),
+		langSys:          make(map[int64]*JstfLangSys),
+		priorities:       make(map[int64]*JstfPriority),
+		modLists:         make(map[int64]*JstfModList),
+		maxTables:        make(map[int64]*JstfMax),
+	}
+}
+
+func (st *jstfParseState) consume(n int) error {
+	if st == nil || n <= 0 {
+		return nil
+	}
+	if n > st.remainingEntries {
+		return errors.New("Jstf table exceeds maximum entry limit")
+	}
+	st.remainingEntries -= n
+	return nil
+}
+
 func ParseJstf(s api.Stream) (JstfTable, error) {
 	var t JstfTable
 	var err error
@@ -2538,6 +2795,10 @@ func ParseJstf(s api.Stream) (JstfTable, error) {
 	if err := checkTableRange(s, 0, 6+int64(t.JstfScriptCount)*6, "Jstf table"); err != nil {
 		return t, err
 	}
+	state := newJstfParseState()
+	if err := state.consume(int(t.JstfScriptCount)); err != nil {
+		return t, err
+	}
 
 	t.JstfScripts = make([]JstfScriptRecord, int(t.JstfScriptCount))
 	for i := 0; i < int(t.JstfScriptCount); i++ {
@@ -2553,7 +2814,7 @@ func ParseJstf(s api.Stream) (JstfTable, error) {
 		if t.JstfScripts[i].JstfScriptOffset == 0 {
 			return t, errors.New("JstfScriptRecord has null script offset")
 		}
-		script, err := parseJstfScript(s, int64(t.JstfScripts[i].JstfScriptOffset))
+		script, err := parseJstfScript(s, int64(t.JstfScripts[i].JstfScriptOffset), state)
 		if err != nil {
 			return t, err
 		}
@@ -2562,7 +2823,12 @@ func ParseJstf(s api.Stream) (JstfTable, error) {
 	return t, nil
 }
 
-func parseJstfScript(s api.Stream, offset int64) (*JstfScript, error) {
+func parseJstfScript(s api.Stream, offset int64, state *jstfParseState) (*JstfScript, error) {
+	if state != nil {
+		if cached, ok := state.scripts[offset]; ok {
+			return cached, nil
+		}
+	}
 	if err := checkTableRange(s, offset, 6, "JstfScript table"); err != nil {
 		return nil, err
 	}
@@ -2583,14 +2849,17 @@ func parseJstfScript(s api.Stream, offset int64) (*JstfScript, error) {
 	if err := checkTableRange(s, offset, 6+int64(script.JstfLangSysCount)*6, "JstfScript table"); err != nil {
 		return nil, err
 	}
+	if err := state.consume(int(script.JstfLangSysCount) + 1); err != nil {
+		return nil, err
+	}
 	if script.ExtenderGlyphOffset != 0 {
-		script.ExtenderGlyphs, err = parseJstfExtenderGlyphs(s, offset+int64(script.ExtenderGlyphOffset))
+		script.ExtenderGlyphs, err = parseJstfExtenderGlyphs(s, offset+int64(script.ExtenderGlyphOffset), state)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if script.DefJstfLangSysOffset != 0 {
-		script.DefJstfLangSys, err = parseJstfLangSys(s, offset+int64(script.DefJstfLangSysOffset))
+		script.DefJstfLangSys, err = parseJstfLangSys(s, offset+int64(script.DefJstfLangSysOffset), state)
 		if err != nil {
 			return nil, err
 		}
@@ -2611,15 +2880,23 @@ func parseJstfScript(s api.Stream, offset int64) (*JstfScript, error) {
 		if record.JstfLangSysOffset == 0 {
 			return nil, errors.New("JstfLangSysRecord has null language-system offset")
 		}
-		record.JstfLangSys, err = parseJstfLangSys(s, offset+int64(record.JstfLangSysOffset))
+		record.JstfLangSys, err = parseJstfLangSys(s, offset+int64(record.JstfLangSysOffset), state)
 		if err != nil {
 			return nil, err
 		}
 	}
+	if state != nil {
+		state.scripts[offset] = script
+	}
 	return script, nil
 }
 
-func parseJstfExtenderGlyphs(s api.Stream, offset int64) ([]uint16, error) {
+func parseJstfExtenderGlyphs(s api.Stream, offset int64, state *jstfParseState) ([]uint16, error) {
+	if state != nil {
+		if cached, ok := state.extenders[offset]; ok {
+			return cached, nil
+		}
+	}
 	if err := checkTableRange(s, offset, 2, "Jstf ExtenderGlyph table"); err != nil {
 		return nil, err
 	}
@@ -2630,6 +2907,9 @@ func parseJstfExtenderGlyphs(s api.Stream, offset int64) ([]uint16, error) {
 	if err := checkTableRange(s, offset, 2+int64(count)*2, "Jstf ExtenderGlyph table"); err != nil {
 		return nil, err
 	}
+	if err := state.consume(int(count)); err != nil {
+		return nil, err
+	}
 	glyphs := make([]uint16, int(count))
 	for i := range glyphs {
 		glyphs[i], err = readUint16(s, offset+2+int64(i*2))
@@ -2637,10 +2917,18 @@ func parseJstfExtenderGlyphs(s api.Stream, offset int64) ([]uint16, error) {
 			return nil, err
 		}
 	}
+	if state != nil {
+		state.extenders[offset] = glyphs
+	}
 	return glyphs, nil
 }
 
-func parseJstfLangSys(s api.Stream, offset int64) (*JstfLangSys, error) {
+func parseJstfLangSys(s api.Stream, offset int64, state *jstfParseState) (*JstfLangSys, error) {
+	if state != nil {
+		if cached, ok := state.langSys[offset]; ok {
+			return cached, nil
+		}
+	}
 	if err := checkTableRange(s, offset, 2, "JstfLangSys table"); err != nil {
 		return nil, err
 	}
@@ -2653,6 +2941,9 @@ func parseJstfLangSys(s api.Stream, offset int64) (*JstfLangSys, error) {
 	if err := checkTableRange(s, offset, 2+int64(langSys.JstfPriorityCount)*2, "JstfLangSys table"); err != nil {
 		return nil, err
 	}
+	if err := state.consume(int(langSys.JstfPriorityCount) + 1); err != nil {
+		return nil, err
+	}
 	langSys.JstfPriorityOffsets = make([]uint16, int(langSys.JstfPriorityCount))
 	langSys.JstfPriorities = make([]*JstfPriority, int(langSys.JstfPriorityCount))
 	for i := 0; i < int(langSys.JstfPriorityCount); i++ {
@@ -2663,17 +2954,28 @@ func parseJstfLangSys(s api.Stream, offset int64) (*JstfLangSys, error) {
 		if langSys.JstfPriorityOffsets[i] == 0 {
 			continue
 		}
-		priority, err := parseJstfPriority(s, offset+int64(langSys.JstfPriorityOffsets[i]))
+		priority, err := parseJstfPriority(s, offset+int64(langSys.JstfPriorityOffsets[i]), state)
 		if err != nil {
 			return nil, err
 		}
 		langSys.JstfPriorities[i] = priority
 	}
+	if state != nil {
+		state.langSys[offset] = langSys
+	}
 	return langSys, nil
 }
 
-func parseJstfPriority(s api.Stream, offset int64) (*JstfPriority, error) {
+func parseJstfPriority(s api.Stream, offset int64, state *jstfParseState) (*JstfPriority, error) {
+	if state != nil {
+		if cached, ok := state.priorities[offset]; ok {
+			return cached, nil
+		}
+	}
 	if err := checkTableRange(s, offset, 20, "JstfPriority table"); err != nil {
+		return nil, err
+	}
+	if err := state.consume(1); err != nil {
 		return nil, err
 	}
 	priority := &JstfPriority{}
@@ -2698,47 +3000,55 @@ func parseJstfPriority(s api.Stream, offset int64) (*JstfPriority, error) {
 	}
 
 	var err error
-	if priority.GsubShrinkageEnable, err = parseOptionalJstfModList(s, offset, priority.GsubShrinkageEnableOffset); err != nil {
+	if priority.GsubShrinkageEnable, err = parseOptionalJstfModList(s, offset, priority.GsubShrinkageEnableOffset, state); err != nil {
 		return nil, err
 	}
-	if priority.GsubShrinkageDisable, err = parseOptionalJstfModList(s, offset, priority.GsubShrinkageDisableOffset); err != nil {
+	if priority.GsubShrinkageDisable, err = parseOptionalJstfModList(s, offset, priority.GsubShrinkageDisableOffset, state); err != nil {
 		return nil, err
 	}
-	if priority.GposShrinkageEnable, err = parseOptionalJstfModList(s, offset, priority.GposShrinkageEnableOffset); err != nil {
+	if priority.GposShrinkageEnable, err = parseOptionalJstfModList(s, offset, priority.GposShrinkageEnableOffset, state); err != nil {
 		return nil, err
 	}
-	if priority.GposShrinkageDisable, err = parseOptionalJstfModList(s, offset, priority.GposShrinkageDisableOffset); err != nil {
+	if priority.GposShrinkageDisable, err = parseOptionalJstfModList(s, offset, priority.GposShrinkageDisableOffset, state); err != nil {
 		return nil, err
 	}
-	if priority.ShrinkageJstfMax, err = parseOptionalJstfMax(s, offset, priority.ShrinkageJstfMaxOffset); err != nil {
+	if priority.ShrinkageJstfMax, err = parseOptionalJstfMax(s, offset, priority.ShrinkageJstfMaxOffset, state); err != nil {
 		return nil, err
 	}
-	if priority.GsubExtensionEnable, err = parseOptionalJstfModList(s, offset, priority.GsubExtensionEnableOffset); err != nil {
+	if priority.GsubExtensionEnable, err = parseOptionalJstfModList(s, offset, priority.GsubExtensionEnableOffset, state); err != nil {
 		return nil, err
 	}
-	if priority.GsubExtensionDisable, err = parseOptionalJstfModList(s, offset, priority.GsubExtensionDisableOffset); err != nil {
+	if priority.GsubExtensionDisable, err = parseOptionalJstfModList(s, offset, priority.GsubExtensionDisableOffset, state); err != nil {
 		return nil, err
 	}
-	if priority.GposExtensionEnable, err = parseOptionalJstfModList(s, offset, priority.GposExtensionEnableOffset); err != nil {
+	if priority.GposExtensionEnable, err = parseOptionalJstfModList(s, offset, priority.GposExtensionEnableOffset, state); err != nil {
 		return nil, err
 	}
-	if priority.GposExtensionDisable, err = parseOptionalJstfModList(s, offset, priority.GposExtensionDisableOffset); err != nil {
+	if priority.GposExtensionDisable, err = parseOptionalJstfModList(s, offset, priority.GposExtensionDisableOffset, state); err != nil {
 		return nil, err
 	}
-	if priority.ExtensionJstfMax, err = parseOptionalJstfMax(s, offset, priority.ExtensionJstfMaxOffset); err != nil {
+	if priority.ExtensionJstfMax, err = parseOptionalJstfMax(s, offset, priority.ExtensionJstfMaxOffset, state); err != nil {
 		return nil, err
+	}
+	if state != nil {
+		state.priorities[offset] = priority
 	}
 	return priority, nil
 }
 
-func parseOptionalJstfModList(s api.Stream, parentOffset int64, relativeOffset uint16) (*JstfModList, error) {
+func parseOptionalJstfModList(s api.Stream, parentOffset int64, relativeOffset uint16, state *jstfParseState) (*JstfModList, error) {
 	if relativeOffset == 0 {
 		return nil, nil
 	}
-	return parseJstfModList(s, parentOffset+int64(relativeOffset))
+	return parseJstfModList(s, parentOffset+int64(relativeOffset), state)
 }
 
-func parseJstfModList(s api.Stream, offset int64) (*JstfModList, error) {
+func parseJstfModList(s api.Stream, offset int64, state *jstfParseState) (*JstfModList, error) {
+	if state != nil {
+		if cached, ok := state.modLists[offset]; ok {
+			return cached, nil
+		}
+	}
 	if err := checkTableRange(s, offset, 2, "JstfModList table"); err != nil {
 		return nil, err
 	}
@@ -2751,6 +3061,9 @@ func parseJstfModList(s api.Stream, offset int64) (*JstfModList, error) {
 	if err := checkTableRange(s, offset, 2+int64(modList.LookupCount)*2, "JstfModList table"); err != nil {
 		return nil, err
 	}
+	if err := state.consume(int(modList.LookupCount) + 1); err != nil {
+		return nil, err
+	}
 	modList.LookupIndices = make([]uint16, int(modList.LookupCount))
 	for i := range modList.LookupIndices {
 		modList.LookupIndices[i], err = readUint16(s, offset+2+int64(i*2))
@@ -2758,17 +3071,25 @@ func parseJstfModList(s api.Stream, offset int64) (*JstfModList, error) {
 			return nil, err
 		}
 	}
+	if state != nil {
+		state.modLists[offset] = modList
+	}
 	return modList, nil
 }
 
-func parseOptionalJstfMax(s api.Stream, parentOffset int64, relativeOffset uint16) (*JstfMax, error) {
+func parseOptionalJstfMax(s api.Stream, parentOffset int64, relativeOffset uint16, state *jstfParseState) (*JstfMax, error) {
 	if relativeOffset == 0 {
 		return nil, nil
 	}
-	return parseJstfMax(s, parentOffset+int64(relativeOffset))
+	return parseJstfMax(s, parentOffset+int64(relativeOffset), state)
 }
 
-func parseJstfMax(s api.Stream, offset int64) (*JstfMax, error) {
+func parseJstfMax(s api.Stream, offset int64, state *jstfParseState) (*JstfMax, error) {
+	if state != nil {
+		if cached, ok := state.maxTables[offset]; ok {
+			return cached, nil
+		}
+	}
 	if err := checkTableRange(s, offset, 2, "JstfMax table"); err != nil {
 		return nil, err
 	}
@@ -2779,6 +3100,9 @@ func parseJstfMax(s api.Stream, offset int64) (*JstfMax, error) {
 		return nil, err
 	}
 	if err := checkTableRange(s, offset, 2+int64(max.LookupCount)*2, "JstfMax table"); err != nil {
+		return nil, err
+	}
+	if err := state.consume(int(max.LookupCount) + 1); err != nil {
 		return nil, err
 	}
 	max.LookupOffsets = make([]uint16, int(max.LookupCount))
@@ -2792,6 +3116,9 @@ func parseJstfMax(s api.Stream, offset int64) (*JstfMax, error) {
 				return nil, err
 			}
 		}
+	}
+	if state != nil {
+		state.maxTables[offset] = max
 	}
 	return max, nil
 }

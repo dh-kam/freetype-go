@@ -2,6 +2,7 @@ package sfnt
 
 import (
 	"encoding/binary"
+	"io"
 	"sync"
 	"testing"
 
@@ -157,5 +158,506 @@ func TestFace_ConcurrentOperationsSafe(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatalf("concurrent Face error: %v", err)
+	}
+}
+
+type fakeLargeStream struct {
+	size int64
+}
+
+func (s *fakeLargeStream) ReadAt(p []byte, off int64) (int, error) {
+	return 0, io.EOF
+}
+
+func (s *fakeLargeStream) Size() int64 {
+	return s.size
+}
+
+func buildMinimalSFNT(t *testing.T, tables []sfntTestTable) []byte {
+	t.Helper()
+	return buildSFNTTestData(t, tables)
+}
+
+func buildTestHead(unitsPerEm uint16, indexToLocFormat int16) []byte {
+	head := make([]byte, 54)
+	binary.BigEndian.PutUint32(head[0:4], 0x00010000)
+	binary.BigEndian.PutUint32(head[12:16], 0x5F0F3CF5)
+	binary.BigEndian.PutUint16(head[18:20], unitsPerEm)
+	binary.BigEndian.PutUint16(head[50:52], uint16(indexToLocFormat))
+	return head
+}
+
+func buildTestMaxp(numGlyphs uint16) []byte {
+	maxp := make([]byte, 32)
+	binary.BigEndian.PutUint32(maxp[0:4], 0x00010000)
+	binary.BigEndian.PutUint16(maxp[4:6], numGlyphs)
+	return maxp
+}
+
+func buildTestHhea(numHMetrics uint16) []byte {
+	hhea := make([]byte, 36)
+	binary.BigEndian.PutUint32(hhea[0:4], 0x00010000)
+	binary.BigEndian.PutUint16(hhea[34:36], numHMetrics)
+	return hhea
+}
+
+func buildTestHmtx(metrics []HMetric) []byte {
+	hmtx := make([]byte, len(metrics)*4)
+	for i, m := range metrics {
+		binary.BigEndian.PutUint16(hmtx[i*4:i*4+2], m.AdvanceWidth)
+		binary.BigEndian.PutUint16(hmtx[i*4+2:i*4+4], uint16(m.LeftSideBearing))
+	}
+	return hmtx
+}
+
+func buildGlyfAndLongLoca(glyphs ...[]byte) (glyf []byte, loca []byte) {
+	loca = make([]byte, (len(glyphs)+1)*4)
+	var offset uint32
+	for i, g := range glyphs {
+		binary.BigEndian.PutUint32(loca[i*4:i*4+4], offset)
+		glyf = append(glyf, g...)
+		for len(glyf)%4 != 0 {
+			glyf = append(glyf, 0)
+		}
+		offset = uint32(len(glyf))
+	}
+	binary.BigEndian.PutUint32(loca[len(glyphs)*4:], offset)
+	return glyf, loca
+}
+
+func TestParseHmtxAndVmtxRejectInvalidCounts(t *testing.T) {
+	s := &mockStream{data: make([]byte, 64)}
+	for _, tc := range []struct {
+		name       string
+		numGlyphs  int
+		numMetrics int
+	}{
+		{"metrics_exceed_glyphs", 2, 10},
+		{"negative_metrics", 4, -1},
+		{"negative_glyphs", -1, 0},
+	} {
+		t.Run("hmtx_"+tc.name, func(t *testing.T) {
+			if _, err := parseHmtx(s, tc.numGlyphs, tc.numMetrics); err == nil {
+				t.Fatalf("expected parseHmtx(%d, %d) to fail", tc.numGlyphs, tc.numMetrics)
+			}
+		})
+		t.Run("vmtx_"+tc.name, func(t *testing.T) {
+			if _, err := parseVmtx(s, tc.numGlyphs, tc.numMetrics); err == nil {
+				t.Fatalf("expected parseVmtx(%d, %d) to fail", tc.numGlyphs, tc.numMetrics)
+			}
+		})
+	}
+}
+
+func TestParsePostUint16OverflowAndPascalCap(t *testing.T) {
+	// 1. NumGlyphs = 40000 previously overflowed uint16(40000*2) = 14464.
+	numGlyphs := 40000
+	data := make([]byte, 34+numGlyphs*2+4)
+	binary.BigEndian.PutUint32(data[0:4], 0x00020000)
+	binary.BigEndian.PutUint16(data[32:34], uint16(numGlyphs))
+	// Point glyph 39999 to custom name index 0 (nameID = 258).
+	binary.BigEndian.PutUint16(data[34+(numGlyphs-1)*2:34+numGlyphs*2], 258)
+	pascalOff := 34 + numGlyphs*2
+	data[pascalOff] = 3
+	copy(data[pascalOff+1:pascalOff+4], "xyz")
+
+	post, err := parsePost(&mockStream{data: data})
+	if err != nil {
+		t.Fatalf("parsePost(40000 glyphs) failed: %v", err)
+	}
+	if name, ok := post.GlyphName(39999); !ok || name != "xyz" {
+		t.Fatalf("post.GlyphName(39999) = (%q, %v), want (\"xyz\", true)", name, ok)
+	}
+
+	// 2. Truncated table with NumGlyphs = 40000 must fail cleanly without allocating blindly.
+	short := make([]byte, 40)
+	binary.BigEndian.PutUint32(short[0:4], 0x00020000)
+	binary.BigEndian.PutUint16(short[32:34], uint16(numGlyphs))
+	if _, err := parsePost(&mockStream{data: short}); err == nil {
+		t.Fatal("expected truncated post v2.0 table to fail")
+	}
+
+	// 3. Trailing empty Pascal strings must be capped to referenced custom names.
+	padded := make([]byte, 34+2*2+100000)
+	binary.BigEndian.PutUint32(padded[0:4], 0x00020000)
+	binary.BigEndian.PutUint16(padded[32:34], 2)
+	binary.BigEndian.PutUint16(padded[34:36], 0)
+	binary.BigEndian.PutUint16(padded[36:38], 258)
+	padded[38] = 1
+	padded[39] = 'A'
+	postPadded, err := parsePost(&mockStream{data: padded})
+	if err != nil {
+		t.Fatalf("parsePost padded failed: %v", err)
+	}
+	if len(postPadded.Names) != 1 || postPadded.Names[0] != "A" {
+		t.Fatalf("expected Pascal string count capped at 1, got %d (%v)", len(postPadded.Names), postPadded.Names)
+	}
+}
+
+func TestParseCvtEnforcesMaxStreamBytes(t *testing.T) {
+	if _, err := parseCvt(&fakeLargeStream{size: maxSFNTTableStreamBytes + 2}); err == nil {
+		t.Fatal("expected parseCvt to reject stream exceeding maxSFNTTableStreamBytes")
+	}
+	if _, err := parseCvt(&fakeLargeStream{size: -4}); err == nil {
+		t.Fatal("expected parseCvt to reject negative stream size")
+	}
+}
+
+func TestParseCMapPriorityOrder(t *testing.T) {
+	// Build Format 4 (BMP only: 'A' -> 1) under Windows (3, 1)
+	// and Format 12 (full repertoire: 'A' -> 1, U+1F600 -> 42) under Unicode (0, 4).
+	f4 := makeCMapFormat4Range('A', 'A', -int16('A')+1)
+
+	f12 := make([]byte, 16+2*12)
+	binary.BigEndian.PutUint16(f12[0:2], 12)
+	binary.BigEndian.PutUint32(f12[4:8], uint32(len(f12)))
+	binary.BigEndian.PutUint32(f12[12:16], 2)
+	// Group 0: 'A'..'A' -> GID 1
+	binary.BigEndian.PutUint32(f12[16:20], 'A')
+	binary.BigEndian.PutUint32(f12[20:24], 'A')
+	binary.BigEndian.PutUint32(f12[24:28], 1)
+	// Group 1: U+1F600..U+1F600 -> GID 42
+	binary.BigEndian.PutUint32(f12[28:32], 0x1F600)
+	binary.BigEndian.PutUint32(f12[32:36], 0x1F600)
+	binary.BigEndian.PutUint32(f12[36:40], 42)
+
+	// Record 0: (3, 1) BMP Format 4; Record 1: (0, 4) Full Repertoire Format 12.
+	data := make([]byte, 4+2*8+len(f4)+len(f12))
+	binary.BigEndian.PutUint16(data[2:4], 2)
+	binary.BigEndian.PutUint16(data[4:6], 3)
+	binary.BigEndian.PutUint16(data[6:8], 1)
+	binary.BigEndian.PutUint32(data[8:12], 20)
+	binary.BigEndian.PutUint16(data[12:14], 0)
+	binary.BigEndian.PutUint16(data[14:16], 4)
+	binary.BigEndian.PutUint32(data[16:20], uint32(20+len(f4)))
+	copy(data[20:], f4)
+	copy(data[20+len(f4):], f12)
+
+	cm, err := parseCMap(&mockStream{data: data})
+	if err != nil {
+		t.Fatalf("parseCMap failed: %v", err)
+	}
+	if gid := cm.Lookup(0x1F600); gid != 42 {
+		t.Fatalf("expected Unicode (0,4) Format 12 to beat Windows BMP (3,1); Lookup(U+1F600) = %d, want 42", gid)
+	}
+
+	// Verify complete score ordering: (3,10) > (0,4) > (0,6) > (3,1) > (0,3) > (3,0) > (1,0).
+	order := [][2]uint16{{3, 10}, {0, 4}, {0, 6}, {3, 1}, {0, 3}, {3, 0}, {1, 0}}
+	for i := 0; i+1 < len(order); i++ {
+		s1 := cmapSubtableScore(order[i][0], order[i][1])
+		s2 := cmapSubtableScore(order[i+1][0], order[i+1][1])
+		if s1 <= s2 {
+			t.Fatalf("cmapSubtableScore(%v)=%d should be > cmapSubtableScore(%v)=%d", order[i], s1, order[i+1], s2)
+		}
+	}
+}
+
+func TestParseCMapFormat14SharedOffsetsAndBudget(t *testing.T) {
+	// 500 variation selectors all sharing the same DefaultUVS table (1000 ranges)
+	// and NonDefaultUVS table (500 mappings). With memoization this parses in O(1)
+	// space and does not amplify into 750,000 duplicate allocations.
+	numSelectors := 500
+	numDefault := 1000
+	numNonDefault := 500
+
+	headerSize := 10 + numSelectors*11
+	defaultOff := headerSize
+	defaultSize := 4 + numDefault*4
+	nonDefaultOff := defaultOff + defaultSize
+	nonDefaultSize := 4 + numNonDefault*5
+	totalLen := nonDefaultOff + nonDefaultSize
+
+	buf := make([]byte, totalLen)
+	binary.BigEndian.PutUint16(buf[0:2], 14)
+	binary.BigEndian.PutUint32(buf[2:6], uint32(totalLen))
+	binary.BigEndian.PutUint32(buf[6:10], uint32(numSelectors))
+	for i := 0; i < numSelectors; i++ {
+		rec := 10 + i*11
+		putCMapUint24(buf[rec:rec+3], uint32(0xE0100+i))
+		binary.BigEndian.PutUint32(buf[rec+3:rec+7], uint32(defaultOff))
+		binary.BigEndian.PutUint32(buf[rec+7:rec+11], uint32(nonDefaultOff))
+	}
+	binary.BigEndian.PutUint32(buf[defaultOff:defaultOff+4], uint32(numDefault))
+	for i := 0; i < numDefault; i++ {
+		off := defaultOff + 4 + i*4
+		putCMapUint24(buf[off:off+3], uint32(0x4E00+i))
+		buf[off+3] = 0
+	}
+	binary.BigEndian.PutUint32(buf[nonDefaultOff:nonDefaultOff+4], uint32(numNonDefault))
+	for i := 0; i < numNonDefault; i++ {
+		off := nonDefaultOff + 4 + i*5
+		putCMapUint24(buf[off:off+3], uint32(0x6000+i))
+		binary.BigEndian.PutUint16(buf[off+3:off+5], uint16(i+1))
+	}
+
+	cm, err := parseCMapSubtable(&mockStream{data: buf}, 0)
+	if err != nil {
+		t.Fatalf("parseCMapSubtable format 14 shared offsets failed: %v", err)
+	}
+	f14 := cm.(*CMapFormat14)
+	if len(f14.VariationSelectors) != numSelectors {
+		t.Fatalf("selector count = %d, want %d", len(f14.VariationSelectors), numSelectors)
+	}
+	if &f14.VariationSelectors[0].DefaultUVS[0] != &f14.VariationSelectors[numSelectors-1].DefaultUVS[0] {
+		t.Fatal("expected shared DefaultUVS offsets to be memoized")
+	}
+	if &f14.VariationSelectors[0].NonDefaultUVS[0] != &f14.VariationSelectors[numSelectors-1].NonDefaultUVS[0] {
+		t.Fatal("expected shared NonDefaultUVS offsets to be memoized")
+	}
+
+	// Verify budget rejection when distinct overlapping subtables exceed maxCMap14TotalEntries.
+	remaining := 10
+	if _, err := parseCMap14DefaultUVS(&mockStream{data: buf}, 0, uint32(totalLen), uint32(defaultOff), &remaining); err == nil {
+		t.Fatal("expected parseCMap14DefaultUVS to reject when entry budget is exceeded")
+	}
+}
+
+func TestParseBASEAndJstfOffsetSharingHardening(t *testing.T) {
+	// 1. BASE table with 200 script records all sharing the same BaseScript offset
+	//    and a shared Device table with 1000 delta values.
+	numScripts := 200
+	scriptListOff := 12 // from start of BASE (axis is at 8, scriptList rel=4 -> abs 12)
+	scriptListSize := 2 + numScripts*6
+	baseScriptOff := scriptListOff + scriptListSize
+	baseValuesOff := baseScriptOff + 6
+	coordOff := baseValuesOff + 4 + 2 // 1 coord offset
+	deviceOff := coordOff + 6
+	deltaCount := 1000
+	deviceWords := (deltaCount*2 + 15) / 16
+	totalBASE := deviceOff + 6 + deviceWords*2
+
+	baseData := make([]byte, totalBASE)
+	binary.BigEndian.PutUint16(baseData[0:2], 1)
+	binary.BigEndian.PutUint16(baseData[4:6], 8) // HorizAxisOffset = 8
+	binary.BigEndian.PutUint16(baseData[6:8], 8) // VertAxisOffset = 8 (shared!)
+	binary.BigEndian.PutUint16(baseData[8:10], 0)
+	binary.BigEndian.PutUint16(baseData[10:12], 4) // BaseScriptListOffset = 4 -> abs 12
+	binary.BigEndian.PutUint16(baseData[scriptListOff:scriptListOff+2], uint16(numScripts))
+	for i := 0; i < numScripts; i++ {
+		rec := scriptListOff + 2 + i*6
+		binary.BigEndian.PutUint32(baseData[rec:rec+4], stringToTag("latn"))
+		binary.BigEndian.PutUint16(baseData[rec+4:rec+6], uint16(baseScriptOff-scriptListOff))
+	}
+	binary.BigEndian.PutUint16(baseData[baseScriptOff:baseScriptOff+2], uint16(baseValuesOff-baseScriptOff))
+	binary.BigEndian.PutUint16(baseData[baseValuesOff:baseValuesOff+2], 0)
+	binary.BigEndian.PutUint16(baseData[baseValuesOff+2:baseValuesOff+4], 1)
+	binary.BigEndian.PutUint16(baseData[baseValuesOff+4:baseValuesOff+6], uint16(coordOff-baseValuesOff))
+	binary.BigEndian.PutUint16(baseData[coordOff:coordOff+2], 3) // Format 3
+	binary.BigEndian.PutUint16(baseData[coordOff+4:coordOff+6], uint16(deviceOff-coordOff))
+	binary.BigEndian.PutUint16(baseData[deviceOff:deviceOff+2], 1)
+	binary.BigEndian.PutUint16(baseData[deviceOff+2:deviceOff+4], uint16(deltaCount))
+	binary.BigEndian.PutUint16(baseData[deviceOff+4:deviceOff+6], 1) // 2-bit deltas
+
+	parsedBASE, err := ParseBASE(&mockStream{data: baseData})
+	if err != nil {
+		t.Fatalf("ParseBASE with shared offsets failed: %v", err)
+	}
+	if parsedBASE.HorizAxis != parsedBASE.VertAxis {
+		t.Fatal("expected shared BASE axis offset to be memoized")
+	}
+
+	// Verify BASE budget exhaustion returns error.
+	tinyState := &baseParseState{remainingEntries: 5}
+	if _, err := parseBASEDevice(&mockStream{data: baseData}, int64(deviceOff), tinyState); err == nil {
+		t.Fatal("expected BASE device parse to fail when budget is exceeded")
+	}
+
+	// 2. Jstf table with 100 scripts -> 100 langSys -> 100 priorities -> 8 shared modLists (each 500 lookups).
+	//    Without memoization this would amplify to 100*100*100*8*500 = 4 billion entries!
+	n := 100
+	scriptOff := 6 + n*6
+	langSysOff := scriptOff + 6 + n*6
+	priorityOff := langSysOff + 2 + n*2
+	modListOff := priorityOff + 20
+	lookupCount := 500
+	totalJstf := modListOff + 2 + lookupCount*2
+
+	jstfData := make([]byte, totalJstf)
+	binary.BigEndian.PutUint16(jstfData[0:2], 1)
+	binary.BigEndian.PutUint16(jstfData[4:6], uint16(n))
+	for i := 0; i < n; i++ {
+		rec := 6 + i*6
+		binary.BigEndian.PutUint32(jstfData[rec:rec+4], stringToTag("arab"))
+		binary.BigEndian.PutUint16(jstfData[rec+4:rec+6], uint16(scriptOff))
+	}
+	binary.BigEndian.PutUint16(jstfData[scriptOff+4:scriptOff+6], uint16(n))
+	for i := 0; i < n; i++ {
+		rec := scriptOff + 6 + i*6
+		binary.BigEndian.PutUint32(jstfData[rec:rec+4], stringToTag("DFLT"))
+		binary.BigEndian.PutUint16(jstfData[rec+4:rec+6], uint16(langSysOff-scriptOff))
+	}
+	binary.BigEndian.PutUint16(jstfData[langSysOff:langSysOff+2], uint16(n))
+	for i := 0; i < n; i++ {
+		binary.BigEndian.PutUint16(jstfData[langSysOff+2+i*2:langSysOff+4+i*2], uint16(priorityOff-langSysOff))
+	}
+	relMod := uint16(modListOff - priorityOff)
+	for _, slot := range []int{0, 1, 2, 3, 5, 6, 7, 8} {
+		binary.BigEndian.PutUint16(jstfData[priorityOff+slot*2:priorityOff+slot*2+2], relMod)
+	}
+	binary.BigEndian.PutUint16(jstfData[modListOff:modListOff+2], uint16(lookupCount))
+
+	parsedJstf, err := ParseJstf(&mockStream{data: jstfData})
+	if err != nil {
+		t.Fatalf("ParseJstf with shared offsets failed: %v", err)
+	}
+	if parsedJstf.JstfScripts[0].JstfScript != parsedJstf.JstfScripts[n-1].JstfScript {
+		t.Fatal("expected shared JstfScript offsets to be memoized")
+	}
+
+	// Verify Jstf budget exhaustion returns error.
+	tinyJstf := &jstfParseState{remainingEntries: 5}
+	if _, err := parseJstfModList(&mockStream{data: jstfData}, int64(modListOff), tinyJstf); err == nil {
+		t.Fatal("expected JstfModList parse to fail when budget is exceeded")
+	}
+}
+
+func TestCompositePointMatchingUnsignedAndNegativeGuard(t *testing.T) {
+	// Composite with 2 components:
+	// - component 0: glyph 0 with XY offset (0, 0)
+	// - component 1: glyph 0 with ARG_1_AND_2_ARE_WORDS and ARGS_ARE_XY_VALUES=0
+	//   and arg1 = 0x8000 (32768 as uint16, previously -32768 as int16 -> slice panic!).
+	g0 := simpleOnePointGlyphData(10, 20, nil)
+	g1 := make([]byte, 10+8+8)
+	binary.BigEndian.PutUint16(g1[0:2], 0xFFFF)
+	// Comp 0
+	binary.BigEndian.PutUint16(g1[10:12], MORE_COMPONENTS|ARG_1_AND_2_ARE_WORDS|ARGS_ARE_XY_VALUES)
+	binary.BigEndian.PutUint16(g1[12:14], 0)
+	// Comp 1: point matching with 0x8000, 0x8001
+	binary.BigEndian.PutUint16(g1[18:20], ARG_1_AND_2_ARE_WORDS)
+	binary.BigEndian.PutUint16(g1[20:22], 0)
+	binary.BigEndian.PutUint16(g1[22:24], 0x8000)
+	binary.BigEndian.PutUint16(g1[24:26], 0x8001)
+
+	glyf, loca := buildGlyfAndLongLoca(g0, g1)
+	font := buildMinimalSFNT(t, []sfntTestTable{
+		{tag: "head", data: buildTestHead(1000, 1)},
+		{tag: "maxp", data: buildTestMaxp(2)},
+		{tag: "hhea", data: buildTestHhea(2)},
+		{tag: "hmtx", data: buildTestHmtx([]HMetric{{AdvanceWidth: 500}, {AdvanceWidth: 500}})},
+		{tag: "loca", data: loca},
+		{tag: "glyf", data: glyf},
+	})
+	loader := NewLoader(core.NewSystem())
+	face, err := loader.LoadFace(&mockStream{data: font})
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	if _, err := face.LoadGlyph(1, api.LoadNoScale); err != nil {
+		t.Fatalf("LoadGlyph on point-matching composite failed: %v", err)
+	}
+}
+
+func TestSimpleGlyphRejectsNonMonotonicEndPts(t *testing.T) {
+	// 2 contours with endPts = [5, 2] (non-monotonic).
+	g0 := make([]byte, 32)
+	binary.BigEndian.PutUint16(g0[0:2], 2)  // 2 contours
+	binary.BigEndian.PutUint16(g0[10:12], 5) // endPts[0] = 5
+	binary.BigEndian.PutUint16(g0[12:14], 2) // endPts[1] = 2 < 5!
+	binary.BigEndian.PutUint16(g0[14:16], 0) // instrLen = 0
+
+	glyf, loca := buildGlyfAndLongLoca(g0)
+	font := buildMinimalSFNT(t, []sfntTestTable{
+		{tag: "head", data: buildTestHead(1000, 1)},
+		{tag: "maxp", data: buildTestMaxp(1)},
+		{tag: "hhea", data: buildTestHhea(1)},
+		{tag: "hmtx", data: buildTestHmtx([]HMetric{{AdvanceWidth: 500}})},
+		{tag: "loca", data: loca},
+		{tag: "glyf", data: glyf},
+	})
+	loader := NewLoader(core.NewSystem())
+	face, err := loader.LoadFace(&mockStream{data: font})
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	if _, err := face.LoadGlyph(0, api.LoadNoScale); err == nil {
+		t.Fatal("expected simple glyph with non-monotonic endPtsOfContours to fail")
+	}
+}
+
+func TestCompositeGlyphPointExplosionCap(t *testing.T) {
+	// Simple glyph 0 with 1000 points (compact via repeat flags + same-X/same-Y bits).
+	numPts := 1000
+	g0 := make([]byte, 10+2+2+8)
+	binary.BigEndian.PutUint16(g0[0:2], 1)                 // 1 contour
+	binary.BigEndian.PutUint16(g0[10:12], uint16(numPts-1)) // endPts[0] = 999
+	binary.BigEndian.PutUint16(g0[12:14], 0)               // instrLen = 0
+	// Flags: 0x39 = on-curve | repeat | X-same | Y-same (zero coordinate bytes!)
+	// 4 repeats of 250 = 4 * (1 + 249) = 1000 points!
+	for i := 0; i < 4; i++ {
+		g0[14+i*2] = 0x39
+		g0[14+i*2+1] = 249
+	}
+
+	// Composite glyph 1 merges glyph 0 70 times -> 70,000 points > maxGlyphPoints (65535).
+	compCount := 70
+	g1 := make([]byte, 10+compCount*6)
+	binary.BigEndian.PutUint16(g1[0:2], 0xFFFF)
+	for i := 0; i < compCount; i++ {
+		off := 10 + i*6
+		flags := uint16(ARGS_ARE_XY_VALUES)
+		if i+1 < compCount {
+			flags |= MORE_COMPONENTS
+		}
+		binary.BigEndian.PutUint16(g1[off:off+2], flags)
+		binary.BigEndian.PutUint16(g1[off+2:off+4], 0)
+	}
+
+	glyf, loca := buildGlyfAndLongLoca(g0, g1)
+	font := buildMinimalSFNT(t, []sfntTestTable{
+		{tag: "head", data: buildTestHead(1000, 1)},
+		{tag: "maxp", data: buildTestMaxp(2)},
+		{tag: "hhea", data: buildTestHhea(2)},
+		{tag: "hmtx", data: buildTestHmtx([]HMetric{{AdvanceWidth: 500}, {AdvanceWidth: 500}})},
+		{tag: "loca", data: loca},
+		{tag: "glyf", data: glyf},
+	})
+	loader := NewLoader(core.NewSystem())
+	face, err := loader.LoadFace(&mockStream{data: font})
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	if _, err := face.LoadGlyph(1, api.LoadNoScale); err == nil {
+		t.Fatal("expected composite glyph exceeding maxGlyphPoints (65535) to fail")
+	}
+}
+
+func TestCompositeMetricsGlyphIndexDepthCap(t *testing.T) {
+	// Chain of 80 composite glyphs (80 > maxCompositeGlyphDepth=64) each referencing the next with USE_MY_METRICS.
+	n := maxCompositeGlyphDepth + 16
+	glyphs := make([][]byte, n+1)
+	hmetrics := make([]HMetric, n+1)
+	for i := 0; i < n; i++ {
+		g := make([]byte, 16)
+		binary.BigEndian.PutUint16(g[0:2], 0xFFFF)
+		binary.BigEndian.PutUint16(g[10:12], ARGS_ARE_XY_VALUES|USE_MY_METRICS)
+		binary.BigEndian.PutUint16(g[12:14], uint16(i+1))
+		glyphs[i] = g
+		hmetrics[i] = HMetric{AdvanceWidth: uint16(100 + i)}
+	}
+	glyphs[n] = simpleOnePointGlyphData(10, 10, nil)
+	hmetrics[n] = HMetric{AdvanceWidth: 999}
+
+	glyf, loca := buildGlyfAndLongLoca(glyphs...)
+	font := buildMinimalSFNT(t, []sfntTestTable{
+		{tag: "head", data: buildTestHead(1000, 1)},
+		{tag: "maxp", data: buildTestMaxp(uint16(n + 1))},
+		{tag: "hhea", data: buildTestHhea(uint16(n + 1))},
+		{tag: "hmtx", data: buildTestHmtx(hmetrics)},
+		{tag: "loca", data: loca},
+		{tag: "glyf", data: glyf},
+	})
+	loader := NewLoader(core.NewSystem())
+	loaded, err := loader.LoadFace(&mockStream{data: font})
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	face := loaded.(*Face)
+	var active activeGlyphSet
+	got, ok := face.compositeMetricsGlyphIndex(0, &active, 0)
+	if !ok {
+		t.Fatal("expected chain to resolve at depth boundary")
+	}
+	if got == n {
+		t.Fatalf("compositeMetricsGlyphIndex traversed full depth %d past maxCompositeGlyphDepth %d", n, maxCompositeGlyphDepth)
 	}
 }

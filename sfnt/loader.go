@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"sort"
 	"sync"
 
 	"github.com/dh-kam/freetype-go/api"
@@ -21,11 +23,14 @@ import (
 
 const (
 	tagTTCF = 0x74746366
+	tagTrue = 0x74727565 // 'true' (Apple TrueType)
+	tagTyp1 = 0x74797031 // 'typ1' (Apple Type 1 in SFNT)
 	tagLoca = 0x6c6f6361
 	tagGlyf = 0x676c7966
 
-	maxRetainedGlyphBuf = 16384
-	maxRetainedFlagBuf  = 4096
+	maxRetainedGlyphBuf     = 16384
+	maxRetainedFlagBuf      = 4096
+	maxLoadedMetricsEntries = 4096
 )
 
 const (
@@ -134,7 +139,7 @@ func (l *loader) Handles(stream api.Stream) bool {
 		return false
 	}
 	magic := uint32(buf[0])<<24 | uint32(buf[1])<<16 | uint32(buf[2])<<8 | uint32(buf[3])
-	return magic == 0x00010000 || magic == 0x4F54544F || magic == tagTTCF
+	return magic == 0x00010000 || magic == 0x4F54544F || magic == tagTTCF || magic == tagTrue || magic == tagTyp1
 }
 
 func (l *loader) LoadFace(stream api.Stream) (api.Face, error) {
@@ -1192,7 +1197,6 @@ func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadF
 	if len(vm.Zones[1].Tags) == len(outline.Tags) {
 		copy(outline.Tags, vm.Zones[1].Tags)
 	}
-	copy(f.scaledCVT, vm.CVT[:len(f.scaledCVT)])
 	return nil
 }
 
@@ -1400,6 +1404,23 @@ func (f *Face) GetGlyphIndex(char rune) (int, error) {
 	return int(f.cmap.Lookup(char)), nil
 }
 
+// GetGlyphVariationIndex resolves a Unicode Variation Sequence (base rune and
+// variation selector) using the face's cmap format 14 subtable.
+func (f *Face) GetGlyphVariationIndex(r, vs rune) (int, bool) {
+	if f == nil || f.cmap == nil {
+		return 0, false
+	}
+	vc, ok := f.cmap.(CMapVariation)
+	if !ok {
+		return 0, false
+	}
+	gid, _, found := vc.LookupVariation(r, vs)
+	if !found {
+		return 0, false
+	}
+	return int(gid), true
+}
+
 func (f *Face) GetGlyphMetrics(glyphIndex int) (advance int32, lsb int32, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1425,7 +1446,7 @@ func (f *Face) getGlyphMetricsFUnits(glyphIndex int) (advance int32, lsb int32, 
 		return 0, 0, fmt.Errorf("glyph index %d out of range", glyphIndex)
 	}
 	var active activeGlyphSet
-	if metricsGlyphIndex, ok := f.compositeMetricsGlyphIndex(glyphIndex, &active); ok {
+	if metricsGlyphIndex, ok := f.compositeMetricsGlyphIndex(glyphIndex, &active, 0); ok {
 		glyphIndex = metricsGlyphIndex
 	}
 	return f.getGlyphMetricsFUnitsDirect(glyphIndex)
@@ -1583,8 +1604,11 @@ func (f *Face) readLocaRange(glyphIndex int) (absOffset int64, length int64, err
 	return glyfBase + int64(offset), int64(glyphLen), nil
 }
 
-func (f *Face) compositeMetricsGlyphIndex(glyphIndex int, active *activeGlyphSet) (int, bool) {
+func (f *Face) compositeMetricsGlyphIndex(glyphIndex int, active *activeGlyphSet, depth int) (int, bool) {
 	if glyphIndex < 0 || glyphIndex >= f.GetNumGlyphs() {
+		return 0, false
+	}
+	if depth > maxCompositeGlyphDepth {
 		return 0, false
 	}
 	if !active.enter(glyphIndex) {
@@ -1620,7 +1644,12 @@ func (f *Face) compositeMetricsGlyphIndex(glyphIndex int, active *activeGlyphSet
 
 	currOffset := 10
 	selectedGlyph := -1
+	componentCount := 0
 	for {
+		componentCount++
+		if componentCount > maxCompositeGlyphComponents {
+			return 0, false
+		}
 		if currOffset+4 > len(data) {
 			return 0, false
 		}
@@ -1654,7 +1683,7 @@ func (f *Face) compositeMetricsGlyphIndex(glyphIndex int, active *activeGlyphSet
 	if selectedGlyph < 0 || selectedGlyph >= f.GetNumGlyphs() {
 		return 0, false
 	}
-	if nestedGlyph, ok := f.compositeMetricsGlyphIndex(selectedGlyph, active); ok {
+	if nestedGlyph, ok := f.compositeMetricsGlyphIndex(selectedGlyph, active, depth+1); ok {
 		return nestedGlyph, true
 	}
 	return selectedGlyph, true
@@ -1753,16 +1782,18 @@ func (f *Face) ShapeDetailed(text string) ([]int, []ShapedPosition) {
 }
 
 const (
-	ARG_1_AND_2_ARE_WORDS    = 0x0001
-	ARGS_ARE_XY_VALUES       = 0x0002
-	ROUND_XY_TO_GRID         = 0x0004
-	WE_HAVE_A_SCALE          = 0x0008
-	MORE_COMPONENTS          = 0x0020
-	WE_HAVE_AN_X_AND_Y_SCALE = 0x0040
-	WE_HAVE_A_TWO_BY_TWO     = 0x0080
-	WE_HAVE_INSTRUCTIONS     = 0x0100
-	USE_MY_METRICS           = 0x0200
-	OVERLAP_COMPOUND         = 0x0400
+	ARG_1_AND_2_ARE_WORDS     = 0x0001
+	ARGS_ARE_XY_VALUES        = 0x0002
+	ROUND_XY_TO_GRID          = 0x0004
+	WE_HAVE_A_SCALE           = 0x0008
+	MORE_COMPONENTS           = 0x0020
+	WE_HAVE_AN_X_AND_Y_SCALE  = 0x0040
+	WE_HAVE_A_TWO_BY_TWO      = 0x0080
+	WE_HAVE_INSTRUCTIONS      = 0x0100
+	USE_MY_METRICS            = 0x0200
+	OVERLAP_COMPOUND          = 0x0400
+	SCALED_COMPONENT_OFFSET   = 0x0800
+	UNSCALED_COMPONENT_OFFSET = 0x1000
 
 	OVERLAP_SIMPLE = 0x40
 )
@@ -1771,6 +1802,7 @@ const (
 	glyphHeaderSize             int64 = 10
 	maxCompositeGlyphDepth            = 64
 	maxCompositeGlyphComponents       = 1024
+	maxGlyphPoints                    = 65535
 )
 
 type glyphLoadContext struct {
@@ -3167,10 +3199,13 @@ func (f *Face) verticalMetricsFUnits(glyphIndex int) (advanceHeight int32, topSi
 
 func (f *Face) vorgOriginYFUnits(glyphIndex int) int32 {
 	originY := int32(f.vorg.DefaultVertOriginY)
-	for _, metric := range f.vorg.VertOriginYMetrics {
-		if int(metric.GlyphIndex) == glyphIndex {
-			originY = int32(metric.VertOriginY)
-			break
+	metrics := f.vorg.VertOriginYMetrics
+	if glyphIndex >= 0 && glyphIndex <= 0xffff && len(metrics) > 0 {
+		idx := sort.Search(len(metrics), func(i int) bool {
+			return int(metrics[i].GlyphIndex) >= glyphIndex
+		})
+		if idx < len(metrics) && int(metrics[idx].GlyphIndex) == glyphIndex {
+			originY = int32(metrics[idx].VertOriginY)
 		}
 	}
 	if f.varEngine != nil {
@@ -3203,7 +3238,16 @@ func (f *Face) parseSimpleGlyphBytes(data []byte, numberOfContours int16, glyphI
 		return glyphLoadResult{}, io.EOF
 	}
 
-	lastPointIndex := int(binary.BigEndian.Uint16(data[instrLenOff-2 : instrLenOff]))
+	prevEnd := -1
+	for i := 0; i < nContours; i++ {
+		off := 10 + i*2
+		endPt := int(binary.BigEndian.Uint16(data[off : off+2]))
+		if i > 0 && endPt < prevEnd {
+			return glyphLoadResult{}, fmt.Errorf("simple glyph %d contour end points are not monotonic", glyphIndex)
+		}
+		prevEnd = endPt
+	}
+	lastPointIndex := prevEnd
 	numPoints := lastPointIndex + 1
 
 	instructionLength := int(binary.BigEndian.Uint16(data[instrLenOff : instrLenOff+2]))
@@ -3398,9 +3442,16 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 			if currOffset+4 > len(data) {
 				return glyphLoadResult{}, io.EOF
 			}
-			arg1 = int32(int16(binary.BigEndian.Uint16(data[currOffset : currOffset+2])))
-			arg2 = int32(int16(binary.BigEndian.Uint16(data[currOffset+2 : currOffset+4])))
+			w1 := binary.BigEndian.Uint16(data[currOffset : currOffset+2])
+			w2 := binary.BigEndian.Uint16(data[currOffset+2 : currOffset+4])
 			currOffset += 4
+			if flags&ARGS_ARE_XY_VALUES != 0 {
+				arg1 = int32(int16(w1))
+				arg2 = int32(int16(w2))
+			} else {
+				arg1 = int32(w1)
+				arg2 = int32(w2)
+			}
 		} else {
 			if currOffset+2 > len(data) {
 				return glyphLoadResult{}, io.EOF
@@ -3440,10 +3491,10 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 			if currOffset+8 > len(data) {
 				return glyphLoadResult{}, io.EOF
 			}
-			xx = int32(int16(binary.BigEndian.Uint16(data[currOffset : currOffset+2])))
-			xy = int32(int16(binary.BigEndian.Uint16(data[currOffset+2 : currOffset+4])))
-			yx = int32(int16(binary.BigEndian.Uint16(data[currOffset+4 : currOffset+6])))
-			yy = int32(int16(binary.BigEndian.Uint16(data[currOffset+6 : currOffset+8])))
+			xx = int32(int16(binary.BigEndian.Uint16(data[currOffset : currOffset+2])))   // xscale
+			yx = int32(int16(binary.BigEndian.Uint16(data[currOffset+2 : currOffset+4]))) // scale01
+			xy = int32(int16(binary.BigEndian.Uint16(data[currOffset+4 : currOffset+6]))) // scale10
+			yy = int32(int16(binary.BigEndian.Uint16(data[currOffset+6 : currOffset+8]))) // yscale
 			currOffset += 8
 		}
 
@@ -3463,10 +3514,23 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 		componentMetricPhantoms, hasComponentMetricPhantoms := copyGlyphPhantoms(subOutline, subResult.realPointCount)
 
 		// Apply transform and initial translation
+		isIdentity := xx == 1<<14 && yy == 1<<14 && xy == 0 && yx == 0
 		var dx, dy int32
 		if flags&ARGS_ARE_XY_VALUES != 0 {
-			dx = f.scaleFUnitsXForLoadFlags(arg1, loadFlags)
-			dy = f.scaleFUnitsYForLoadFlags(arg2, loadFlags)
+			if flags&SCALED_COMPONENT_OFFSET != 0 && !isIdentity {
+				multX := compositeOffsetScale(xx, xy)
+				multY := compositeOffsetScale(yx, yy)
+				if loadFlags&api.LoadNoScale != 0 {
+					dx = ftmath.MulFix(arg1, multX) << 6
+					dy = ftmath.MulFix(arg2, multY) << 6
+				} else {
+					dx = ftmath.MulFix(f.scaleFUnitsX(arg1), multX)
+					dy = ftmath.MulFix(f.scaleFUnitsY(arg2), multY)
+				}
+			} else {
+				dx = f.scaleFUnitsXForLoadFlags(arg1, loadFlags)
+				dy = f.scaleFUnitsYForLoadFlags(arg2, loadFlags)
+			}
 			if flags&ROUND_XY_TO_GRID != 0 && shouldHintGlyph(loadFlags) {
 				if !useMinimalSubpixelHinting(loadFlags) {
 					dx = roundToPixel26Dot6(dx)
@@ -3476,7 +3540,7 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 		}
 
 		subPts := subOutline.Points
-		if xx == 1<<14 && yy == 1<<14 && xy == 0 && yx == 0 {
+		if isIdentity {
 			if dx != 0 || dy != 0 {
 				for i := range subPts {
 					subPts[i].X += dx
@@ -3495,7 +3559,7 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 		}
 
 		if flags&ARGS_ARE_XY_VALUES == 0 {
-			if finalOutline != nil && int(arg1) < len(finalOutline.Points) && int(arg2) < len(subPts) {
+			if finalOutline != nil && arg1 >= 0 && arg2 >= 0 && int(arg1) < len(finalOutline.Points) && int(arg2) < len(subPts) {
 				p1 := finalOutline.Points[arg1]
 				p2 := subPts[arg2]
 				matchDx := p1.X - p2.X
@@ -3533,6 +3597,9 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 
 		// Strip phantom points from subOutline before merging
 		realSubPoints := clampRealPointCount(subResult.realPointCount, subOutline)
+		if mergePointStart+realSubPoints > maxGlyphPoints {
+			return glyphLoadResult{}, fmt.Errorf("composite glyph point limit exceeded at glyph %d", glyphIndex)
+		}
 		subOutline.Points = subOutline.Points[:realSubPoints]
 		subOutline.Tags = subOutline.Tags[:realSubPoints]
 
@@ -3644,9 +3711,19 @@ func countCompositeGlyphComponentsBytes(data []byte, offset int) (int, error) {
 	}
 }
 
+func compositeOffsetScale(a, b int32) int32 {
+	a16 := float64(a << 2)
+	b16 := float64(b << 2)
+	return int32(math.Round(math.Hypot(a16, b16)))
+}
+
 func (f *Face) rememberLoadedMetrics(glyphIndex int, metrics glyphMetrics26Dot6) {
 	if f.loadedMetrics == nil {
 		f.loadedMetrics = make(map[int]glyphMetrics26Dot6)
+	} else if len(f.loadedMetrics) >= maxLoadedMetricsEntries {
+		if _, exists := f.loadedMetrics[glyphIndex]; !exists {
+			clear(f.loadedMetrics)
+		}
 	}
 	f.loadedMetrics[glyphIndex] = metrics
 }

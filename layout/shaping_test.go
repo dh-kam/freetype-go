@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/dh-kam/freetype-go/api"
@@ -975,6 +976,9 @@ func makeTestGDEFWithMarks(glyphs ...uint16) *GDEF {
 			Class: gdefGlyphClassMark,
 		}
 	}
+	sort.Slice(ranges, func(i, j int) bool {
+		return ranges[i].Start < ranges[j].Start
+	})
 	return &GDEF{
 		GlyphClassDef: &ClassDefFormat2{Ranges: ranges},
 	}
@@ -995,6 +999,12 @@ func makeTestGDEFWithMarkAttachment(classes map[uint16]uint16) *GDEF {
 			Class: class,
 		})
 	}
+	sort.Slice(glyphRanges, func(i, j int) bool {
+		return glyphRanges[i].Start < glyphRanges[j].Start
+	})
+	sort.Slice(attachRanges, func(i, j int) bool {
+		return attachRanges[i].Start < attachRanges[j].Start
+	})
 	return &GDEF{
 		GlyphClassDef:      &ClassDefFormat2{Ranges: glyphRanges},
 		MarkAttachClassDef: &ClassDefFormat2{Ranges: attachRanges},

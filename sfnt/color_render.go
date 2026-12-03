@@ -83,15 +83,28 @@ func (f *Face) RenderColorGlyph(glyphIndex int, opts color.RenderOptions) (*colo
 		}
 	}
 	if opts.OutlineLoader == nil {
-		opts.OutlineLoader = color.OutlineLoaderFunc(func(gid uint16) (api.Outline, error) {
-			return f.loadUnscaledOutlineLocked(int(gid))
-		})
+		opts.OutlineLoader = faceOutlineLoader{face: f}
 	}
 
 	return color.NewRenderer(f.colr, f.cpal).RenderGlyph(uint16(glyphIndex), opts)
 }
 
-func (f *Face) loadUnscaledOutlineLocked(glyphIndex int) (api.Outline, error) {
+// faceOutlineLoader adapts a locked *Face to both color.OutlineLoader and
+// color.Outline26Dot6Loader so COLR rendering preserves full 26.6 sub-FUnit
+// precision from TrueType gvar/composite glyphs and CFF/CFF2 charstrings.
+type faceOutlineLoader struct {
+	face *Face
+}
+
+func (l faceOutlineLoader) LoadGlyphOutline(glyphID uint16) (api.Outline, error) {
+	return l.face.loadUnscaledOutlineLocked(int(glyphID))
+}
+
+func (l faceOutlineLoader) LoadGlyphOutline26Dot6(glyphID uint16) (api.Outline, error) {
+	return l.face.loadUnscaledOutline26Dot6Locked(int(glyphID))
+}
+
+func (f *Face) loadUnscaledOutline26Dot6Locked(glyphIndex int) (*core.Outline, error) {
 	if f.cff != nil {
 		f.syncCFFVariationCoordinates()
 		outline, _, err := f.cff.LoadGlyphOutlineWithHintsAt(glyphIndex, f.normalizedVariationCoordinates64())
@@ -101,7 +114,7 @@ func (f *Face) loadUnscaledOutlineLocked(glyphIndex int) (api.Outline, error) {
 		if outline == nil || len(outline.Points) == 0 {
 			return nil, nil
 		}
-		return unshift26Dot6Outline(outline, len(outline.Points)), nil
+		return clone26Dot6Outline(outline, len(outline.Points)), nil
 	}
 
 	const flags = api.LoadNoScale | api.LoadNoHinting | api.LoadNoBitmap
@@ -116,12 +129,41 @@ func (f *Face) loadUnscaledOutlineLocked(glyphIndex int) (api.Outline, error) {
 	if n <= 0 || n > len(res.outline.Points) {
 		n = len(res.outline.Points)
 	}
-	return unshift26Dot6Outline(res.outline, n), nil
+	return clone26Dot6Outline(res.outline, n), nil
+}
+
+func (f *Face) loadUnscaledOutlineLocked(glyphIndex int) (api.Outline, error) {
+	ol, err := f.loadUnscaledOutline26Dot6Locked(glyphIndex)
+	if err != nil || ol == nil {
+		return nil, err
+	}
+	return unshift26Dot6Outline(ol, len(ol.Points)), nil
+}
+
+// clone26Dot6Outline copies the first pointCount points of src without losing
+// sub-FUnit 26.6 fractional precision, stripping any trailing phantom points.
+func clone26Dot6Outline(src *core.Outline, pointCount int) *core.Outline {
+	if pointCount > len(src.Points) {
+		pointCount = len(src.Points)
+	}
+	pts := make([]api.Vector, pointCount)
+	copy(pts, src.Points[:pointCount])
+	tagsN := pointCount
+	if tagsN > len(src.Tags) {
+		tagsN = len(src.Tags)
+	}
+	return &core.Outline{
+		Points:   pts,
+		Tags:     append([]byte(nil), src.Tags[:tagsN]...),
+		Contours: append([]int(nil), src.Contours...),
+		Flags:    src.Flags,
+	}
 }
 
 // unshift26Dot6Outline converts an outline whose coordinates are in 26.6 font
 // design units (as returned by LoadNoScale and CFF charstring loaders) into
-// integer font design units for color.OutlineLoader.
+// integer font design units for color.OutlineLoader callers that do not use
+// color.Outline26Dot6Loader.
 func unshift26Dot6Outline(src *core.Outline, pointCount int) *core.Outline {
 	pts := make([]api.Vector, pointCount)
 	for i := 0; i < pointCount; i++ {

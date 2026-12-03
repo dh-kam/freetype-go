@@ -831,10 +831,18 @@ func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, 
 	}
 	cwOuter := totalArea2 <= 0
 
-	// 1. Classify point directions and weak-interpolation flags.
+	// 1. Classify point directions (with FreeType afhints.c AF_FLAG_NEAR) and
+	// weak-interpolation flags.
 	inDir := make([]afDir, nPts)
 	outDir := make([]afDir, nPts)
 	isWeak := make([]bool, nPts)
+	// FreeType afhints.c af_glyph_hints_reload: near_limit = 20 * upm / 2048,
+	// tested with Manhattan distance |dx| + |dy| <= near_limit.
+	// In 26.6 scaled pixels (1 EM = size * 64), 20 * size * 64 / 2048 = size * 5 / 8.
+	nearLimit := (size * 5) / 8
+	isNearDist := func(a, b int) bool {
+		return abs(points[b].X-points[a].X)+abs(points[b].Y-points[a].Y) <= nearLimit
+	}
 
 	start = 0
 	for _, end := range contours {
@@ -847,17 +855,79 @@ func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, 
 			start = end + 1
 			continue
 		}
+
+		// Find a starting point whose incoming edge is NOT near, so near chains
+		// wrapping around contour index 0 are grouped identically to FreeType.
+		firstOff := -1
+		for off := 0; off < n; off++ {
+			prev := start + (off+n-1)%n
+			curr := start + off
+			if !isNearDist(prev, curr) {
+				firstOff = off
+				break
+			}
+		}
+
+		inVecX := make([]int32, n)
+		inVecY := make([]int32, n)
+		outVecX := make([]int32, n)
+		outVecY := make([]int32, n)
+		nearSkipped := make([]bool, n)
+
+		if firstOff < 0 {
+			// Entire contour is within nearLimit: fall back to direct neighbor vectors.
+			for off := 0; off < n; off++ {
+				i := start + off
+				prev := start + (off+n-1)%n
+				next := start + (off+1)%n
+				dxIn := points[i].X - points[prev].X
+				dyIn := points[i].Y - points[prev].Y
+				dxOut := points[next].X - points[i].X
+				dyOut := points[next].Y - points[i].Y
+				inDir[i] = afComputeDir(dxIn, dyIn)
+				outDir[i] = afComputeDir(dxOut, dyOut)
+				inVecX[off], inVecY[off] = dxIn, dyIn
+				outVecX[off], outVecY[off] = dxOut, dyOut
+			}
+		} else {
+			// Walk non-near anchors around the contour: any run of points within
+			// nearLimit of the anchor shares the direction from anchor to the first
+			// non-near successor (matching FreeType afhints.c AF_FLAG_NEAR).
+			step := 0
+			for step < n {
+				curOff := (firstOff + step) % n
+				curIdx := start + curOff
+				advance := 1
+				for step+advance < n {
+					candOff := (firstOff + step + advance) % n
+					if !isNearDist(curIdx, start+candOff) {
+						break
+					}
+					nearSkipped[candOff] = true
+					advance++
+				}
+				nextOff := (firstOff + step + advance) % n
+				nextIdx := start + nextOff
+				dx := points[nextIdx].X - points[curIdx].X
+				dy := points[nextIdx].Y - points[curIdx].Y
+				d := afComputeDir(dx, dy)
+				for k := 0; k < advance; k++ {
+					pOff := (firstOff + step + k) % n
+					outDir[start+pOff] = d
+					outVecX[pOff], outVecY[pOff] = dx, dy
+					if k > 0 {
+						inDir[start+pOff] = d
+						inVecX[pOff], inVecY[pOff] = dx, dy
+					}
+				}
+				inDir[nextIdx] = d
+				inVecX[nextOff], inVecY[nextOff] = dx, dy
+				step += advance
+			}
+		}
+
 		for idx := 0; idx < n; idx++ {
 			i := start + idx
-			prev := start + (idx+n-1)%n
-			next := start + (idx+1)%n
-			dxIn := points[i].X - points[prev].X
-			dyIn := points[i].Y - points[prev].Y
-			dxOut := points[next].X - points[i].X
-			dyOut := points[next].Y - points[i].Y
-			inDir[i] = afComputeDir(dxIn, dyIn)
-			outDir[i] = afComputeDir(dxOut, dyOut)
-
 			if !isOnCurve(tags, i) {
 				isWeak[i] = true
 				continue
@@ -868,7 +938,8 @@ func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, 
 			// (ft_corner_is_flat).
 			if (inDir[i] == outDir[i] || inDir[i] == -outDir[i]) && inDir[i] != afDirNone {
 				isWeak[i] = true
-			} else if inDir[i] == afDirNone && outDir[i] == afDirNone && (idx == 0 || ftCornerIsFlat(dxIn, dyIn, dxOut, dyOut)) {
+			} else if inDir[i] == afDirNone && outDir[i] == afDirNone &&
+				(idx == 0 || nearSkipped[idx] || ftCornerIsFlat(inVecX[idx], inVecY[idx], outVecX[idx], outVecY[idx])) {
 				isWeak[i] = true
 			}
 		}
@@ -881,25 +952,24 @@ func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, 
 		return nil
 	}
 
-	// 3. Link opposite-direction overlapping segments into stems and serifs.
-	// Allow local horizontal stems up to maxSerifW with overlap >= lenThreshold
-	// (matching FreeType aflatin.c AF_LATIN_CONSTANT(metrics, 8)), and allow
-	// tall vertical-span stems up to 1.0*EM (e.g. '+' and ';') only when the
-	// overlapping faces have genuine width so tiny crotch notches in 'g', 'b',
-	// 'p', 'm' do not form spurious long-range mutual stems.
+	// 3. Link opposite-direction overlapping segments into stems and serifs,
+	// matching FreeType aflatin.c af_latin_hints_link_segments:
+	// - minimum X-overlap len_threshold = max(1, 8 * upm / 2048) = max(1, (size*64)/256)
+	// - maximum stem span ~ 10 * stdHW when stdHW26 is known (rejecting >10x-stem
+	//   vertical spans like '(' / ')' / '|' while linking normal stems and ';').
 	maxSerifW := int32(4 * 64)
 	if s := size * 64 / 3; s > maxSerifW {
 		maxSerifW = s
 	}
-	maxTallW := size * 64
-	if maxTallW < maxSerifW {
-		maxTallW = maxSerifW
+	maxStemW := (size * 64 * 4) / 5
+	if maxStemW < maxSerifW {
+		maxStemW = maxSerifW
 	}
-	minTallOverlap := (size * 64) / 80
-	if minTallOverlap < 24 {
-		minTallOverlap = 24
+	lenThreshold := (size * 64) / 256
+	if lenThreshold < 1 {
+		lenThreshold = 1
 	}
-	linkAFHorizontalSegments(segs, maxTallW, maxSerifW, minTallOverlap)
+	linkAFHorizontalSegments(segs, maxStemW, maxSerifW, lenThreshold, size)
 
 	// 4. Cluster same-direction segments into horizontal edges.
 	// Match FreeType aflatin.c af_latin_hints_compute_edges: use font-level
@@ -942,9 +1012,10 @@ func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, 
 		}
 	}
 
-	// Clamp flat shoulder points lying directly inside a suppressed blue-zone
-	// overshoot band when adjacent to a blue-aligned extremum on the same contour.
-	if len(blueZones) > 0 {
+	// Legacy synthetic-outline shoulder clamp (only when caller passed simple
+	// unscaled metrics without FreeType YScaleFix); real FreeType outlines
+	// never clamp non-segment shoulder points (e.g. Lato 'f', Merriweather 'q').
+	if yScaleFix == 0 && len(blueZones) > 0 {
 		start = 0
 		for _, end := range contours {
 			if end < start || end >= nPts {
@@ -1053,14 +1124,19 @@ func detectAFHorizontalSegments(points []api.Vector, tags []byte, contours []int
 			continue
 		}
 
-		// Find a starting index whose incoming direction differs from its outgoing
-		// direction so horizontal segments wrapping across index 0 stay intact.
+		// Find the true start of the segment containing contour point 0 by
+		// scanning backwards when inDir[0] == outDir[0], matching FreeType
+		// aflatin.c af_latin_hints_compute_segments so a horizontal segment
+		// wrapping across index 0 remains the FIRST segment in outline order.
 		firstOff := 0
-		for off := 0; off < n; off++ {
-			i := start + off
-			if inDir[i] != outDir[i] {
-				firstOff = off
-				break
+		if inDir[start] == outDir[start] {
+			for step := 1; step < n; step++ {
+				off := n - step
+				i := start + off
+				if inDir[i] != outDir[i] {
+					firstOff = off
+					break
+				}
 			}
 		}
 
@@ -1233,12 +1309,16 @@ func detectAFHorizontalSegments(points []api.Vector, tags []byte, contours []int
 	return segs
 }
 
-func linkAFHorizontalSegments(segs []afLightSeg, maxStemW, maxSerifW, minTallOverlap int32) {
+func linkAFHorizontalSegments(segs []afLightSeg, maxStemW, maxSerifW, lenThreshold, size int32) {
 	n := len(segs)
 	bestScore := make([]int64, n)
 	for i := range bestScore {
 		bestScore[i] = 1 << 60
 	}
+	// Scale-invariant inverse-overlap penalty matching FreeType aflatin.c
+	// (~3000/2048^2 * em26^2 = em26^2 / 1400 so dist + lenScore/overlap is scale-invariant).
+	em26 := int64(size) * 64
+	lenScore := (em26 * em26) / 1400
 
 	for i := 0; i < n; i++ {
 		if segs[i].isTop {
@@ -1252,7 +1332,7 @@ func linkAFHorizontalSegments(segs []afLightSeg, maxStemW, maxSerifW, minTallOve
 			if dist <= 0 || dist > maxStemW {
 				continue
 			}
-			// Require horizontal X-overlap between opposing faces of the stem.
+			// Require horizontal X-overlap >= lenThreshold (AF_LATIN_CONSTANT(metrics, 8)).
 			loX := segs[i].minX
 			if segs[j].minX > loX {
 				loX = segs[j].minX
@@ -1262,13 +1342,10 @@ func linkAFHorizontalSegments(segs []afLightSeg, maxStemW, maxSerifW, minTallOve
 				hiX = segs[j].maxX
 			}
 			overlap := hiX - loX
-			if overlap <= 0 {
+			if overlap < lenThreshold {
 				continue
 			}
-			if dist > maxSerifW && (overlap < minTallOverlap || dist > overlap*32) {
-				continue
-			}
-			score := int64(dist) + (4096 / int64(overlap+1))
+			score := int64(dist) + lenScore/int64(overlap)
 			if score < bestScore[i] {
 				bestScore[i] = score
 				segs[i].link = j
@@ -1340,28 +1417,22 @@ func estimateAFEdgeDistThreshold(segs []afLightSeg, size, maxStemW int32) int32 
 }
 
 func computeAFHorizontalEdges(segs []afLightSeg, edgeDistThresh int32) []afLightEdge {
-	// Sort segment indices by ascending pos while keeping track of original index.
-	order := make([]int, len(segs))
-	for i := range order {
-		order[i] = i
-	}
-	sort.SliceStable(order, func(a, b int) bool {
-		return segs[order[a]].pos < segs[order[b]].pos
-	})
-
+	// Match FreeType aflatin.c af_latin_hints_compute_edges:
+	// Process segments in outline order (NOT pre-sorted by pos), keep edges
+	// sorted by fpos as they are inserted, preserve the creating segment's
+	// fpos when subsequent segments merge into an edge, and classify an edge
+	// as round iff roundCnt > 0 && roundCnt >= flatCnt.
 	var edges []afLightEdge
-	for _, sIdx := range order {
+	for sIdx := range segs {
 		s := &segs[sIdx]
 		found := -1
-		bestDist := edgeDistThresh
 		for eIdx := range edges {
 			if edges[eIdx].dir != s.dir {
 				continue
 			}
-			d := abs(s.pos - edges[eIdx].fpos)
-			if d < bestDist {
-				bestDist = d
+			if abs(s.pos-edges[eIdx].fpos) < edgeDistThresh {
 				found = eIdx
+				break
 			}
 		}
 		span := s.maxX - s.minX
@@ -1388,8 +1459,17 @@ func computeAFHorizontalEdges(segs []afLightSeg, edgeDistThresh int32) []afLight
 				e.flatCnt = 1
 				e.flatSpan = span
 			}
-			edges = append(edges, e)
-			s.edgeIdx = len(edges) - 1
+			// Insert in ascending fpos order (matching af_axis_hints_new_edge).
+			insertAt := len(edges)
+			for k := range edges {
+				if e.fpos < edges[k].fpos || (e.fpos == edges[k].fpos && !e.isTop && edges[k].isTop) {
+					insertAt = k
+					break
+				}
+			}
+			edges = append(edges, afLightEdge{})
+			copy(edges[insertAt+1:], edges[insertAt:])
+			edges[insertAt] = e
 		} else {
 			e := &edges[found]
 			e.segIdxs = append(e.segIdxs, sIdx)
@@ -1400,28 +1480,17 @@ func computeAFHorizontalEdges(segs []afLightSeg, edgeDistThresh int32) []afLight
 				e.maxX = s.maxX
 			}
 			if !s.isRound {
-				if e.flatCnt == 0 {
-					e.fpos = s.pos
-					e.pos = s.pos
-				}
 				e.flatCnt++
 				e.flatSpan += span
 			} else {
 				e.roundCnt++
 				e.roundSpan += span
 			}
-			e.isRound = e.roundSpan > e.flatSpan
-			s.edgeIdx = found
+			e.isRound = e.roundCnt > 0 && e.roundCnt >= e.flatCnt
 		}
 	}
 
-	// Sort edges by ascending fpos and remap segs[i].edgeIdx.
-	sort.SliceStable(edges, func(i, j int) bool {
-		if edges[i].fpos != edges[j].fpos {
-			return edges[i].fpos < edges[j].fpos
-		}
-		return !edges[i].isTop && edges[j].isTop
-	})
+	// Remap segs[i].edgeIdx after all insertions.
 	for eIdx := range edges {
 		for _, sIdx := range edges[eIdx].segIdxs {
 			segs[sIdx].edgeIdx = eIdx
@@ -1588,8 +1657,9 @@ func hintAFEdgesLight(edges []afLightEdge, hasBlueZones bool, stdHW26 int32) {
 
 	// Pass 2: Hint linked stem pairs (bottom -> top) in ascending order.
 	// In FreeType aflatin.c af_latin_hint_edges, Pass 1 aligns blue edges and
-	// initializes anchor to the first blue edge before Pass 2 runs; anchor is
-	// never overwritten by subsequent edges.
+	// initializes anchor to the first blue edge before Pass 2 runs. When Pass 2
+	// aligns a lower stem edge `b` against that blue top edge `t`, anchor moves
+	// down to `b` (matching FreeType's lower-edge anchor for glyphs like ';').
 	anchorIdx := -1
 	if hasBlueZones {
 		for i := 0; i < n; i++ {
@@ -1659,6 +1729,9 @@ func hintAFEdgesLight(edges []afLightEdge, hasBlueZones bool, stdHW26 int32) {
 				shift := (prevTopPos + 64) - b.pos
 				b.pos += shift
 				t.pos += shift
+			}
+			if anchorIdx == tIdx && hasBlueZones {
+				anchorIdx = i
 			}
 		default:
 			// Neither edge is aligned: position using FreeType's light-mode
@@ -1978,6 +2051,14 @@ func hintAFCJKOutlineLight(points []api.Vector, tags []byte, contours []int, siz
 				isWeak[i] = true
 				continue
 			}
+			// Zero-length outgoing step to a duplicate successor (e.g. FontAwesome
+			// icons) is marked AF_FLAG_NEAR / weak in FreeType af_glyph_hints_reload,
+			// leaving the final point of a duplicate run strong unless idx == 0.
+			immNext := start + (idx+1)%n
+			if points[immNext].X == points[i].X && points[immNext].Y == points[i].Y {
+				isWeak[i] = true
+				continue
+			}
 			if (inDir[i] == outDir[i] || inDir[i] == -outDir[i]) && inDir[i] != afDirNone {
 				isWeak[i] = true
 			} else if inDir[i] == afDirNone && outDir[i] == afDirNone && (idx == 0 || ftCornerIsFlat(dxIn, dyIn, dxOut, dyOut)) {
@@ -2177,7 +2258,7 @@ func detectAFCJKSegmentsAxis(
 				continue
 			}
 
-			pos := (minM + maxM + 1) >> 1
+			pos := (minM + maxM) >> 1
 
 			hasFlatLine := false
 			for k := 0; k+1 < len(runPts); k++ {

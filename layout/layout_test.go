@@ -2,6 +2,7 @@ package layout
 
 import (
 	"encoding/binary"
+	"sync"
 	"testing"
 )
 
@@ -218,5 +219,185 @@ func TestLayoutParsersRejectTruncatedCountRecords(t *testing.T) {
 				t.Fatalf("expected malformed table error")
 			}
 		})
+	}
+}
+
+func TestBinarySearchCoverageClassDefAndPairPos(t *testing.T) {
+	// CoverageFormat1 with 4096 sorted glyphs (even glyph IDs 10, 12, ..., 8200)
+	const n = 4096
+	cov1Data := make([]byte, 4+n*2)
+	binary.BigEndian.PutUint16(cov1Data[0:2], 1)
+	binary.BigEndian.PutUint16(cov1Data[2:4], n)
+	for i := 0; i < n; i++ {
+		binary.BigEndian.PutUint16(cov1Data[4+i*2:6+i*2], uint16(10+i*2))
+	}
+	cov1, err := ParseCoverage(cov1Data, 0)
+	if err != nil {
+		t.Fatalf("ParseCoverage Format 1: %v", err)
+	}
+	if got := cov1.GetIndex(10); got != 0 {
+		t.Fatalf("cov1.GetIndex(10) = %d, want 0", got)
+	}
+	if got := cov1.GetIndex(10 + 2048*2); got != 2048 {
+		t.Fatalf("cov1.GetIndex(mid) = %d, want 2048", got)
+	}
+	if got := cov1.GetIndex(10 + (n-1)*2); got != n-1 {
+		t.Fatalf("cov1.GetIndex(end) = %d, want %d", got, n-1)
+	}
+	for _, miss := range []int{-1, 0, 9, 11, 10 + 100*2 + 1, 10 + n*2, 70000} {
+		if got := cov1.GetIndex(miss); got != -1 {
+			t.Fatalf("cov1.GetIndex(%d) = %d, want -1", miss, got)
+		}
+	}
+
+	// CoverageFormat2 with 1000 sorted ranges: [i*10, i*10+4] with startCovIdx = i*5
+	const numRanges = 1000
+	cov2Data := make([]byte, 4+numRanges*6)
+	binary.BigEndian.PutUint16(cov2Data[0:2], 2)
+	binary.BigEndian.PutUint16(cov2Data[2:4], numRanges)
+	for i := 0; i < numRanges; i++ {
+		off := 4 + i*6
+		binary.BigEndian.PutUint16(cov2Data[off:off+2], uint16(i*10))
+		binary.BigEndian.PutUint16(cov2Data[off+2:off+4], uint16(i*10+4))
+		binary.BigEndian.PutUint16(cov2Data[off+4:off+6], uint16(i*5))
+	}
+	cov2, err := ParseCoverage(cov2Data, 0)
+	if err != nil {
+		t.Fatalf("ParseCoverage Format 2: %v", err)
+	}
+	if got := cov2.GetIndex(0); got != 0 {
+		t.Fatalf("cov2.GetIndex(0) = %d, want 0", got)
+	}
+	if got := cov2.GetIndex(500*10 + 3); got != 500*5+3 {
+		t.Fatalf("cov2.GetIndex(5003) = %d, want %d", got, 500*5+3)
+	}
+	if got := cov2.GetIndex(999*10 + 4); got != 999*5+4 {
+		t.Fatalf("cov2.GetIndex(end) = %d, want %d", got, 999*5+4)
+	}
+	for _, miss := range []int{-1, 5, 500*10 + 7, 10000, 70000} {
+		if got := cov2.GetIndex(miss); got != -1 {
+			t.Fatalf("cov2.GetIndex(%d) = %d, want -1", miss, got)
+		}
+	}
+
+	// ClassDefFormat2 with 1000 sorted ranges: [i*10, i*10+4] -> class (i%7)+1
+	cd2Data := make([]byte, 4+numRanges*6)
+	binary.BigEndian.PutUint16(cd2Data[0:2], 2)
+	binary.BigEndian.PutUint16(cd2Data[2:4], numRanges)
+	for i := 0; i < numRanges; i++ {
+		off := 4 + i*6
+		binary.BigEndian.PutUint16(cd2Data[off:off+2], uint16(i*10))
+		binary.BigEndian.PutUint16(cd2Data[off+2:off+4], uint16(i*10+4))
+		binary.BigEndian.PutUint16(cd2Data[off+4:off+6], uint16((i%7)+1))
+	}
+	cd2, err := ParseClassDef(cd2Data, 0)
+	if err != nil {
+		t.Fatalf("ParseClassDef Format 2: %v", err)
+	}
+	if got := cd2.GetClass(0); got != 1 {
+		t.Fatalf("cd2.GetClass(0) = %d, want 1", got)
+	}
+	if got := cd2.GetClass(500*10 + 2); got != (500%7)+1 {
+		t.Fatalf("cd2.GetClass(5002) = %d, want %d", got, (500%7)+1)
+	}
+	for _, miss := range []int{-1, 6, 500*10 + 9, 10000, 70000} {
+		if got := cd2.GetClass(miss); got != 0 {
+			t.Fatalf("cd2.GetClass(%d) = %d, want 0", miss, got)
+		}
+	}
+
+	// Unsorted fallback test for CoverageFormat1
+	unsortedCov1Data := []byte{0, 1, 0, 3, 0, 50, 0, 10, 0, 30}
+	uc1, err := ParseCoverage(unsortedCov1Data, 0)
+	if err != nil {
+		t.Fatalf("ParseCoverage unsorted: %v", err)
+	}
+	if uc1.GetIndex(50) != 0 || uc1.GetIndex(10) != 1 || uc1.GetIndex(30) != 2 || uc1.GetIndex(20) != -1 {
+		t.Fatalf("unsorted CoverageFormat1 fallback failed")
+	}
+
+	// PairPos Format 1 with 1000 sorted PairValueRecords
+	const pairCount = 1000
+	pairData := make([]byte, 32+2+pairCount*4)
+	// PairPos Format 1 at 0: cov at 12, valFormat1=0x0004 (XAdvance), valFormat2=0, pairSetCount=1, pairSetOff=20
+	binary.BigEndian.PutUint16(pairData[0:2], 1)
+	binary.BigEndian.PutUint16(pairData[2:4], 12)
+	binary.BigEndian.PutUint16(pairData[4:6], 0x0004)
+	binary.BigEndian.PutUint16(pairData[6:8], 0)
+	binary.BigEndian.PutUint16(pairData[8:10], 1)
+	binary.BigEndian.PutUint16(pairData[10:12], 20)
+	putCoverageFormat1(pairData, 12, 100)
+	// PairSet at 20
+	binary.BigEndian.PutUint16(pairData[20:22], pairCount)
+	for i := 0; i < pairCount; i++ {
+		rec := 22 + i*4
+		binary.BigEndian.PutUint16(pairData[rec:rec+2], uint16(1000+i*2))
+		delta := int16(-(i + 1))
+		binary.BigEndian.PutUint16(pairData[rec+2:rec+4], uint16(delta))
+	}
+	gpos := &GPOS{Data: pairData}
+	pairLookup := &LookupTable{Type: 2, SubtableOffsets: []uint16{0}}
+	for _, idx := range []int{0, 1, 499, 999} {
+		pos := make([]GlyphPosition, 2)
+		gpos.applyLookupDetailed(pairLookup, []int{100, 1000 + idx*2}, pos)
+		if pos[0].XAdvance != int32(-(idx + 1)) {
+			t.Fatalf("PairPos binary search idx=%d: got %d, want %d", idx, pos[0].XAdvance, -(idx + 1))
+		}
+	}
+	// Missing second glyph
+	posMiss := make([]GlyphPosition, 2)
+	gpos.applyLookupDetailed(pairLookup, []int{100, 1000 + 499*2 + 1}, posMiss)
+	if posMiss[0].XAdvance != 0 {
+		t.Fatalf("PairPos binary search missing glyph got %d, want 0", posMiss[0].XAdvance)
+	}
+}
+
+func TestLayoutConcurrentShapingRaceFree(t *testing.T) {
+	font := loadTestWOFF2Font(t, "../wasm/fonts/FiraCode-Regular.woff2")
+	samples := []string{
+		"const fn = (a, b) => a + b;",
+		"a != b && c === d -> e <= f >= g",
+		"a !== b || c == d <-> e ==> f => g",
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; iter < 50; iter++ {
+				text := samples[(id+iter)%len(samples)]
+				gids, advs := font.shape(text)
+				if len(gids) == 0 || len(gids) != len(advs) {
+					t.Errorf("unexpected shape result len: %d vs %d", len(gids), len(advs))
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func BenchmarkCoverageFormat1GetIndex(b *testing.B) {
+	const n = 4096
+	glyphs := make([]uint16, n)
+	for i := 0; i < n; i++ {
+		glyphs[i] = uint16(i * 2)
+	}
+	cov := &CoverageFormat1{Glyphs: glyphs}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = cov.GetIndex((i % n) * 2)
+	}
+}
+
+func BenchmarkFiraCodeShapeCached(b *testing.B) {
+	font := loadTestWOFF2Font(&testing.T{}, "../wasm/fonts/FiraCode-Regular.woff2")
+	text := "a !== b || c == d <-> e ==> f => g && x <= y >= z"
+	// Warm up
+	_, _ = font.shape(text)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = font.shape(text)
 	}
 }

@@ -9,9 +9,11 @@ import (
 )
 
 const (
-	maxType1OperandStack   = 24
-	maxType1MMOperandStack = 256
-	maxType1SubrNesting    = 10
+	maxType1OperandStack    = 24
+	maxType1MMOperandStack  = 256
+	maxType1SubrNesting     = 10
+	maxType1CharStringSteps = 65536
+	maxType1OutlinePoints   = 65536
 )
 
 // CharStringSEAC describes a Type 1 Standard Encoding accented character.
@@ -166,6 +168,7 @@ type type1CharStringContext struct {
 	weightVector           []float64
 	customOtherSubrsCount  int
 	nesting                int
+	steps                  int
 	contourOpen            bool
 	flexState              bool
 	flexPoints             []type1FlexPoint
@@ -210,6 +213,10 @@ func (c *type1CharStringContext) interpret(data []byte) (type1CharStringStop, er
 	defer func() { c.nesting-- }()
 
 	for i := 0; i < len(data); {
+		c.steps++
+		if c.steps > maxType1CharStringSteps {
+			return 0, errors.New("type1 charstring instruction budget exceeded")
+		}
 		b := data[i]
 		if b >= 32 {
 			if err := c.ensureOtherSubrResultsConsumed("operand"); err != nil {
@@ -256,7 +263,9 @@ func (c *type1CharStringContext) interpret(data []byte) (type1CharStringStop, er
 			if err != nil {
 				return 0, err
 			}
-			c.rmoveto(0, args[0])
+			if err := c.rmoveto(0, args[0]); err != nil {
+				return 0, err
+			}
 		case 5: // rlineto
 			if len(c.stack) == 0 || len(c.stack)%2 != 0 {
 				return 0, errors.New("invalid operand count in rlineto")
@@ -342,13 +351,17 @@ func (c *type1CharStringContext) interpret(data []byte) (type1CharStringStop, er
 			if err != nil {
 				return 0, err
 			}
-			c.rmoveto(args[0], args[1])
+			if err := c.rmoveto(args[0], args[1]); err != nil {
+				return 0, err
+			}
 		case 22: // hmoveto
 			args, err := c.consumeArgs(1, "hmoveto")
 			if err != nil {
 				return 0, err
 			}
-			c.rmoveto(args[0], 0)
+			if err := c.rmoveto(args[0], 0); err != nil {
+				return 0, err
+			}
 		case 30: // vhcurveto
 			args, err := c.consumeArgs(4, "vhcurveto")
 			if err != nil {
@@ -565,28 +578,35 @@ func (c *type1CharStringContext) setMetrics(sbx, sby, wx, wy float64) {
 	c.y = sby
 }
 
-func (c *type1CharStringContext) appendOutlinePoint(p api.Vector, tag byte) {
+func (c *type1CharStringContext) appendOutlinePoint(p api.Vector, tag byte) error {
+	if len(c.result.Outline.Points) >= maxType1OutlinePoints {
+		return errors.New("type1 charstring outline point limit exceeded")
+	}
 	c.result.Outline.Points = append(c.result.Outline.Points, p)
 	c.result.Outline.Tags = append(c.result.Outline.Tags, tag)
 	c.result.PointHintGroups = append(c.result.PointHintGroups, c.currentHintGroup)
+	return nil
 }
 
-func (c *type1CharStringContext) rmoveto(dx, dy float64) {
+func (c *type1CharStringContext) rmoveto(dx, dy float64) error {
 	if c.flexState {
 		c.x += dx
 		c.y += dy
-		return
+		return nil
 	}
 	c.closeContour(false)
 	c.x += dx
 	c.y += dy
 	p := type1CharStringPoint(c.x, c.y)
-	c.appendOutlinePoint(p, 1)
+	if err := c.appendOutlinePoint(p, 1); err != nil {
+		return err
+	}
 	c.recordSegment(CharStringSegment{
 		Kind:   CharStringSegmentMove,
 		Points: [3]api.Vector{p},
 	})
 	c.contourOpen = true
+	return nil
 }
 
 func (c *type1CharStringContext) rlineto(dx, dy float64) error {
@@ -596,7 +616,9 @@ func (c *type1CharStringContext) rlineto(dx, dy float64) error {
 	c.x += dx
 	c.y += dy
 	p := type1CharStringPoint(c.x, c.y)
-	c.appendOutlinePoint(p, 1)
+	if err := c.appendOutlinePoint(p, 1); err != nil {
+		return err
+	}
 	c.recordSegment(CharStringSegment{
 		Kind:   CharStringSegmentLine,
 		Points: [3]api.Vector{p},
@@ -619,9 +641,15 @@ func (c *type1CharStringContext) rrcurveto(dx1, dy1, dx2, dy2, dx3, dy3 float64)
 		Kind:   CharStringSegmentCubic,
 		Points: [3]api.Vector{p1, p2, p3},
 	})
-	c.appendOutlinePoint(p1, 2)
-	c.appendOutlinePoint(p2, 2)
-	c.appendOutlinePoint(p3, 1)
+	if err := c.appendOutlinePoint(p1, 2); err != nil {
+		return err
+	}
+	if err := c.appendOutlinePoint(p2, 2); err != nil {
+		return err
+	}
+	if err := c.appendOutlinePoint(p3, 1); err != nil {
+		return err
+	}
 	c.x = x3
 	c.y = y3
 	return nil
@@ -670,7 +698,9 @@ func (c *type1CharStringContext) callOtherSubr() error {
 		c.flexPoints = c.flexPoints[:0]
 		if !c.contourOpen {
 			p := type1CharStringPoint(c.x, c.y)
-			c.appendOutlinePoint(p, 1)
+			if err := c.appendOutlinePoint(p, 1); err != nil {
+				return err
+			}
 			c.recordSegment(CharStringSegment{
 				Kind:   CharStringSegmentMove,
 				Points: [3]api.Vector{p},
@@ -851,7 +881,9 @@ func (c *type1CharStringContext) drawFlex() error {
 	c.y = p[0].y
 	if !c.contourOpen {
 		p0 := type1CharStringPoint(c.x, c.y)
-		c.appendOutlinePoint(p0, 1)
+		if err := c.appendOutlinePoint(p0, 1); err != nil {
+			return err
+		}
 		c.recordSegment(CharStringSegment{
 			Kind:   CharStringSegmentMove,
 			Points: [3]api.Vector{p0},

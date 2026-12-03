@@ -52,6 +52,9 @@ func (e *ExecutionEnv) pop() (int32, error) {
 func (e *ExecutionEnv) skip(allowElse bool) error {
 	nesting := 1
 	for nesting > 0 {
+		if err := e.consumeStep(); err != nil {
+			return err
+		}
 		e.IP++
 		if e.IP >= len(e.Code) {
 			return fmt.Errorf("unexpected end of code while skipping")
@@ -700,20 +703,27 @@ func (e *ExecutionEnv) untouchCurrent(pIdx int, zoneIdx int) {
 	}
 }
 
-func (e *ExecutionEnv) interpolateUntouched(axis int) {
+func (e *ExecutionEnv) interpolateUntouched(axis int) error {
 	zone := &e.Zones[e.ZP2]
 	if len(zone.Contours) == 0 {
-		return
+		return nil
 	}
 
 	startPoint := 0
 	for _, endPoint := range zone.Contours {
-		if endPoint >= len(zone.Points) {
+		if endPoint >= len(zone.Points) || endPoint < startPoint {
+			if err := e.consumeStep(); err != nil {
+				return err
+			}
 			continue
+		}
+		if err := e.consumeSteps(endPoint - startPoint + 1); err != nil {
+			return err
 		}
 		e.interpolateContour(startPoint, endPoint, axis, zone)
 		startPoint = endPoint + 1
 	}
+	return nil
 }
 
 func (e *ExecutionEnv) interpolateContour(first, last int, axis int, zone *Zone) {
@@ -1797,6 +1807,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		if int64(e.GS.Loop) > int64(e.StackTop) {
 			return fmt.Errorf("stack underflow in SHP: need %d operands, have %d", e.GS.Loop, e.StackTop)
 		}
+		if err := e.consumeSteps(int(e.GS.Loop)); err != nil {
+			return err
+		}
 		for i := 0; i < int(e.GS.Loop); i++ {
 			pIdx := e.Stack[e.StackTop-1-i]
 			if pIdx < 0 || int(pIdx) >= len(zone.Points) {
@@ -1833,6 +1846,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		if err != nil {
 			return fmt.Errorf("invalid contour in SHC: %w", err)
 		}
+		if err := e.consumeSteps(limit - start); err != nil {
+			return err
+		}
 		for i := start; i < limit; i++ {
 			if refZoneIdx == e.ZP2 && refIdx == i {
 				continue
@@ -1859,6 +1875,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		}
 		zone := &e.Zones[zoneIdx]
 		limit := realPointLimit(zone, zoneIdx)
+		if err := e.consumeSteps(limit); err != nil {
+			return err
+		}
 		for i := 0; i < limit; i++ {
 			if refZoneIdx == zoneIdx && refIdx == i {
 				continue
@@ -1877,6 +1896,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		}
 		if int64(e.GS.Loop) > int64(e.StackTop) {
 			return fmt.Errorf("stack underflow in ALIGNRP: need %d operands, have %d", e.GS.Loop, e.StackTop)
+		}
+		if err := e.consumeSteps(int(e.GS.Loop)); err != nil {
+			return err
 		}
 		for i := 0; i < int(e.GS.Loop); i++ {
 			pIdx := e.Stack[e.StackTop-1-i]
@@ -1904,6 +1926,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 	case opcode == 0x38: // SHPIX
 		if int64(e.GS.Loop)+1 > int64(e.StackTop) {
 			return fmt.Errorf("stack underflow in SHPIX: need %d operands, have %d", int64(e.GS.Loop)+1, e.StackTop)
+		}
+		if err := e.consumeSteps(int(e.GS.Loop)); err != nil {
+			return err
 		}
 		zone := &e.Zones[e.ZP2]
 		for i := 0; i < int(e.GS.Loop); i++ {
@@ -1978,6 +2003,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		if int64(n)*2 > int64(e.StackTop) {
 			return fmt.Errorf("stack underflow in DELTAP: need %d operands, have %d", int64(n)*2, e.StackTop)
 		}
+		if err := e.consumeSteps(int(n)); err != nil {
+			return err
+		}
 		zone := &e.Zones[e.ZP0]
 		for i := 0; i < int(n); i++ {
 			pIdx, err := e.pop()
@@ -2017,6 +2045,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		if int64(n)*2 > int64(e.StackTop) {
 			return fmt.Errorf("stack underflow in DELTAC: need %d operands, have %d", int64(n)*2, e.StackTop)
 		}
+		if err := e.consumeSteps(int(n)); err != nil {
+			return err
+		}
 		for i := 0; i < int(n); i++ {
 			cvtIdx, err := e.pop()
 			if err != nil {
@@ -2037,6 +2068,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 	case opcode == 0x80: // FLIPPT
 		if int64(e.GS.Loop) > int64(e.StackTop) {
 			return fmt.Errorf("stack underflow in FLIPPT: need %d operands, have %d", e.GS.Loop, e.StackTop)
+		}
+		if err := e.consumeSteps(int(e.GS.Loop)); err != nil {
+			return err
 		}
 		if e.GS.BackwardCompatibility && e.iupXCalled && e.iupYCalled {
 			for i := 0; i < int(e.GS.Loop); i++ {
@@ -2088,6 +2122,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 			return fmt.Errorf("point range out of bounds in FLIPRG: low=%d high=%d", low, high)
 		}
 		if low <= high {
+			if err := e.consumeSteps(int(high) - int(low) + 1); err != nil {
+				return err
+			}
 			for i := int(low); i <= int(high); i++ {
 				if i >= len(zone.Tags) {
 					continue
@@ -2115,6 +2152,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 
 		if int64(e.GS.Loop) > int64(e.StackTop) {
 			return fmt.Errorf("stack underflow in IP: need %d operands, have %d", e.GS.Loop, e.StackTop)
+		}
+		if err := e.consumeSteps(int(e.GS.Loop)); err != nil {
+			return err
 		}
 		for i := 0; i < int(e.GS.Loop); i++ {
 			pIdx := e.Stack[e.StackTop-1-i]
@@ -2165,7 +2205,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 				e.iupYCalled = true
 			}
 		}
-		e.interpolateUntouched(axis)
+		if err := e.interpolateUntouched(axis); err != nil {
+			return err
+		}
 		e.IP++
 
 	case opcode >= 0xB0 && opcode <= 0xB7: // PUSHB[1..8]
@@ -2207,6 +2249,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		}
 		n := int(e.Code[e.IP])
 		e.IP++
+		if err := e.consumeSteps(n); err != nil {
+			return err
+		}
 		for i := 0; i < n; i++ {
 			if e.IP >= len(e.Code) {
 				return fmt.Errorf("unexpected end of code in NPUSHB data")
@@ -2224,6 +2269,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		}
 		n := int(e.Code[e.IP])
 		e.IP++
+		if err := e.consumeSteps(n); err != nil {
+			return err
+		}
 		for i := 0; i < n; i++ {
 			if e.IP+1 >= len(e.Code) {
 				return fmt.Errorf("unexpected end of code in NPUSHW data")
@@ -2248,6 +2296,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		startIP := e.IP + 1
 		nesting := 1
 		for nesting > 0 {
+			if err := e.consumeStep(); err != nil {
+				return err
+			}
 			e.IP++
 			if e.IP >= len(e.Code) {
 				return fmt.Errorf("unexpected end of code while skipping FDEF")
@@ -2290,6 +2341,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		startIP := e.IP + 1
 		nesting := 1
 		for nesting > 0 {
+			if err := e.consumeStep(); err != nil {
+				return err
+			}
 			e.IP++
 			if e.IP >= len(e.Code) {
 				return fmt.Errorf("unexpected end of code while skipping IDEF")
@@ -2445,6 +2499,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		}
 		if k <= 0 || int(k) > e.StackTop {
 			return fmt.Errorf("stack index out of bounds in MINDEX: %d", k)
+		}
+		if err := e.consumeSteps(int(k)); err != nil {
+			return err
 		}
 		idx := e.StackTop - int(k)
 		val := e.Stack[idx]
@@ -2842,6 +2899,39 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 			e.push(1)
 		} else {
 			e.push(0)
+		}
+		e.IP++
+
+	case opcode == 0x91: // GETVARIATION
+		if !e.Variation && len(e.VariationCoords) == 0 {
+			if instruction, ok := e.Instructions[int32(opcode)]; ok {
+				if err := e.checkCallDepth(); err != nil {
+					return err
+				}
+				e.CallStack = append(e.CallStack, CallRecord{
+					ReturnIP:   e.IP + 1,
+					ReturnCode: e.Code,
+					Repeat:     1,
+				})
+				e.Code = instruction
+				e.IP = 0
+				return nil
+			}
+			return fmt.Errorf("reserved or undefined opcode 0x%02x", opcode)
+		}
+		if err := e.consumeSteps(len(e.VariationCoords)); err != nil {
+			return err
+		}
+		for _, coord := range e.VariationCoords {
+			if err := e.push(int32(coord)); err != nil {
+				return err
+			}
+		}
+		e.IP++
+
+	case opcode == 0x92: // GETDATA
+		if err := e.push(17); err != nil {
+			return err
 		}
 		e.IP++
 

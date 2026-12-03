@@ -109,6 +109,7 @@ type ExecutionEnv struct {
 	Rotated            bool
 	Stretched          bool
 	Variation          bool
+	VariationCoords    []int16 // Normalized variation axis coordinates in F2Dot14 (-0x4000..0x4000)
 	Grayscale          bool
 	IsComposite        bool
 	RenderMode         api.RenderMode
@@ -162,6 +163,7 @@ func (e *ExecutionEnv) Free() {
 	e.Functions = nil
 	e.Instructions = nil
 	e.System = nil
+	e.VariationCoords = nil
 	e.pendingErr = nil
 	e.CallStack = e.CallStack[:0]
 	e.Zones[1] = Zone{}
@@ -246,6 +248,7 @@ func (e *ExecutionEnv) Reset(sys api.FreetypeSystem) {
 	e.Rotated = false
 	e.Stretched = false
 	e.Variation = false
+	e.VariationCoords = nil
 	e.Grayscale = false
 	e.IsComposite = false
 	e.RenderMode = api.RenderModeNone
@@ -365,6 +368,19 @@ func (e *ExecutionEnv) consumeStep() error {
 	if e.steps > e.effectiveInstructionBudget() {
 		return fmt.Errorf("%w: limit %d", ErrInstructionBudgetExceeded, e.effectiveInstructionBudget())
 	}
+	return nil
+}
+
+func (e *ExecutionEnv) consumeSteps(n int) error {
+	if n <= 0 {
+		return nil
+	}
+	budget := e.effectiveInstructionBudget()
+	if n > budget || e.steps > budget-n {
+		e.steps = budget + 1
+		return fmt.Errorf("%w: limit %d", ErrInstructionBudgetExceeded, budget)
+	}
+	e.steps += n
 	return nil
 }
 

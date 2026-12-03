@@ -14,7 +14,10 @@ import (
 	"github.com/dh-kam/freetype-go/raster"
 )
 
-const maxType1StreamBytes = 64 << 20
+const (
+	maxType1StreamBytes = 64 << 20
+	maxType1SEACDepth   = 1
+)
 
 // loader implements api.Driver for standalone Type 1 PFA/PFB fonts.
 type loader struct {
@@ -298,7 +301,7 @@ func (f *Face) LoadGlyph(glyphIndex int, loadFlags int) (api.GlyphSlot, error) {
 		return nil, err
 	}
 	if result.SEAC != nil {
-		result, err = f.loadSEACGlyph(result, map[string]bool{name: true})
+		result, err = f.loadSEACGlyph(result, map[string]bool{name: true}, 1)
 		if err != nil {
 			return nil, err
 		}
@@ -347,6 +350,15 @@ func (f *Face) GetGlyphSlot() api.GlyphSlot {
 }
 
 func (f *Face) GetUnitsPerEm() uint16 {
+	if f == nil {
+		return 1000
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.unitsPerEmLocked()
+}
+
+func (f *Face) unitsPerEmLocked() uint16 {
 	if f == nil || f.unitsPerEm == 0 {
 		return 1000
 	}
@@ -514,7 +526,7 @@ func (f *Face) GetGlyphName(glyphIndex int) (string, bool) {
 	return name, err == nil && name != ""
 }
 
-func (f *Face) loadGlyphResultByName(name string, active map[string]bool) (*CharStringResult, error) {
+func (f *Face) loadGlyphResultByName(name string, active map[string]bool, depth int) (*CharStringResult, error) {
 	if name == "" {
 		return nil, errors.New("empty Type 1 glyph name")
 	}
@@ -534,10 +546,13 @@ func (f *Face) loadGlyphResultByName(name string, active map[string]bool) (*Char
 	if result.SEAC == nil {
 		return result, nil
 	}
-	return f.loadSEACGlyph(result, active)
+	if depth >= maxType1SEACDepth {
+		return nil, fmt.Errorf("nested Type 1 SEAC depth exceeded for glyph %q", name)
+	}
+	return f.loadSEACGlyph(result, active, depth+1)
 }
 
-func (f *Face) loadSEACGlyph(result *CharStringResult, active map[string]bool) (*CharStringResult, error) {
+func (f *Face) loadSEACGlyph(result *CharStringResult, active map[string]bool, depth int) (*CharStringResult, error) {
 	if result == nil || result.SEAC == nil {
 		return result, nil
 	}
@@ -551,11 +566,11 @@ func (f *Face) loadSEACGlyph(result *CharStringResult, active map[string]bool) (
 		return nil, fmt.Errorf("Type 1 SEAC accent character code %d has no StandardEncoding glyph", seac.AccentChar)
 	}
 
-	base, err := f.loadGlyphResultByName(baseName, active)
+	base, err := f.loadGlyphResultByName(baseName, active, depth)
 	if err != nil {
 		return nil, err
 	}
-	accent, err := f.loadGlyphResultByName(accentName, active)
+	accent, err := f.loadGlyphResultByName(accentName, active, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -673,7 +688,7 @@ func appendType1Outline(dst, src *core.Outline) {
 }
 
 func (f *Face) updateScales() {
-	upem := int32(f.GetUnitsPerEm())
+	upem := int32(f.unitsPerEmLocked())
 	if upem <= 0 {
 		upem = 1000
 	}

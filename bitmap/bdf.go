@@ -29,8 +29,8 @@ type BDF struct {
 
 const (
 	maxBDFScannerLineBytes = 1024 * 1024
-	maxBDFBitmapDimension  = 4096
-	maxBDFBitmapPixels     = 16 << 20
+	maxBDFBitmapDimension  = maxBitmapFontGlyphDim
+	maxBDFBitmapPixels     = maxBitmapFontGlyphBytes
 	maxBDFGlyphs           = 1 << 20
 )
 
@@ -44,6 +44,7 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 	}
 
 	var currentGlyph *BDFGlyph
+	var totalBitmapBytes uint64
 	inBitmap := false
 	y := 0
 
@@ -139,10 +140,18 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 					currentGlyph.BBX[i] = val
 				}
 				w, h := currentGlyph.BBX[0], currentGlyph.BBX[1]
-				if w < 0 || h < 0 || w > maxBDFBitmapDimension || h > maxBDFBitmapDimension || uint64(w)*uint64(h) > maxBDFBitmapPixels {
+				if w < 0 || h < 0 || w > maxBDFBitmapDimension || h > maxBDFBitmapDimension {
 					return nil, fmt.Errorf("BDF BBX dimensions %dx%d out of bounds", w, h)
 				}
+				glyphBytes := uint64(w) * uint64(h)
+				if glyphBytes > maxBDFBitmapPixels {
+					return nil, fmt.Errorf("BDF BBX bitmap size %d exceeds per-glyph limit %d", glyphBytes, maxBDFBitmapPixels)
+				}
+				if glyphBytes > maxBitmapFontTotalBytes || totalBitmapBytes > maxBitmapFontTotalBytes-glyphBytes {
+					return nil, fmt.Errorf("BDF cumulative bitmap allocation exceeds limit %d", maxBitmapFontTotalBytes)
+				}
 				if w > 0 && h > 0 {
+					totalBitmapBytes += glyphBytes
 					bm := core.NewBitmap(w, h)
 					bm.SetPixelMode(api.MODE_MONO)
 					currentGlyph.Bitmap = bm

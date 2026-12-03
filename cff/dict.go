@@ -42,7 +42,7 @@ func parseDict(data []byte, varStore *VariationStore, varCoords []float64) (map[
 				}
 				nFloat := stack[len(stack)-1]
 				n := int(nFloat)
-				if float64(n) != nFloat || n < 0 {
+				if float64(n) != nFloat || n <= 0 {
 					return nil, fmt.Errorf("invalid operand count in DICT blend")
 				}
 				stack = stack[:len(stack)-1]
@@ -55,7 +55,7 @@ func parseDict(data []byte, varStore *VariationStore, varCoords []float64) (map[
 					blendVector = make([]float64, k)
 				}
 				k := len(blendVector)
-				if len(stack) < n+n*k {
+				if n <= 0 || n > len(stack) || (k > 0 && n > len(stack)/(k+1)) {
 					return nil, fmt.Errorf("stack underflow in DICT blend")
 				}
 				baseIdx := len(stack) - n - n*k

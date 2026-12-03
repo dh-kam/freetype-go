@@ -671,7 +671,7 @@ func (c *charStringContext) interpret(data []byte) error {
 					return errors.New("negative operand count in blend")
 				}
 				k := len(blendVector)
-				if len(c.stack) < n+n*k {
+				if n == 0 || n > len(c.stack) || (k > 0 && n > len(c.stack)/(k+1)) {
 					return errors.New("stack underflow in blend")
 				}
 

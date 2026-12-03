@@ -13,13 +13,18 @@ import (
 )
 
 const (
-	maxPaintDepth    = 32
-	maxPaintNodes    = 16384
-	maxCompositeMode = 27
+	maxPaintDepth      = 32
+	maxGlyphPaintNodes = 16384
+	maxTotalPaintNodes = 262144
+	maxCompositeMode   = 27
 
 	// NoVariationIndex disables variation for COLR varIndexBase fields.
 	NoVariationIndex = uint32(0xFFFFFFFF)
 )
+
+// ErrUnsupportedCompositeMode is returned when a PaintComposite specifies a
+// composite mode outside the OpenType COLR v1 defined range (0..27).
+var ErrUnsupportedCompositeMode = errors.New("unsupported COLR composite mode")
 
 // Fixed1616 represents a 16.16 fixed-point value
 type Fixed1616 float32
@@ -524,9 +529,12 @@ type ColorLine struct {
 	ColorStops []ColorStop
 }
 
+// Affine2x3 represents an OpenType COLR v1 Affine2x3 transformation matrix.
+// Per the OpenType COLR v1 specification, all six fields are Fixed (16.16)
+// values in wire order: xx, yx, xy, yy, dx, dy.
 type Affine2x3 struct {
-	XX, XY, YX, YY Fixed1616
-	DX, DY         Fixed248
+	XX, YX, XY, YY Fixed1616
+	DX, DY         Fixed1616
 }
 
 type PaintColrLayers struct {
@@ -830,11 +838,11 @@ func readAffine2x3(s api.Stream, offset int64) (Affine2x3, error) {
 	}
 	return Affine2x3{
 		XX: ReadFixed1616(buf[0:4]),
-		XY: ReadFixed1616(buf[4:8]),
-		YX: ReadFixed1616(buf[8:12]),
+		YX: ReadFixed1616(buf[4:8]),
+		XY: ReadFixed1616(buf[8:12]),
 		YY: ReadFixed1616(buf[12:16]),
-		DX: ReadFixed248(buf[16:20]),
-		DY: ReadFixed248(buf[20:24]),
+		DX: ReadFixed1616(buf[16:20]),
+		DY: ReadFixed1616(buf[20:24]),
 	}, nil
 }
 
@@ -845,24 +853,25 @@ func readVarAffine2x3(s api.Stream, offset int64) (Affine2x3, uint32, error) {
 	}
 	return Affine2x3{
 		XX: ReadFixed1616(buf[0:4]),
-		XY: ReadFixed1616(buf[4:8]),
-		YX: ReadFixed1616(buf[8:12]),
+		YX: ReadFixed1616(buf[4:8]),
+		XY: ReadFixed1616(buf[8:12]),
 		YY: ReadFixed1616(buf[12:16]),
-		DX: ReadFixed248(buf[16:20]),
-		DY: ReadFixed248(buf[20:24]),
+		DX: ReadFixed1616(buf[16:20]),
+		DY: ReadFixed1616(buf[20:24]),
 	}, binary.BigEndian.Uint32(buf[24:28]), nil
 }
 
 type paintParseContext struct {
-	cache  map[int64]Paint
-	active map[int64]bool
-	nodes  int
+	cache      map[uint32]Paint
+	active     map[uint32]bool
+	totalNodes int
+	glyphNodes int
 }
 
 func newPaintParseContext() *paintParseContext {
 	return &paintParseContext{
-		cache:  make(map[int64]Paint),
-		active: make(map[int64]bool),
+		cache:  make(map[uint32]Paint),
+		active: make(map[uint32]bool),
 	}
 }
 
@@ -878,19 +887,27 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int, c
 		return nil, io.ErrUnexpectedEOF
 	}
 	absOffset := baseOffset + paintOffset
+	if absOffset > math.MaxUint32 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	offKey := uint32(absOffset)
 	if ctx != nil {
-		if ctx.active[absOffset] {
+		if ctx.active[offKey] {
 			return nil, errors.New("COLR paint graph cycle detected")
 		}
-		if cached, ok := ctx.cache[absOffset]; ok {
+		if cached, ok := ctx.cache[offKey]; ok {
 			return cached, nil
 		}
-		ctx.nodes++
-		if ctx.nodes > maxPaintNodes {
+		ctx.glyphNodes++
+		if ctx.glyphNodes > maxGlyphPaintNodes {
 			return nil, errors.New("COLR paint graph node limit exceeded")
 		}
-		ctx.active[absOffset] = true
-		defer delete(ctx.active, absOffset)
+		ctx.totalNodes++
+		if ctx.totalNodes > maxTotalPaintNodes {
+			return nil, errors.New("COLR table paint node limit exceeded")
+		}
+		ctx.active[offKey] = true
+		defer delete(ctx.active, offKey)
 	}
 
 	paint, err := readPaintBody(s, absOffset, depth, ctx)
@@ -898,7 +915,7 @@ func readPaintAt(s api.Stream, baseOffset int64, paintOffset int64, depth int, c
 		return nil, err
 	}
 	if ctx != nil {
-		ctx.cache[absOffset] = paint
+		ctx.cache[offKey] = paint
 	}
 	return paint, nil
 }
@@ -1405,8 +1422,11 @@ func readPaintBody(s api.Stream, absOffset int64, depth int, ctx *paintParseCont
 		if err := readAtExact(s, buf[:], absOffset+1); err != nil {
 			return nil, err
 		}
+		compositeMode := buf[3]
+		if err := validateCompositeMode(compositeMode); err != nil {
+			return nil, err
+		}
 		srcOffset := readOffset24(buf[0:3])
-		compositeMode := normalizeCompositeMode(buf[3])
 		bgOffset := readOffset24(buf[4:7])
 
 		srcPaint, err := readPaintAt(s, absOffset, int64(srcOffset), depth+1, ctx)
@@ -1426,11 +1446,11 @@ func readPaintBody(s api.Stream, absOffset int64, depth int, ctx *paintParseCont
 	return nil, fmt.Errorf("unsupported paint format %d", format)
 }
 
-func normalizeCompositeMode(mode uint8) uint8 {
+func validateCompositeMode(mode uint8) error {
 	if mode > maxCompositeMode {
-		return 0
+		return fmt.Errorf("%w: %d", ErrUnsupportedCompositeMode, mode)
 	}
-	return mode
+	return nil
 }
 
 func parseLayerList(s api.Stream, layerListOffset uint32, ctx *paintParseContext) ([]Paint, error) {
@@ -1452,6 +1472,7 @@ func parseLayerList(s api.Stream, layerListOffset uint32, ctx *paintParseContext
 		if err != nil {
 			return nil, err
 		}
+		ctx.glyphNodes = 0
 		paint, err := readPaintAt(s, baseOffset, int64(paintOffset), 0, ctx)
 		if err != nil {
 			return nil, fmt.Errorf("COLR layer list paint %d: %w", i, err)
@@ -1482,6 +1503,7 @@ func parseClipList(s api.Stream, clipListOffset uint32) (*ClipList, error) {
 		Format:  format,
 		Records: make([]ClipRecord, int(numClips)),
 	}
+	clipBoxCache := make(map[int64]*ClipBox)
 	for i := 0; i < int(numClips); i++ {
 		recordOffset := recordsOffset + int64(i)*7
 		var recBuf [7]byte
@@ -1495,9 +1517,15 @@ func parseClipList(s api.Stream, clipListOffset uint32) (*ClipList, error) {
 			ClipBoxOffset: clipBoxOffset,
 		}
 		if clipBoxOffset != 0 {
-			clipBox, err := parseClipBox(s, baseOffset+int64(clipBoxOffset))
-			if err != nil {
-				return nil, fmt.Errorf("COLR clip box %d: %w", i, err)
+			boxAbsOffset := baseOffset + int64(clipBoxOffset)
+			clipBox, cached := clipBoxCache[boxAbsOffset]
+			if !cached {
+				var err error
+				clipBox, err = parseClipBox(s, boxAbsOffset)
+				if err != nil {
+					return nil, fmt.Errorf("COLR clip box %d: %w", i, err)
+				}
+				clipBoxCache[boxAbsOffset] = clipBox
 			}
 			record.ClipBox = clipBox
 		}
@@ -1872,6 +1900,7 @@ func ParseCOLR(s api.Stream) (*COLR, error) {
 				glyphID := binary.BigEndian.Uint16(recBuf[0:2])
 				paintOffset := binary.BigEndian.Uint32(recBuf[2:6])
 
+				paintCtx.glyphNodes = 0
 				paint, err := readPaintAt(s, int64(baseGlyphListOffset), int64(paintOffset), 0, paintCtx)
 				if err != nil {
 					return nil, fmt.Errorf("COLR paint for glyph %d: %w", glyphID, err)
@@ -2026,7 +2055,7 @@ func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int, ctx *paintEva
 	}
 	if ctx != nil {
 		ctx.nodes++
-		if ctx.nodes > maxPaintNodes {
+		if ctx.nodes > maxGlyphPaintNodes {
 			return nil, errors.New("COLR paint graph node limit exceeded")
 		}
 	}
@@ -2148,11 +2177,11 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 		}
 		transform := Affine2x3{
 			XX: c.addDeltaFixed1616(paint.Transform.XX, paint.VarIndexBase, 0, coords),
-			XY: c.addDeltaFixed1616(paint.Transform.XY, paint.VarIndexBase, 1, coords),
-			YX: c.addDeltaFixed1616(paint.Transform.YX, paint.VarIndexBase, 2, coords),
+			YX: c.addDeltaFixed1616(paint.Transform.YX, paint.VarIndexBase, 1, coords),
+			XY: c.addDeltaFixed1616(paint.Transform.XY, paint.VarIndexBase, 2, coords),
 			YY: c.addDeltaFixed1616(paint.Transform.YY, paint.VarIndexBase, 3, coords),
-			DX: c.addDeltaFixed248(paint.Transform.DX, paint.VarIndexBase, 4, coords),
-			DY: c.addDeltaFixed248(paint.Transform.DY, paint.VarIndexBase, 5, coords),
+			DX: c.addDeltaFixed1616(paint.Transform.DX, paint.VarIndexBase, 4, coords),
+			DY: c.addDeltaFixed1616(paint.Transform.DY, paint.VarIndexBase, 5, coords),
 		}
 		return &PaintTransform{Paint: child, Transform: transform}, nil
 	case *PaintTranslate:
@@ -2304,6 +2333,9 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 			CenterY:    c.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 3, coords),
 		}, nil
 	case *PaintComposite:
+		if err := validateCompositeMode(paint.CompositeMode); err != nil {
+			return nil, err
+		}
 		source, err := c.evaluatePaint(paint.SourcePaint, coords, depth+1, ctx)
 		if err != nil {
 			return nil, err
@@ -2312,7 +2344,7 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 		if err != nil {
 			return nil, err
 		}
-		return &PaintComposite{SourcePaint: source, CompositeMode: normalizeCompositeMode(paint.CompositeMode), BackdropPaint: backdrop}, nil
+		return &PaintComposite{SourcePaint: source, CompositeMode: paint.CompositeMode, BackdropPaint: backdrop}, nil
 	default:
 		return nil, fmt.Errorf("unsupported paint type %T", p)
 	}
@@ -2362,17 +2394,7 @@ func (c *COLR) addDeltaFixed1616(value Fixed1616, varIndexBase uint32, sequence 
 	} else if raw > 2147483647 {
 		raw = 2147483647
 	}
-	return Fixed1616(float32(raw) / 65536)
-}
-
-func (c *COLR) addDeltaFixed248(value Fixed248, varIndexBase uint32, sequence uint32, coords []float32) Fixed248 {
-	raw := float64(value)*256 + float64(c.VarIndexDelta(varIndexBase, sequence, coords))
-	if raw < -2147483648 {
-		raw = -2147483648
-	} else if raw > 2147483647 {
-		raw = 2147483647
-	}
-	return Fixed248(float32(raw) / 256)
+	return Fixed1616(float32(raw / 65536))
 }
 
 func clampF2Dot1401(value F2Dot14) F2Dot14 {

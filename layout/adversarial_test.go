@@ -217,3 +217,287 @@ func TestGSUB_AdversarialMalformedLookup5678SubtablesNeverPanic(t *testing.T) {
 		}
 	}
 }
+
+func TestGSUB_AdversarialBillionLaughsMultipleSubstCapped(t *testing.T) {
+	// 30 active MultipleSubst lookups in SubstituteFeatures, each expanding glyph 10 -> [10, 10].
+	// Without a session-wide maxOutputGlyphs cap derived from the ORIGINAL input length,
+	// 1 glyph expands to 2^30 (1 billion) glyphs across sequential lookups!
+	data := make([]byte, 64)
+	// Single MultipleSubst subtable at 0: 10 -> [10, 10]
+	binary.BigEndian.PutUint16(data[0:2], 1)  // format 1
+	binary.BigEndian.PutUint16(data[2:4], 8)  // cov at 8
+	binary.BigEndian.PutUint16(data[4:6], 1)  // seqCount = 1
+	binary.BigEndian.PutUint16(data[6:8], 14) // seq at 14
+	putCoverageFormat1(data, 8, 10)
+	binary.BigEndian.PutUint16(data[14:16], 2) // glyphCount = 2
+	binary.BigEndian.PutUint16(data[16:18], 10)
+	binary.BigEndian.PutUint16(data[18:20], 10)
+
+	// Feature table at 24 referencing all 30 lookups (0..29)
+	const featOff = 24
+	const numLookups = 30
+	data = append(data, make([]byte, 4+numLookups*2)...)
+	binary.BigEndian.PutUint16(data[featOff:featOff+2], 0)
+	binary.BigEndian.PutUint16(data[featOff+2:featOff+4], numLookups)
+	lookups := make([]*LookupTable, numLookups)
+	for i := 0; i < numLookups; i++ {
+		binary.BigEndian.PutUint16(data[featOff+4+i*2:featOff+6+i*2], uint16(i))
+		lookups[i] = &LookupTable{Type: 2, SubtableOffsets: []uint16{0}}
+	}
+
+	gsub := &GSUB{
+		Data: data,
+		FeatureList: &FeatureList{
+			Features: []FeatureRecord{{Tag: 0x63636d70, Offset: featOff}},
+		},
+		LookupList: &LookupList{Lookups: lookups},
+	}
+
+	got := gsub.SubstituteFeatures([]int{10}, []int{0})
+	if len(got) == 0 || len(got) > minGSUBGlyphCap {
+		t.Fatalf("Billion-Laughs MultipleSubst len = %d, want in (0, %d]", len(got), minGSUBGlyphCap)
+	}
+}
+
+func TestGSUB_AdversarialExponentialContextBranchingTerminates(t *testing.T) {
+	// 25 ChainingContext Format 3 lookups where Lookup k invokes Lookup k+1 TWICE.
+	// Nesting depth is 25 (< 32), so depth cap alone would execute 2^25 (~33M) calls;
+	// maxLayoutOps must stop it quickly.
+	const levels = 25
+	const stride = 24
+	data := make([]byte, levels*stride+16)
+	covOff := levels * stride
+	putCoverageFormat1(data, covOff, 10)
+
+	lookups := make([]*LookupTable, levels)
+	for k := 0; k < levels; k++ {
+		off := k * stride
+		binary.BigEndian.PutUint16(data[off:off+2], 3) // Format 3
+		binary.BigEndian.PutUint16(data[off+2:off+4], 0)
+		binary.BigEndian.PutUint16(data[off+4:off+6], 1)
+		binary.BigEndian.PutUint16(data[off+6:off+8], uint16(covOff-off))
+		binary.BigEndian.PutUint16(data[off+8:off+10], 0)
+		if k+1 < levels {
+			binary.BigEndian.PutUint16(data[off+10:off+12], 2) // 2 calls to k+1
+			binary.BigEndian.PutUint16(data[off+12:off+14], 0)
+			binary.BigEndian.PutUint16(data[off+14:off+16], uint16(k+1))
+			binary.BigEndian.PutUint16(data[off+16:off+18], 0)
+			binary.BigEndian.PutUint16(data[off+18:off+20], uint16(k+1))
+		} else {
+			binary.BigEndian.PutUint16(data[off+10:off+12], 0)
+		}
+		lookups[k] = &LookupTable{Type: 6, SubtableOffsets: []uint16{uint16(off)}}
+	}
+
+	gsub := &GSUB{
+		Data:       data,
+		LookupList: &LookupList{Lookups: lookups},
+	}
+	got := gsub.applyLookup(lookups[0], []int{10})
+	if len(got) != 1 || got[0] != 10 {
+		t.Fatalf("exponential context branching returned %v, want [10]", got)
+	}
+}
+
+func TestLayout_AdversarialContextOffsetSharingOOMGuarded(t *testing.T) {
+	// Craft tiny subtables where 512 RuleSet offsets all share the same RuleSet offset,
+	// and that RuleSet has 512 Rule offsets all pointing to the SAME Rule (262,144x amplification).
+	// Memoization + rule deduplication must parse each unique RuleSet/Rule once!
+	const setCount = 512
+	const ruleCount = 512
+
+	buildFormat1 := func(chained bool) []byte {
+		headerSize := 6
+		covOff := headerSize + setCount*2
+		ruleSetOff := covOff + 6 // CoverageFormat1 for 1 glyph = 6 bytes
+		ruleOff := ruleSetOff + 2 + ruleCount*2
+		data := make([]byte, ruleOff+64)
+
+		binary.BigEndian.PutUint16(data[0:2], 1)
+		binary.BigEndian.PutUint16(data[2:4], uint16(covOff))
+		binary.BigEndian.PutUint16(data[4:6], setCount)
+		for i := 0; i < setCount; i++ {
+			binary.BigEndian.PutUint16(data[6+i*2:8+i*2], uint16(ruleSetOff))
+		}
+		putCoverageFormat1(data, covOff, 10)
+
+		binary.BigEndian.PutUint16(data[ruleSetOff:ruleSetOff+2], ruleCount)
+		for i := 0; i < ruleCount; i++ {
+			binary.BigEndian.PutUint16(data[ruleSetOff+2+i*2:ruleSetOff+4+i*2], uint16(ruleOff-ruleSetOff))
+		}
+		if !chained {
+			// Context Format 1 SubRule: glyphCount=2, substCount=0, input[1]=20
+			binary.BigEndian.PutUint16(data[ruleOff:ruleOff+2], 2)
+			binary.BigEndian.PutUint16(data[ruleOff+2:ruleOff+4], 0)
+			binary.BigEndian.PutUint16(data[ruleOff+4:ruleOff+6], 20)
+		} else {
+			// ChainSubRule: back=0, inputCount=2 (input[1]=20), look=0, subst=0
+			binary.BigEndian.PutUint16(data[ruleOff:ruleOff+2], 0)
+			binary.BigEndian.PutUint16(data[ruleOff+2:ruleOff+4], 2)
+			binary.BigEndian.PutUint16(data[ruleOff+4:ruleOff+6], 20)
+			binary.BigEndian.PutUint16(data[ruleOff+6:ruleOff+8], 0)
+			binary.BigEndian.PutUint16(data[ruleOff+8:ruleOff+10], 0)
+		}
+		return data
+	}
+
+	buildFormat2 := func(chained bool) []byte {
+		headerSize := 8
+		if chained {
+			headerSize = 12
+		}
+		covOff := headerSize + setCount*2
+		ruleSetOff := covOff + 6
+		ruleOff := ruleSetOff + 2 + ruleCount*2
+		data := make([]byte, ruleOff+64)
+
+		binary.BigEndian.PutUint16(data[0:2], 2)
+		binary.BigEndian.PutUint16(data[2:4], uint16(covOff))
+		if !chained {
+			binary.BigEndian.PutUint16(data[4:6], 0) // NULL classDef
+			binary.BigEndian.PutUint16(data[6:8], setCount)
+		} else {
+			binary.BigEndian.PutUint16(data[4:6], 0) // NULL back classDef
+			binary.BigEndian.PutUint16(data[6:8], 0) // NULL input classDef
+			binary.BigEndian.PutUint16(data[8:10], 0)
+			binary.BigEndian.PutUint16(data[10:12], setCount)
+		}
+		for i := 0; i < setCount; i++ {
+			binary.BigEndian.PutUint16(data[headerSize+i*2:headerSize+i*2+2], uint16(ruleSetOff))
+		}
+		putCoverageFormat1(data, covOff, 10)
+
+		binary.BigEndian.PutUint16(data[ruleSetOff:ruleSetOff+2], ruleCount)
+		for i := 0; i < ruleCount; i++ {
+			binary.BigEndian.PutUint16(data[ruleSetOff+2+i*2:ruleSetOff+4+i*2], uint16(ruleOff-ruleSetOff))
+		}
+		if !chained {
+			binary.BigEndian.PutUint16(data[ruleOff:ruleOff+2], 2)
+			binary.BigEndian.PutUint16(data[ruleOff+2:ruleOff+4], 0)
+			binary.BigEndian.PutUint16(data[ruleOff+4:ruleOff+6], 0)
+		} else {
+			binary.BigEndian.PutUint16(data[ruleOff:ruleOff+2], 0)
+			binary.BigEndian.PutUint16(data[ruleOff+2:ruleOff+4], 2)
+			binary.BigEndian.PutUint16(data[ruleOff+4:ruleOff+6], 0)
+			binary.BigEndian.PutUint16(data[ruleOff+6:ruleOff+8], 0)
+			binary.BigEndian.PutUint16(data[ruleOff+8:ruleOff+10], 0)
+		}
+		return data
+	}
+
+	cases := []struct {
+		name    string
+		data    []byte
+		chained bool
+	}{
+		{"ContextFormat1", buildFormat1(false), false},
+		{"ContextFormat2", buildFormat2(false), false},
+		{"ChainContextFormat1", buildFormat1(true), true},
+		{"ChainContextFormat2", buildFormat2(true), true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var st parsedContextSubtable
+			var ok bool
+			if tc.chained {
+				st, ok = parseChainingContextSubtableData(tc.data, 0)
+			} else {
+				st, ok = parseContextSubtableData(tc.data, 0)
+			}
+			if !ok {
+				t.Fatalf("expected valid parsed subtable")
+			}
+			if len(st.ruleSets) != setCount {
+				t.Fatalf("len(ruleSets) = %d, want %d", len(st.ruleSets), setCount)
+			}
+			// All 512 duplicate rule offsets inside the shared RuleSet must deduplicate to 1 rule.
+			if len(st.ruleSets[0]) != 1 {
+				t.Fatalf("len(ruleSets[0]) = %d, want 1 (deduplicated)", len(st.ruleSets[0]))
+			}
+			// Shared RuleSet entries must share the exact same underlying rule pointer.
+			if st.ruleSets[0][0] != st.ruleSets[setCount-1][0] {
+				t.Fatalf("expected memoized shared rule pointer across repeated RuleSet offsets")
+			}
+		})
+	}
+}
+
+func TestGPOS_AdversarialType7Type8CyclesAndMalformed(t *testing.T) {
+	// Mutual recursion Type 7 <-> Type 8, self-recursion Type 8 -> Type 8,
+	// exponential branching Type 8 (depth 20, branching 2), and malformed subtables.
+	data := make([]byte, 128)
+	// Subtable A at 0: ChainingContextPos Format 3 -> calls L1
+	binary.BigEndian.PutUint16(data[0:2], 3)
+	binary.BigEndian.PutUint16(data[2:4], 0)
+	binary.BigEndian.PutUint16(data[4:6], 1)
+	binary.BigEndian.PutUint16(data[6:8], 16)
+	binary.BigEndian.PutUint16(data[8:10], 0)
+	binary.BigEndian.PutUint16(data[10:12], 1)
+	binary.BigEndian.PutUint16(data[12:14], 0)
+	binary.BigEndian.PutUint16(data[14:16], 1)
+	putCoverageFormat1(data, 16, 10)
+
+	// Subtable B at 32: ContextPos Format 3 -> calls L0
+	binary.BigEndian.PutUint16(data[32:34], 3)
+	binary.BigEndian.PutUint16(data[34:36], 1)
+	binary.BigEndian.PutUint16(data[36:38], 1)
+	binary.BigEndian.PutUint16(data[38:40], 12)
+	binary.BigEndian.PutUint16(data[40:42], 0)
+	binary.BigEndian.PutUint16(data[42:44], 0)
+	putCoverageFormat1(data, 44, 10)
+
+	// Subtable C at 64: ChainingContextPos Format 3 calling L2 twice (exponential self-recursion)
+	binary.BigEndian.PutUint16(data[64:66], 3)
+	binary.BigEndian.PutUint16(data[66:68], 0)
+	binary.BigEndian.PutUint16(data[68:70], 1)
+	binary.BigEndian.PutUint16(data[70:72], 20)
+	binary.BigEndian.PutUint16(data[72:74], 0)
+	binary.BigEndian.PutUint16(data[74:76], 2)
+	binary.BigEndian.PutUint16(data[76:78], 0)
+	binary.BigEndian.PutUint16(data[78:80], 2)
+	binary.BigEndian.PutUint16(data[80:82], 0)
+	binary.BigEndian.PutUint16(data[82:84], 2)
+	putCoverageFormat1(data, 84, 10)
+
+	l0 := &LookupTable{Type: 8, SubtableOffsets: []uint16{0}}
+	l1 := &LookupTable{Type: 7, SubtableOffsets: []uint16{32}}
+	l2 := &LookupTable{Type: 8, SubtableOffsets: []uint16{64}}
+
+	gpos := &GPOS{
+		Data:       data,
+		LookupList: &LookupList{Lookups: []*LookupTable{l0, l1, l2}},
+	}
+	pos := make([]GlyphPosition, 2)
+	gpos.applyLookupDetailed(l0, []int{10, 20}, pos)
+	gpos.applyLookupDetailed(l2, []int{10, 20}, pos)
+
+	// Malformed GPOS Type 7/8/9 subtables must never panic.
+	malformed := [][]byte{
+		{},
+		{0x00},
+		{0x00, 0x01},
+		{0x00, 0x02},
+		{0x00, 0x03},
+		{0x00, 0x01, 0x00, 0x00, 0xff, 0xff},
+		{0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff},
+		{0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00},
+	}
+	for _, lt := range []uint16{1, 2, 3, 4, 5, 6, 7, 8, 9} {
+		for idx, blob := range malformed {
+			gp := &GPOS{
+				Data:       blob,
+				LookupList: &LookupList{Lookups: []*LookupTable{{Type: lt, SubtableOffsets: []uint16{0}}}},
+			}
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("GPOS lookupType=%d case=%d panicked: %v", lt, idx, r)
+					}
+				}()
+				p := make([]GlyphPosition, 3)
+				gp.applyLookupDetailed(gp.LookupList.Lookups[0], []int{10, 20, 30}, p)
+			}()
+		}
+	}
+}

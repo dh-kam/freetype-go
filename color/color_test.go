@@ -3,6 +3,7 @@ package color
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"testing"
 )
 
@@ -863,11 +864,80 @@ func TestEvaluatePaintAppliesVarLinearGradientDeltas(t *testing.T) {
 	}
 }
 
+func TestParseCOLR_V1_Affine2x3WireOrderAndFixed1616(t *testing.T) {
+	// OpenType COLR v1 Affine2x3 wire order: xx, yx, xy, yy, dx, dy — ALL Fixed (16.16).
+	writeFixed1616 := func(buf *bytes.Buffer, v float64) {
+		binary.Write(buf, binary.BigEndian, int32(v*65536.0))
+	}
+
+	// Format 12: PaintTransform
+	var paint bytes.Buffer
+	paint.WriteByte(12)
+	writeOffset24(&paint, 7)  // child PaintSolid at +7 (5 bytes -> ends at 12)
+	writeOffset24(&paint, 12) // Affine2x3 at +12
+	paint.Write(solidPaint(0, 16384))
+	writeFixed1616(&paint, 1.5)   // xx
+	writeFixed1616(&paint, 0.5)   // yx (bytes 4..8)
+	writeFixed1616(&paint, -0.25) // xy (bytes 8..12)
+	writeFixed1616(&paint, 2.0)   // yy
+	writeFixed1616(&paint, 12.5)  // dx (Fixed 16.16, NOT Fixed248!)
+	writeFixed1616(&paint, -3.25) // dy (Fixed 16.16, NOT Fixed248!)
+
+	colr, err := ParseCOLR(&mockStream{data: colrV1WithPaint(paint.Bytes())})
+	if err != nil {
+		t.Fatalf("ParseCOLR PaintTransform failed: %v", err)
+	}
+	got, ok := colr.BaseGlyphV1Records[42].Paint.(*PaintTransform)
+	if !ok {
+		t.Fatalf("expected PaintTransform, got %T", colr.BaseGlyphV1Records[42].Paint)
+	}
+	want := Affine2x3{XX: 1.5, YX: 0.5, XY: -0.25, YY: 2.0, DX: 12.5, DY: -3.25}
+	if got.Transform != want {
+		t.Fatalf("PaintTransform Affine2x3 mismatch: got %+v, want %+v", got.Transform, want)
+	}
+
+	// Format 13: PaintVarTransform
+	var varPaint bytes.Buffer
+	varPaint.WriteByte(13)
+	writeOffset24(&varPaint, 7)
+	writeOffset24(&varPaint, 12)
+	varPaint.Write(solidPaint(1, 16384))
+	writeFixed1616(&varPaint, 0.0)   // xx
+	writeFixed1616(&varPaint, 1.0)   // yx
+	writeFixed1616(&varPaint, -1.0)  // xy
+	writeFixed1616(&varPaint, 0.0)   // yy
+	writeFixed1616(&varPaint, 20.25) // dx
+	writeFixed1616(&varPaint, -7.75) // dy
+	binary.Write(&varPaint, binary.BigEndian, uint32(55))
+
+	varCOLR, err := ParseCOLR(&mockStream{data: colrV1WithPaint(varPaint.Bytes())})
+	if err != nil {
+		t.Fatalf("ParseCOLR PaintVarTransform failed: %v", err)
+	}
+	gotVar, ok := varCOLR.BaseGlyphV1Records[42].Paint.(*PaintVarTransform)
+	if !ok {
+		t.Fatalf("expected PaintVarTransform, got %T", varCOLR.BaseGlyphV1Records[42].Paint)
+	}
+	wantVar := Affine2x3{XX: 0, YX: 1, XY: -1, YY: 0, DX: 20.25, DY: -7.75}
+	if gotVar.Transform != wantVar || gotVar.VarIndexBase != 55 {
+		t.Fatalf("PaintVarTransform mismatch: got %+v (varBase=%d), want %+v (varBase=55)", gotVar.Transform, gotVar.VarIndexBase, wantVar)
+	}
+}
+
 func TestEvaluatePaintVarTransformAppliesFixedDeltasAndChild(t *testing.T) {
-	colr := colrWithVariationDeltas([]int32{8192, 65536, 0, 0, 0, 256})
+	// Delta indices:
+	// 0: alpha (+0.5 F2Dot14 = 8192)
+	// VarIndexBase = 1 -> Affine2x3 wire order:
+	// 1 (+0): xx (+1.0 Fixed1616 = 65536)
+	// 2 (+1): yx (+0.5 Fixed1616 = 32768)
+	// 3 (+2): xy (-0.25 Fixed1616 = -16384)
+	// 4 (+3): yy (+2.0 Fixed1616 = 131072)
+	// 5 (+4): dx (+1.5 Fixed1616 = 98304)
+	// 6 (+5): dy (-2.25 Fixed1616 = -147456)
+	colr := colrWithVariationDeltas([]int32{8192, 65536, 32768, -16384, 131072, 98304, -147456})
 	paint := &PaintVarTransform{
 		Paint:        &PaintVarSolid{PaletteIndex: 3, Alpha: F2Dot14(0.5), VarIndexBase: 0},
-		Transform:    Affine2x3{XX: 1, YY: 1, DX: 2},
+		Transform:    Affine2x3{XX: 1, YX: 0, XY: 0, YY: 1, DX: 2, DY: 5},
 		VarIndexBase: 1,
 	}
 
@@ -879,8 +949,9 @@ func TestEvaluatePaintVarTransformAppliesFixedDeltasAndChild(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected PaintTransform, got %T", effective)
 	}
-	if got.Transform.XX != 2 || got.Transform.DX != 3 {
-		t.Fatalf("unexpected effective transform: %+v", got.Transform)
+	want := Affine2x3{XX: 2, YX: 0.5, XY: -0.25, YY: 3, DX: 3.5, DY: 2.75}
+	if got.Transform != want {
+		t.Fatalf("unexpected effective transform: got %+v, want %+v", got.Transform, want)
 	}
 	child, ok := got.Paint.(*PaintSolid)
 	if !ok || child.PaletteIndex != 3 || child.Alpha != 1 {
@@ -1031,23 +1102,16 @@ func TestEvaluatePaintCompositeEvaluatesChildrenAndPreservesMode(t *testing.T) {
 	}
 }
 
-func TestEvaluatePaintCompositeNormalizesConstructedUnknownMode(t *testing.T) {
+func TestEvaluatePaintCompositeRejectsUnknownMode(t *testing.T) {
 	paint := &PaintComposite{
 		SourcePaint:   &PaintSolid{PaletteIndex: 1, Alpha: 1},
 		CompositeMode: 99,
 		BackdropPaint: &PaintSolid{PaletteIndex: 2, Alpha: 1},
 	}
 
-	effective, err := (*COLR)(nil).EvaluatePaint(paint, nil)
-	if err != nil {
-		t.Fatalf("EvaluatePaint failed: %v", err)
-	}
-	got, ok := effective.(*PaintComposite)
-	if !ok {
-		t.Fatalf("expected PaintComposite, got %T", effective)
-	}
-	if got.CompositeMode != 0 {
-		t.Fatalf("unrecognized composite mode should normalize to COMPOSITE_CLEAR, got %d", got.CompositeMode)
+	_, err := (*COLR)(nil).EvaluatePaint(paint, nil)
+	if !errors.Is(err, ErrUnsupportedCompositeMode) {
+		t.Fatalf("expected ErrUnsupportedCompositeMode for mode 99, got %v", err)
 	}
 }
 
@@ -1206,23 +1270,10 @@ func TestParseCOLR_V1_AllSpecPaintFormats(t *testing.T) {
 	}
 }
 
-func TestParseCOLR_V1_PaintCompositeNormalizesUnknownModeToClear(t *testing.T) {
-	colr, err := ParseCOLR(&mockStream{data: colrV1WithPaint(compositePaint(28))})
-	if err != nil {
-		t.Fatalf("ParseCOLR failed: %v", err)
-	}
-	got, ok := colr.BaseGlyphV1Records[42].Paint.(*PaintComposite)
-	if !ok {
-		t.Fatalf("expected PaintComposite, got %T", colr.BaseGlyphV1Records[42].Paint)
-	}
-	if got.CompositeMode != 0 {
-		t.Fatalf("unrecognized composite mode should normalize to COMPOSITE_CLEAR, got %d", got.CompositeMode)
-	}
-	if source, ok := got.SourcePaint.(*PaintSolid); !ok || source.PaletteIndex != 0 {
-		t.Fatalf("unexpected source paint: %#v", got.SourcePaint)
-	}
-	if backdrop, ok := got.BackdropPaint.(*PaintSolid); !ok || backdrop.PaletteIndex != 1 || backdrop.Alpha != F2Dot14(0.5) {
-		t.Fatalf("unexpected backdrop paint: %#v", got.BackdropPaint)
+func TestParseCOLR_V1_PaintCompositeRejectsUnknownMode(t *testing.T) {
+	_, err := ParseCOLR(&mockStream{data: colrV1WithPaint(compositePaint(28))})
+	if !errors.Is(err, ErrUnsupportedCompositeMode) {
+		t.Fatalf("expected ErrUnsupportedCompositeMode for mode 28, got %v", err)
 	}
 }
 

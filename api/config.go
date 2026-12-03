@@ -43,6 +43,9 @@ func (m HintingMode) IsValid() bool {
 }
 
 // GammaConfig configures optional gamma / stem-darkening coverage adjustment.
+// Note: when used with the Canvas2D/Skia LUT renderer (raster.BuildSkiaMaskGammaLUT),
+// Exponent is quantized to Skia's 2.6 fixed-point grid (floor(gamma*64)/64) and
+// clamped to <= 3.984375 (255/64), while Contrast is quantized to 8-bit [0, 1].
 type GammaConfig struct {
 	Enabled        bool
 	Exponent       float64
@@ -227,8 +230,12 @@ func WithAutoDecodeWOFF(enabled bool) ConfigOption {
 }
 
 // Normalized returns a copy of c with sensible defaults filled for unset fields.
-// A zero-value Config{} normalizes to DefaultConfig(), and a Config specifying
-// only Profile expands from that profile's preset defaults. Explicit invalid
+// A zero-value Config{} normalizes to DefaultConfig(), a Config specifying only
+// Profile expands from that profile's preset defaults, and a partial Config
+// omitting Profile inherits default Raster/Cache/Drivers sections when those
+// sub-structs are left at their zero value. Callers who want to explicitly
+// disable drivers or raster features should start from DefaultConfig(),
+// FreeTypeConfig(), Canvas2DConfig(), or NewConfig(...). Explicit invalid
 // values (such as negative capacities, whitespace-only profiles, or unknown
 // modes) are preserved so Validate reports them clearly.
 func (c Config) Normalized() Config {
@@ -262,7 +269,17 @@ func (c Config) Normalized() Config {
 	}
 
 	if rawProfile == "" {
-		c.Profile = RenderProfileFreeType
+		defaults := DefaultConfig()
+		c.Profile = defaults.Profile
+		if c.Drivers == (DriversConfig{}) {
+			c.Drivers = defaults.Drivers
+		}
+		if c.Raster == (RasterConfig{}) {
+			c.Raster = defaults.Raster
+		}
+		if c.Cache == (CacheConfig{}) {
+			c.Cache = defaults.Cache
+		}
 	} else {
 		c.Profile = trimmedProfile
 	}

@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"sync"
 
 	"github.com/dh-kam/freetype-go/api"
 )
@@ -13,7 +14,9 @@ var (
 )
 
 // Library acts as the central registry for FreeType modules and font drivers.
+// All registry methods are safe for concurrent use across goroutines.
 type Library struct {
+	mu      sync.RWMutex
 	modules []api.Module
 	drivers []api.Driver
 }
@@ -28,6 +31,8 @@ func (lib *Library) AddModule(m api.Module) {
 	if lib == nil || m == nil {
 		return
 	}
+	lib.mu.Lock()
+	defer lib.mu.Unlock()
 	lib.modules = append(lib.modules, m)
 	if d, ok := m.(api.Driver); ok {
 		lib.drivers = append(lib.drivers, d)
@@ -41,7 +46,12 @@ func (lib *Library) AddDriver(d api.Driver) {
 
 // Modules returns a snapshot of registered modules.
 func (lib *Library) Modules() []api.Module {
-	if lib == nil || len(lib.modules) == 0 {
+	if lib == nil {
+		return nil
+	}
+	lib.mu.RLock()
+	defer lib.mu.RUnlock()
+	if len(lib.modules) == 0 {
 		return nil
 	}
 	modules := make([]api.Module, len(lib.modules))
@@ -51,7 +61,12 @@ func (lib *Library) Modules() []api.Module {
 
 // Drivers returns a snapshot of registered font drivers.
 func (lib *Library) Drivers() []api.Driver {
-	if lib == nil || len(lib.drivers) == 0 {
+	if lib == nil {
+		return nil
+	}
+	lib.mu.RLock()
+	defer lib.mu.RUnlock()
+	if len(lib.drivers) == 0 {
 		return nil
 	}
 	drivers := make([]api.Driver, len(lib.drivers))
@@ -59,8 +74,9 @@ func (lib *Library) Drivers() []api.Driver {
 	return drivers
 }
 
-// LoadFace iterates through registered drivers to find one that can handle the stream,
-// and then uses it to load the font face.
+// LoadFace iterates through a snapshot of registered drivers to find one that
+// can handle the stream, and then uses it to load the font face without holding
+// the registry lock during driver I/O.
 func (lib *Library) LoadFace(stream api.Stream) (api.Face, error) {
 	if lib == nil {
 		return nil, ErrInvalidLibrary
@@ -68,7 +84,7 @@ func (lib *Library) LoadFace(stream api.Stream) (api.Face, error) {
 	if stream == nil {
 		return nil, ErrInvalidStream
 	}
-	for _, d := range lib.drivers {
+	for _, d := range lib.Drivers() {
 		if d == nil {
 			continue
 		}

@@ -372,3 +372,89 @@ func TestOutlineBitmapMetricsLCDVPaddingAffectsTopAndRows(t *testing.T) {
 			bitmap.GetWidth(), bitmap.GetRows(), bitmap.GetPitch())
 	}
 }
+
+func TestNewBitmapWithPixelMode_RejectsOversizedDimensionsAndBudget(t *testing.T) {
+	cases := []struct {
+		name  string
+		width int
+		rows  int
+		mode  uint8
+	}{
+		{name: "width_exceeds_dim", width: maxBitmapDim + 1, rows: 10, mode: api.MODE_GRAY},
+		{name: "rows_exceeds_dim", width: 10, rows: maxBitmapDim + 1, mode: api.MODE_GRAY},
+		{name: "bytes_exceed_32mb", width: maxBitmapDim, rows: maxBitmapDim, mode: api.MODE_GRAY},
+		{name: "overflow_dimensions", width: 1 << 30, rows: 1 << 30, mode: api.MODE_GRAY},
+		{name: "mono_exceeds_dim", width: maxBitmapDim + 1, rows: 10, mode: api.MODE_MONO},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bm := NewBitmapWithPixelMode(tc.width, tc.rows, tc.mode)
+			if bm == nil {
+				t.Fatal("expected non-nil empty bitmap")
+			}
+			if bm.GetWidth() != 0 || bm.GetRows() != 0 || bm.GetPitch() != 0 || len(bm.GetBuffer()) != 0 {
+				t.Fatalf("expected empty bitmap for %dx%d, got %dx%d pitch=%d len=%d",
+					tc.width, tc.rows, bm.GetWidth(), bm.GetRows(), bm.GetPitch(), len(bm.GetBuffer()))
+			}
+		})
+	}
+
+	lcdOverflow := NewBitmapForRenderMode(1<<30, 10, api.RenderModeLCD)
+	if lcdOverflow.GetWidth() != 0 || len(lcdOverflow.GetBuffer()) != 0 {
+		t.Fatalf("expected empty bitmap for overflowing LCD render mode, got %dx%d", lcdOverflow.GetWidth(), lcdOverflow.GetRows())
+	}
+}
+
+func TestPrepareBitmapForOutline_RejectsOversizedOutline(t *testing.T) {
+	cases := []struct {
+		name   string
+		points []api.Vector
+		mode   api.RenderMode
+	}{
+		{
+			name: "exceeds_max_dim",
+			points: []api.Vector{
+				{X: 0, Y: 0},
+				{X: (maxBitmapDim + 10) << 6, Y: 10 << 6},
+			},
+			mode: api.RenderModeNormal,
+		},
+		{
+			name: "exceeds_32mb_budget",
+			points: []api.Vector{
+				{X: 0, Y: 0},
+				{X: 6000 << 6, Y: 6000 << 6},
+			},
+			mode: api.RenderModeNormal,
+		},
+		{
+			name: "lcd_surface_exceeds_max_dim",
+			points: []api.Vector{
+				{X: 0, Y: 0},
+				{X: 3000 << 6, Y: 10 << 6},
+			},
+			mode: api.RenderModeLCD,
+		},
+		{
+			name: "extreme_int32_coords",
+			points: []api.Vector{
+				{X: -1 << 30, Y: -1 << 30},
+				{X: 1 << 30, Y: 1 << 30},
+			},
+			mode: api.RenderModeNormal,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outline := &Outline{
+				Points:   tc.points,
+				Tags:     []byte{1, 1},
+				Contours: []int{1},
+			}
+			if _, _, _, ok := PrepareBitmapForOutline(outline, -1, tc.mode); ok {
+				t.Fatalf("expected PrepareBitmapForOutline(%s) to return ok=false", tc.name)
+			}
+		})
+	}
+}

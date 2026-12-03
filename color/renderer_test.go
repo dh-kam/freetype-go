@@ -1,6 +1,8 @@
 package color_test
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"math"
 	"testing"
@@ -627,9 +629,9 @@ func TestRenderCOLRv1_VariablePaintDeltas(t *testing.T) {
 	// 2: +10   (int16 +10 for dy)
 	// 3: +16384 (F2Dot14 +1.0 for scale)
 	// 4: +65536 (Fixed1616 +1.0)
-	// 5: +2560  (Fixed248 +10.0)
+	// 5: +655360 (Fixed1616 +10.0)
 	// 6: +8192  (F2Dot14 +0.5 for rotate +90°)
-	colr := makeVarCOLR([]int32{8192, 20, 10, 16384, 65536, 2560, 8192})
+	colr := makeVarCOLR([]int32{8192, 20, 10, 16384, 65536, 655360, 8192})
 
 	// Test PaintVarTranslate + PaintVarSolid:
 	// At coord=0: rect at [0,10]x[0,10], alpha=0.5 (128).
@@ -1241,4 +1243,309 @@ func TestRenderCOLRv1_AdversarialDegeneratesExtremeTransformsAndOversizedClipBox
 	if _, err := needsRaster.RenderGlyph(cpal, 1, color.RenderOptions{Canvas: &canvas, OutlineLoader: loader}); !errors.Is(err, color.ErrNilRasterizer) {
 		t.Fatalf("expected ErrNilRasterizer, got %v", err)
 	}
+}
+
+type bytesStream []byte
+
+func (b bytesStream) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || int(off) >= len(b) {
+		return 0, nil
+	}
+	return copy(p, b[off:]), nil
+}
+
+func (b bytesStream) Size() int64 { return int64(len(b)) }
+
+func buildBinaryCOLRV1WithAffineTransform(glyphID uint16, xx, yx, xy, yy, dx, dy float64) []byte {
+	var b bytes.Buffer
+	wu16 := func(v uint16) { _ = binary.Write(&b, binary.BigEndian, v) }
+	wu32 := func(v uint32) { _ = binary.Write(&b, binary.BigEndian, v) }
+	wFixed := func(v float64) { _ = binary.Write(&b, binary.BigEndian, int32(math.Round(v*65536.0))) }
+	wOff24 := func(v uint32) { b.Write([]byte{byte(v >> 16), byte(v >> 8), byte(v)}) }
+
+	// COLR v1 header (34 bytes)
+	wu16(1)
+	wu16(0)
+	wu32(0)
+	wu32(0)
+	wu16(0)
+	wu32(34) // baseGlyphListOffset
+	wu32(0)
+	wu32(0)
+	wu32(0)
+	wu32(0)
+
+	// BaseGlyphList (10 bytes): 1 record pointing to PaintTransform at +10
+	wu32(1)
+	wu16(glyphID)
+	wu32(10)
+
+	// PaintTransform (format 12, 7 bytes):
+	//   paintOffset = 7 (PaintGlyph at +7, 6 bytes -> ends at 13; PaintSolid at +13, 5 bytes -> ends at 18)
+	//   transformOffset = 18 (Affine2x3 at +18, 24 bytes)
+	b.WriteByte(12)
+	wOff24(7)
+	wOff24(18)
+
+	// PaintGlyph (format 10, 6 bytes): paintOffset = 6 -> PaintSolid, glyphID = 1
+	b.WriteByte(10)
+	wOff24(6)
+	wu16(1)
+
+	// PaintSolid (format 2, 5 bytes): paletteIndex = 0, alpha = 1.0
+	b.WriteByte(2)
+	wu16(0)
+	_ = binary.Write(&b, binary.BigEndian, int16(16384))
+
+	// Affine2x3 (24 bytes) in OpenType COLR v1 wire order: xx, yx, xy, yy, dx, dy (all Fixed 16.16)
+	wFixed(xx)
+	wFixed(yx)
+	wFixed(xy)
+	wFixed(yy)
+	wFixed(dx)
+	wFixed(dy)
+
+	return b.Bytes()
+}
+
+func TestRenderCOLRv1_PaintTransformWireOrderRotationSkewTranslation(t *testing.T) {
+	cpal := makeCPAL([]color.RGBA{{R: 255, G: 0, B: 0, A: 255}})
+	// Asymmetric 10x4 rectangle at [0,0]-[10,4] so rotation vs transpose and skew direction are unmistakable.
+	loader := mapLoader(map[uint16]api.Outline{
+		1: rectOutline(0, 0, 10, 4),
+	})
+	canvas := color.Rect{MinX: -30, MinY: -30, MaxX: 50, MaxY: 50}
+	pxAt := func(img *color.RenderedGlyph, fx, fy int) color.RGBA {
+		return img.At(fx-canvas.MinX, canvas.MaxY-1-fy)
+	}
+
+	// 1. 90° CCW rotation + translation (dx=20, dy=10):
+	//    xx=0, yx=1, xy=-1, yy=0, dx=20, dy=10
+	//    Maps (x, y) -> (-y + 20, x + 10)
+	//    So [0,10]x[0,4] -> [16,20]x[10,20]!
+	//    (With the old XY/YX swap bug, it rotated -90° CW into [20,24]x[0,10],
+	//     and with the old Fixed248 DX/DY bug, dx=20*65536 became 5120!)
+	rotBytes := buildBinaryCOLRV1WithAffineTransform(10, 0, 1, -1, 0, 20, 10)
+	rotCOLR, err := color.ParseCOLR(bytesStream(rotBytes))
+	if err != nil {
+		t.Fatalf("ParseCOLR rotation failed: %v", err)
+	}
+	rotImg, err := rotCOLR.RenderGlyph(cpal, 10, color.RenderOptions{
+		Canvas:        &canvas,
+		OutlineLoader: loader,
+		Rasterizer:    raster.NewSmoothRasterizer(),
+	})
+	if err != nil {
+		t.Fatalf("RenderGlyph rotation failed: %v", err)
+	}
+	// Inside rotated+translated box [16,20]x[10,20]: (18, 15) must be opaque red.
+	assertPixelNear(t, "binary PaintTransform 90CCW+translate inside", pxAt(rotImg, 18, 15), color.RGBA{R: 255, G: 0, B: 0, A: 255}, 0)
+	// Where the buggy transposed matrix (-90° CW) would have placed it [20,24]x[0,10]: must be empty.
+	assertPixelNear(t, "binary PaintTransform transposed spot empty", pxAt(rotImg, 22, 5), color.RGBA{}, 0)
+
+	// 2. Vertical shear (yx = 2.0, xy = 0):
+	//    Maps (x, y) -> (x, 2*x + y)
+	//    At x=8, y spans [16, 20]. If yx/xy were swapped, x would skew instead and (8, 18) would be empty!
+	skewBytes := buildBinaryCOLRV1WithAffineTransform(10, 1, 2, 0, 1, 0, 0)
+	skewCOLR, err := color.ParseCOLR(bytesStream(skewBytes))
+	if err != nil {
+		t.Fatalf("ParseCOLR skew failed: %v", err)
+	}
+	skewImg, err := skewCOLR.RenderGlyph(cpal, 10, color.RenderOptions{
+		Canvas:        &canvas,
+		OutlineLoader: loader,
+		Rasterizer:    raster.NewSmoothRasterizer(),
+	})
+	if err != nil {
+		t.Fatalf("RenderGlyph skew failed: %v", err)
+	}
+	assertPixelNear(t, "binary PaintTransform yx vertical shear inside", pxAt(skewImg, 8, 18), color.RGBA{R: 255, G: 0, B: 0, A: 255}, 0)
+	assertPixelNear(t, "binary PaintTransform horizontal shear spot empty", pxAt(skewImg, 15, 2), color.RGBA{}, 0)
+
+	// 3. PaintVarTransform delta order: +0=xx, +1=yx, +2=xy, +3=yy, +4=dx, +5=dy (all Fixed 16.16).
+	//    Base identity {XX:1, YY:1}, deltas turn it into 90° CCW + translate(20, 10):
+	//    dXX = -1.0 (-65536), dYX = +1.0 (+65536), dXY = -1.0 (-65536), dYY = -1.0 (-65536),
+	//    dDX = +20.0 (+1310720), dDY = +10.0 (+655360).
+	varCOLR := makeVarCOLR([]int32{-65536, 65536, -65536, -65536, 20 * 65536, 10 * 65536})
+	varCOLR.BaseGlyphV1Records[10] = color.BaseGlyphV1Record{
+		GlyphID: 10,
+		Paint: &color.PaintVarTransform{
+			Transform:    color.Affine2x3{XX: 1, YY: 1},
+			VarIndexBase: 0,
+			Paint:        &color.PaintGlyph{GlyphID: 1, Paint: &color.PaintSolid{PaletteIndex: 0, Alpha: 1}},
+		},
+	}
+	varImg, err := varCOLR.RenderGlyph(cpal, 10, color.RenderOptions{
+		Canvas:        &canvas,
+		VarCoords:     []float32{1},
+		OutlineLoader: loader,
+		Rasterizer:    raster.NewSmoothRasterizer(),
+	})
+	if err != nil {
+		t.Fatalf("RenderGlyph PaintVarTransform failed: %v", err)
+	}
+	assertPixelNear(t, "PaintVarTransform 90CCW+translate inside", pxAt(varImg, 18, 15), color.RGBA{R: 255, G: 0, B: 0, A: 255}, 0)
+	assertPixelNear(t, "PaintVarTransform transposed spot empty", pxAt(varImg, 22, 5), color.RGBA{}, 0)
+}
+
+func TestRenderCOLRv1_UnsupportedCompositeModeRejected(t *testing.T) {
+	cpal := makeCPAL([]color.RGBA{
+		{R: 255, G: 0, B: 0, A: 255},
+		{R: 0, G: 0, B: 255, A: 255},
+	})
+	canvas := color.Rect{MinX: 0, MinY: 0, MaxX: 8, MaxY: 8}
+
+	for _, badMode := range []uint8{28, 255} {
+		colr := &color.COLR{
+			Version: 1,
+			BaseGlyphV1Records: map[uint16]color.BaseGlyphV1Record{
+				1: {
+					GlyphID: 1,
+					Paint: &color.PaintComposite{
+						SourcePaint:   &color.PaintSolid{PaletteIndex: 0, Alpha: 1},
+						BackdropPaint: &color.PaintSolid{PaletteIndex: 1, Alpha: 1},
+						CompositeMode: badMode,
+					},
+				},
+			},
+		}
+		if _, err := colr.RenderGlyph(cpal, 1, color.RenderOptions{Canvas: &canvas}); !errors.Is(err, color.ErrUnsupportedCompositeMode) {
+			t.Fatalf("mode %d with Canvas: expected ErrUnsupportedCompositeMode, got %v", badMode, err)
+		}
+		if _, err := colr.RenderGlyph(cpal, 1, color.RenderOptions{}); !errors.Is(err, color.ErrUnsupportedCompositeMode) {
+			t.Fatalf("mode %d auto-bounds: expected ErrUnsupportedCompositeMode, got %v", badMode, err)
+		}
+	}
+}
+
+func TestRenderCOLRv1_PaintCompositeSurfaceMemoryBudgetAndTightRegion(t *testing.T) {
+	cpal := makeCPAL([]color.RGBA{
+		{R: 255, G: 0, B: 0, A: 255},
+		{R: 0, G: 0, B: 255, A: 128},
+	})
+
+	// 1. Deep PaintComposite stack on a 1024x1024 canvas (16 MiB per temp surface):
+	//    Each nested PaintComposite holds a live 16 MiB backdrop while recursing into BackdropPaint.
+	//    At depth 5, active temporary surfaces would reach 80 MiB > default 64 MiB budget,
+	//    so rendering MUST fail fast with ErrSurfaceMemoryBudgetExceeded before OOM!
+	var deepComp color.Paint = &color.PaintSolid{PaletteIndex: 0, Alpha: 1}
+	for i := 0; i < 8; i++ {
+		deepComp = &color.PaintComposite{
+			BackdropPaint: deepComp,
+			SourcePaint:   &color.PaintSolid{PaletteIndex: 1, Alpha: 1},
+			CompositeMode: color.CompositeSrcOver,
+		}
+	}
+	deepCOLR := &color.COLR{
+		Version: 1,
+		BaseGlyphV1Records: map[uint16]color.BaseGlyphV1Record{
+			1: {GlyphID: 1, Paint: deepComp},
+		},
+	}
+	largeCanvas := color.Rect{MinX: 0, MinY: 0, MaxX: 1024, MaxY: 1024}
+	if _, err := deepCOLR.RenderGlyph(cpal, 1, color.RenderOptions{Canvas: &largeCanvas}); !errors.Is(err, color.ErrSurfaceMemoryBudgetExceeded) {
+		t.Fatalf("expected ErrSurfaceMemoryBudgetExceeded for deep 1024x1024 PaintComposite stack, got %v", err)
+	}
+
+	// 2. Sequential (non-nested) PaintComposite layers must release active bytes on completion:
+	//    10 layers on 256x256 (1 MiB per surface -> 2 MiB peak per layer, 20 MiB cumulative).
+	//    With a 3 MiB budget, sequential layers MUST succeed!
+	layers := make([]color.Paint, 10)
+	for i := range layers {
+		layers[i] = &color.PaintComposite{
+			BackdropPaint: &color.PaintSolid{PaletteIndex: 0, Alpha: 1},
+			SourcePaint:   &color.PaintSolid{PaletteIndex: 1, Alpha: 1},
+			CompositeMode: color.CompositeSrcOver,
+		}
+	}
+	seqCOLR := &color.COLR{
+		Version:   1,
+		LayerList: layers,
+		BaseGlyphV1Records: map[uint16]color.BaseGlyphV1Record{
+			1: {GlyphID: 1, Paint: &color.PaintColrLayers{FirstLayerIndex: 0, NumLayers: 10}},
+		},
+	}
+	medCanvas := color.Rect{MinX: 0, MinY: 0, MaxX: 256, MaxY: 256}
+	if _, err := seqCOLR.RenderGlyph(cpal, 1, color.RenderOptions{
+		Canvas:                &medCanvas,
+		MaxSurfaceMemoryBytes: 3 << 20,
+	}); err != nil {
+		t.Fatalf("sequential PaintComposite layers should release surface budget, got error: %v", err)
+	}
+
+	// 3. Tight-region allocation: a 16x16 PaintGlyph wrapping an 8-deep PaintComposite
+	//    inside a 1024x1024 canvas MUST succeed under a strict 1 MiB budget because
+	//    both the glyph mask and every composite temp surface are sized to the 16x16 active region!
+	loader := mapLoader(map[uint16]api.Outline{
+		1: rectOutline(500, 500, 516, 516),
+	})
+	tightCOLR := &color.COLR{
+		Version: 1,
+		BaseGlyphV1Records: map[uint16]color.BaseGlyphV1Record{
+			1: {
+				GlyphID: 1,
+				Paint: &color.PaintGlyph{
+					GlyphID: 1,
+					Paint:   deepComp,
+				},
+			},
+		},
+	}
+	tightImg, err := tightCOLR.RenderGlyph(cpal, 1, color.RenderOptions{
+		Canvas:                &largeCanvas,
+		OutlineLoader:         loader,
+		Rasterizer:            raster.NewSmoothRasterizer(),
+		MaxSurfaceMemoryBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("tight-region PaintGlyph+PaintComposite failed under 1 MiB budget: %v", err)
+	}
+	// Y-up (508, 508) -> top-down (508, 1024-1-508) = (508, 515) must be painted; (10, 10) empty.
+	if p := tightImg.At(508, 515); p.A != 255 {
+		t.Fatalf("expected opaque pixel inside 16x16 tight region, got %+v", p)
+	}
+	assertPixelNear(t, "outside tight region empty", tightImg.At(10, 10), color.RGBA{}, 0)
+}
+
+type outline266MapLoader map[uint16]api.Outline
+
+func (m outline266MapLoader) LoadGlyphOutline(gid uint16) (api.Outline, error) {
+	return m[gid], nil
+}
+
+func (m outline266MapLoader) LoadGlyphOutline26Dot6(gid uint16) (api.Outline, error) {
+	return m[gid], nil
+}
+
+func TestRenderCOLRv1_Outline26Dot6LoaderPreservesSubFUnitPrecision(t *testing.T) {
+	cpal := makeCPAL([]color.RGBA{{R: 0, G: 255, B: 0, A: 255}})
+	// Rectangle [0.25, 0.25] - [0.75, 0.75] in FUnits = [16, 16] - [48, 48] in 26.6 FUnits.
+	// Scaled by 40 px/FUnit, it covers [10, 10] - [30, 30] pixels!
+	// Integer FUnit rounding would collapse [0.25, 0.75] into [0, 1] -> [0, 40] pixels!
+	loader := outline266MapLoader{
+		1: rectOutline(16, 16, 48, 48),
+	}
+	colr := &color.COLR{
+		Version: 1,
+		BaseGlyphV1Records: map[uint16]color.BaseGlyphV1Record{
+			1: {
+				GlyphID: 1,
+				Paint:   &color.PaintGlyph{GlyphID: 1, Paint: &color.PaintSolid{PaletteIndex: 0, Alpha: 1}},
+			},
+		},
+	}
+	canvas := color.Rect{MinX: 0, MinY: 0, MaxX: 40, MaxY: 40}
+	img, err := colr.RenderGlyph(cpal, 1, color.RenderOptions{
+		ScaleX:        40,
+		ScaleY:        40,
+		Canvas:        &canvas,
+		OutlineLoader: loader,
+		Rasterizer:    raster.NewSmoothRasterizer(),
+	})
+	if err != nil {
+		t.Fatalf("RenderGlyph with Outline26Dot6Loader failed: %v", err)
+	}
+	assertPixelNear(t, "sub-funit inside [10,30)", img.At(20, 20), color.RGBA{R: 0, G: 255, B: 0, A: 255}, 0)
+	assertPixelNear(t, "sub-funit outside left x=5", img.At(5, 20), color.RGBA{}, 0)
+	assertPixelNear(t, "sub-funit outside right x=35", img.At(35, 20), color.RGBA{}, 0)
 }

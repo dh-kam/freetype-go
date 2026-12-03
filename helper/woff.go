@@ -49,6 +49,8 @@ const (
 	woff2TransformGlyfLoca = 0
 	woff2TransformHmtx     = 1
 	woff2TransformNull     = 3
+
+	maxWOFFTables = 1024
 )
 
 type woff2TableEntry struct {
@@ -163,6 +165,9 @@ func readWOFF2CollectionDirectory(r io.Reader, numTables int) (*woff2Collection,
 		if fontNumTables == 0 {
 			return nil, errors.New("WOFF2 collection font has no tables")
 		}
+		if int(fontNumTables) > numTables {
+			return nil, errors.New("WOFF2 collection font has too many tables")
+		}
 		var flavorBuf [4]byte
 		if _, err := io.ReadFull(r, flavorBuf[:]); err != nil {
 			return nil, err
@@ -246,6 +251,9 @@ func DecodeWOFF(in api.Stream) (api.Stream, error) {
 	if totalSfntSize > maxDecodedFontSize {
 		return nil, errors.New("WOFF decoded font too large")
 	}
+	if numTables > maxWOFFTables {
+		return nil, errors.New("WOFF has too many tables")
+	}
 
 	dirSize := int64(numTables) * 20
 	if in.Size() < 44+dirSize {
@@ -261,9 +269,12 @@ func DecodeWOFF(in api.Stream) (api.Stream, error) {
 
 	searchRange, entrySelector, rangeShift := sfntSearchParams(numTables)
 
-	tables := make([]woffTableEntry, numTables)
-	for i := uint16(0); i < numTables; i++ {
+	tables := make([]woffTableEntry, int(numTables))
+	for i := 0; i < int(numTables); i++ {
 		offset := i * 20
+		if offset+20 > len(dirData) {
+			return nil, errors.New("invalid WOFF file: directory too small")
+		}
 		tables[i] = woffTableEntry{
 			tag:          binary.BigEndian.Uint32(dirData[offset : offset+4]),
 			offset:       binary.BigEndian.Uint32(dirData[offset+4 : offset+8]),
@@ -750,6 +761,7 @@ func DecodeWOFF2(in api.Stream) (api.Stream, error) {
 	}
 
 	reconstructed := make([][]byte, len(tables))
+	var cumulativeDecoded uint64
 	for i, t := range tables {
 		if reconstructed[i] != nil {
 			continue
@@ -763,7 +775,7 @@ func DecodeWOFF2(in api.Stream) (api.Stream, error) {
 				return nil, err
 			}
 			locaTable := tables[locaIndex]
-			glyfData, locaData, err := reconstructWOFF2GlyfLoca(tableData[i], locaTable.origLength)
+			glyfData, locaData, err := reconstructWOFF2GlyfLocaWithBudget(tableData[i], locaTable.origLength, &cumulativeDecoded)
 			if err != nil {
 				return nil, err
 			}
@@ -780,6 +792,9 @@ func DecodeWOFF2(in api.Stream) (api.Stream, error) {
 			if uint32(len(tableData[i])) != t.origLength {
 				return nil, errors.New("WOFF2 table length mismatch")
 			}
+			if err := addWOFF2DecodedBytes(&cumulativeDecoded, uint64(len(tableData[i]))); err != nil {
+				return nil, err
+			}
 			reconstructed[i] = tableData[i]
 
 		case t.tag == tagHmtx && transformVersion == woff2TransformHmtx:
@@ -791,6 +806,9 @@ func DecodeWOFF2(in api.Stream) (api.Stream, error) {
 			if uint32(len(tableData[i])) != t.origLength {
 				return nil, errors.New("WOFF2 table length mismatch")
 			}
+			if err := addWOFF2DecodedBytes(&cumulativeDecoded, uint64(len(tableData[i]))); err != nil {
+				return nil, err
+			}
 			reconstructed[i] = tableData[i]
 
 		default:
@@ -801,6 +819,9 @@ func DecodeWOFF2(in api.Stream) (api.Stream, error) {
 	for i, t := range tables {
 		if t.tag != tagHmtx || t.flags>>6 != woff2TransformHmtx {
 			continue
+		}
+		if err := addWOFF2DecodedBytes(&cumulativeDecoded, uint64(t.origLength)); err != nil {
+			return nil, err
 		}
 		hmtxData, err := reconstructWOFF2HmtxForTable(i, tableData[i], t.origLength, tables, reconstructed, collection)
 		if err != nil {
@@ -1320,9 +1341,40 @@ type woff2Point struct {
 	onCurve bool
 }
 
+func addWOFF2DecodedBytes(cumulative *uint64, n uint64) error {
+	if n > uint64(maxDecodedFontSize) {
+		return errors.New("WOFF2 decoded font too large")
+	}
+	if cumulative == nil {
+		return nil
+	}
+	if *cumulative > uint64(maxDecodedFontSize)-n {
+		return errors.New("WOFF2 decoded font too large")
+	}
+	*cumulative += n
+	return nil
+}
+
+func checkWOFF2DecodedBudget(cumulative *uint64, n uint64) error {
+	if n > uint64(maxDecodedFontSize) {
+		return errors.New("WOFF2 decoded font too large")
+	}
+	if cumulative != nil && *cumulative > uint64(maxDecodedFontSize)-n {
+		return errors.New("WOFF2 decoded font too large")
+	}
+	return nil
+}
+
 func reconstructWOFF2GlyfLoca(data []byte, locaOrigLength uint32) ([]byte, []byte, error) {
+	return reconstructWOFF2GlyfLocaWithBudget(data, locaOrigLength, nil)
+}
+
+func reconstructWOFF2GlyfLocaWithBudget(data []byte, locaOrigLength uint32, cumulativeDecoded *uint64) ([]byte, []byte, error) {
 	if len(data) < 36 {
 		return nil, nil, errors.New("invalid WOFF2 transformed glyf table")
+	}
+	if err := checkWOFF2DecodedBudget(cumulativeDecoded, uint64(locaOrigLength)); err != nil {
+		return nil, nil, err
 	}
 
 	reserved := binary.BigEndian.Uint16(data[0:2])
@@ -1435,11 +1487,14 @@ func reconstructWOFF2GlyfLoca(data []byte, locaOrigLength uint32) ([]byte, []byt
 			glyf.Write(glyphData)
 		}
 
-		if glyf.Len() > maxDecodedFontSize {
-			return nil, nil, errors.New("WOFF2 decoded font too large")
+		if err := checkWOFF2DecodedBudget(cumulativeDecoded, uint64(glyf.Len())+uint64(locaOrigLength)); err != nil {
+			return nil, nil, err
 		}
 		for glyf.Len()%4 != 0 {
 			glyf.WriteByte(0)
+		}
+		if err := checkWOFF2DecodedBudget(cumulativeDecoded, uint64(glyf.Len())+uint64(locaOrigLength)); err != nil {
+			return nil, nil, err
 		}
 	}
 	locaValues[len(locaValues)-1] = uint32(glyf.Len())
@@ -1452,6 +1507,9 @@ func reconstructWOFF2GlyfLoca(data []byte, locaOrigLength uint32) ([]byte, []byt
 
 	loca, err := buildWOFF2Loca(locaValues, indexFormat, locaOrigLength)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := addWOFF2DecodedBytes(cumulativeDecoded, uint64(glyf.Len())+uint64(len(loca))); err != nil {
 		return nil, nil, err
 	}
 	return glyf.Bytes(), loca, nil

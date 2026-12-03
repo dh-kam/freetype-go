@@ -117,6 +117,8 @@ const (
 	upscale      = onePixel >> 6
 	overlapScale = 4
 
+	maxOutlineCoord int32 = 1 << 24
+
 	curveTagOn    = 1
 	curveTagConic = 0
 	curveTagCubic = 2
@@ -483,13 +485,24 @@ func decomposeOutline(w *TWorker, outline api.Outline) error {
 	return nil
 }
 
+func clampOutlineCoord(v int32) int32 {
+	if v < -maxOutlineCoord {
+		return -maxOutlineCoord
+	}
+	if v > maxOutlineCoord {
+		return maxOutlineCoord
+	}
+	return v
+}
+
 func (w *TWorker) outlinePoint26Dot6(point api.Vector, xScale, yScale int32) api.Vector {
-	y := point.Y
+	x := clampOutlineCoord(point.X)
+	y := clampOutlineCoord(point.Y)
 	if w.FlipY {
-		y = int32((w.MaxEy/w.YScale)<<6) - y
+		y = clampOutlineCoord(int32((w.MaxEy/w.YScale)<<6) - y)
 	}
 	return api.Vector{
-		X: point.X * xScale,
+		X: x * xScale,
 		Y: y * yScale,
 	}
 }
@@ -525,8 +538,8 @@ func curveTag(tag byte) byte {
 
 func midpoint(a, b api.Vector) api.Vector {
 	return api.Vector{
-		X: (a.X + b.X) / 2,
-		Y: (a.Y + b.Y) / 2,
+		X: int32((int64(a.X) + int64(b.X)) / 2),
+		Y: int32((int64(a.Y) + int64(b.Y)) / 2),
 	}
 }
 
@@ -560,7 +573,7 @@ func (w *TWorker) renderQuadratic(ctrlX, ctrlY, toX, toY int32) {
 	}
 
 	shift := 16
-	for {
+	for shift > 0 {
 		dx >>= 2
 		shift--
 		if dx <= onePixel/4 {
@@ -752,17 +765,17 @@ func (w *TWorker) renderScanline(ey int, x1, y1, x2, y2 int32) {
 	fx2 := int32(int(x2) & (onePixel - 1))
 
 	if ex1 != ex2 {
-		dx := int64(x2 - x1)
-		dy := y2 - y1
+		dx := int64(x2) - int64(x1)
+		dy := int64(y2) - int64(y1)
 
 		var p int64
 		var first int32
 		incr := 1
 		if dx > 0 {
-			p = int64(onePixel-fx1) * int64(dy)
+			p = int64(onePixel-fx1) * dy
 			first = onePixel
 		} else {
-			p = int64(fx1) * int64(dy)
+			p = int64(fx1) * dy
 			first = 0
 			incr = -1
 			dx = -dx
@@ -775,12 +788,12 @@ func (w *TWorker) renderScanline(ey int, x1, y1, x2, y2 int32) {
 		w.setCell(ex1, ey)
 
 		if ex1 != ex2 {
-			lift, rem := divModFloor(int64(onePixel)*int64(dy), dx)
-			for ex1 != ex2 {
+			lift, rem := divModFloor(int64(onePixel)*dy, dx)
+			for steps := absRasterInt(ex2 - ex1); ex1 != ex2 && steps > 0; steps-- {
 				delta = lift
 				mod += rem
-				if mod >= int32(dx) {
-					mod -= int32(dx)
+				if mod >= dx {
+					mod -= dx
 					delta++
 				}
 
@@ -812,8 +825,8 @@ func (w *TWorker) renderLine(toX, toY int32) {
 	ex2 := int(toX >> pixelBits)
 	fx1 := int32(int(w.x) & (onePixel - 1))
 
-	dx := int64(toX - w.x)
-	dy := int64(toY - w.y)
+	dx := int64(toX) - int64(w.x)
+	dy := int64(toY) - int64(w.y)
 
 	if ex1 == ex2 && ey1 == ey2 {
 		// The final integration below handles a segment that stays in one cell.
@@ -824,26 +837,20 @@ func (w *TWorker) renderLine(toX, toY int32) {
 		return
 	} else if dx == 0 {
 		if dy > 0 {
-			for {
+			for ey1 < ey2 {
 				fy2 := int32(onePixel)
 				w.integrate(fy2-fy1, fx1*2)
 				fy1 = 0
 				ey1++
 				w.setCell(ex1, ey1)
-				if ey1 == ey2 {
-					break
-				}
 			}
 		} else {
-			for {
+			for ey1 > ey2 {
 				fy2 := int32(0)
 				w.integrate(fy2-fy1, fx1*2)
 				fy1 = onePixel
 				ey1--
 				w.setCell(ex1, ey1)
-				if ey1 == ey2 {
-					break
-				}
 			}
 		}
 	} else {
@@ -858,7 +865,7 @@ func (w *TWorker) renderLine(toX, toY int32) {
 		if ey1 != ey2 {
 			dyReciprocal = 0xFFFFFFFF / dy
 		}
-		for ex1 != ex2 || ey1 != ey2 {
+		for steps := absRasterInt(ex2-ex1) + absRasterInt(ey2-ey1); (ex1 != ex2 || ey1 != ey2) && steps > 0; steps-- {
 			prodMinusDx := prod - dxPixel
 			switch {
 			case prodMinusDx > 0 && prod <= 0:
@@ -910,14 +917,21 @@ func (w *TWorker) integrate(delta, scale int32) {
 	w.Area += int(delta) * int(scale)
 }
 
-func divModFloor(dividend, divisor int64) (int32, int32) {
+func divModFloor(dividend, divisor int64) (int32, int64) {
 	quotient := dividend / divisor
 	remainder := dividend % divisor
 	if remainder < 0 {
 		quotient--
 		remainder += divisor
 	}
-	return int32(quotient), int32(remainder)
+	return int32(quotient), remainder
+}
+
+func absRasterInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 func udiv(dividend, divisor int64) int32 {

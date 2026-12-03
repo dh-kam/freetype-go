@@ -9,6 +9,12 @@ import (
 	"github.com/dh-kam/freetype-go/core"
 )
 
+const (
+	maxBitmapFontGlyphDim   = 4096
+	maxBitmapFontGlyphBytes = 4 << 20
+	maxBitmapFontTotalBytes = 32 << 20
+)
+
 type FNTHeader struct {
 	Version         uint16
 	Size            uint32
@@ -80,8 +86,12 @@ func ParseFNT(r io.ReadSeeker) (*FNT, error) {
 		if header.Version == 0x200 {
 			var w uint16
 			var off uint16
-			binary.Read(r, binary.LittleEndian, &w)
-			binary.Read(r, binary.LittleEndian, &off)
+			if err := binary.Read(r, binary.LittleEndian, &w); err != nil {
+				return nil, err
+			}
+			if err := binary.Read(r, binary.LittleEndian, &off); err != nil {
+				return nil, err
+			}
 			fnt.Chars[i] = FNTCharEntry{Width: w, Offset: uint32(off)}
 		} else {
 			if err := binary.Read(r, binary.LittleEndian, &fnt.Chars[i]); err != nil {
@@ -102,8 +112,11 @@ func (f *FNT) GetBitmap(charIndex int) (api.Bitmap, error) {
 	width := int(entry.Width)
 	height := int(f.Header.PixHeight)
 
-	if width == 0 || height == 0 {
+	if width <= 0 || height <= 0 {
 		return nil, fmt.Errorf("empty glyph")
+	}
+	if width > maxBitmapFontGlyphDim || height > maxBitmapFontGlyphDim || uint64(width)*uint64(height) > maxBitmapFontGlyphBytes {
+		return nil, fmt.Errorf("FNT glyph bitmap dimensions %dx%d exceed limits", width, height)
 	}
 
 	// Calculate pitch. Windows FNT bitmaps are stored column-major?

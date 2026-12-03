@@ -79,6 +79,7 @@ func newDefaultEngine(cfg api.Config) (Engine, error) {
 		}
 		c2d := raster.NewCanvas2DRendererWithServices(nil, hinter)
 		c2d.SetSubpixelPositioning(norm.Hinting.SubpixelPositioning)
+		c2d.SetHintingEnabled(norm.Hinting.Mode != api.HintingNone)
 		if norm.Raster.Gamma.Enabled {
 			lut := raster.BuildSkiaMaskGammaLUT(
 				norm.Raster.Gamma.ForegroundLuma,
@@ -97,7 +98,9 @@ func newDefaultEngine(cfg api.Config) (Engine, error) {
 		case api.HintingAuto:
 			hinter = autofit.NewAutoHinter(sys)
 		}
-		renderer = raster.NewFreeTypeRendererWithServices(rast, hinter)
+		ft := raster.NewFreeTypeRendererWithServices(rast, hinter)
+		ft.SetHintingEnabled(norm.Hinting.Mode != api.HintingNone)
+		renderer = ft
 	}
 
 	if hinter != nil {
@@ -185,7 +188,30 @@ func (e *defaultEngine) LoadFaceIndex(stream api.Stream, faceIndex int) (api.Fac
 		}
 	}
 
+	if e.cfg.Hinting.Mode == api.HintingNone {
+		face = &unhintedFace{Face: face}
+	}
+
 	return face, nil
+}
+
+// unhintedFace wraps an api.Face when api.HintingNone is configured so every
+// LoadGlyph call sets api.LoadNoHinting, bypassing native bytecode hinting as
+// well as renderer-level auto-hinting.
+type unhintedFace struct {
+	api.Face
+}
+
+func (f *unhintedFace) LoadGlyph(glyphIndex int, loadFlags int) (api.GlyphSlot, error) {
+	return f.Face.LoadGlyph(glyphIndex, loadFlags|api.LoadNoHinting)
+}
+
+func (f *unhintedFace) GetGlyphName(glyphIndex int) (string, bool) {
+	return api.GetGlyphName(f.Face, glyphIndex)
+}
+
+func (f *unhintedFace) Unwrap() api.Face {
+	return f.Face
 }
 
 func (e *defaultEngine) LoadFaceFromBytes(data []byte) (api.Face, error) {

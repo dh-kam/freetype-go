@@ -3,8 +3,105 @@ package layout
 import (
 	"encoding/binary"
 	"fmt"
+	"sort"
+	"sync"
+
 	"github.com/dh-kam/freetype-go/api"
 )
+
+const maxGPOSNestingDepth = maxLayoutNestingDepth
+
+type gposCache struct {
+	single       map[int]parsedSinglePosSubtable
+	pair         map[int]parsedPairPosSubtable
+	cursive      map[int]parsedCursivePosSubtable
+	markBase     map[int]parsedMarkBaseSubtable
+	markLig      map[int]parsedMarkLigSubtable
+	markMark     map[int]parsedMarkMarkSubtable
+	context      map[int]parsedContextSubtable
+	chainContext map[int]parsedContextSubtable
+}
+
+type gposSession struct {
+	attachParent []int
+	opsLeft      int
+}
+
+func newGPOSSession(glyphCount int) *gposSession {
+	parents := make([]int, glyphCount)
+	for i := range parents {
+		parents[i] = -1
+	}
+	return &gposSession{
+		attachParent: parents,
+		opsLeft:      layoutOpBudget(glyphCount),
+	}
+}
+
+func (s *gposSession) consumeOp() bool {
+	if s == nil {
+		return true
+	}
+	if s.opsLeft <= 0 {
+		return false
+	}
+	s.opsLeft--
+	return true
+}
+
+func finishAttachments(positions []GlyphPosition, attachParent []int) {
+	n := len(positions)
+	if n == 0 || len(attachParent) < n {
+		return
+	}
+	hasAny := false
+	for i := 0; i < n; i++ {
+		if attachParent[i] >= 0 {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return
+	}
+	resolved := make([]bool, n)
+	visiting := make([]bool, n)
+	for i := 0; i < n; i++ {
+		resolveAttachmentOffset(i, positions, attachParent, resolved, visiting)
+	}
+}
+
+func resolveAttachmentOffset(i int, positions []GlyphPosition, parent []int, resolved, visiting []bool) {
+	if resolved[i] {
+		return
+	}
+	p := parent[i]
+	if p < 0 || p >= len(positions) || p == i {
+		resolved[i] = true
+		return
+	}
+	if visiting[i] {
+		return
+	}
+	visiting[i] = true
+	resolveAttachmentOffset(p, positions, parent, resolved, visiting)
+	visiting[i] = false
+
+	positions[i].XPlacement += positions[p].XPlacement
+	positions[i].YPlacement += positions[p].YPlacement
+	if p < i {
+		for k := p; k < i; k++ {
+			positions[i].XPlacement -= positions[k].XAdvance
+			positions[i].YPlacement -= positions[k].YAdvance
+		}
+	} else {
+		for k := i; k < p; k++ {
+			positions[i].XPlacement += positions[k].XAdvance
+			positions[i].YPlacement += positions[k].YAdvance
+		}
+	}
+	resolved[i] = true
+}
 
 // GPOS represents the Glyph Positioning table.
 type GPOS struct {
@@ -15,6 +112,9 @@ type GPOS struct {
 	LookupList   *LookupList
 	GDEF         *GDEF
 	Data         []byte
+
+	cacheMu sync.RWMutex
+	cache   *gposCache
 }
 
 // ParseGPOS parses the GPOS table.
@@ -50,6 +150,22 @@ func ParseGPOS(data []byte) (*GPOS, error) {
 	}
 
 	return gpos, nil
+}
+
+func (g *GPOS) ensureCacheLocked() *gposCache {
+	if g.cache == nil {
+		g.cache = &gposCache{
+			single:       make(map[int]parsedSinglePosSubtable),
+			pair:         make(map[int]parsedPairPosSubtable),
+			cursive:      make(map[int]parsedCursivePosSubtable),
+			markBase:     make(map[int]parsedMarkBaseSubtable),
+			markLig:      make(map[int]parsedMarkLigSubtable),
+			markMark:     make(map[int]parsedMarkMarkSubtable),
+			context:      make(map[int]parsedContextSubtable),
+			chainContext: make(map[int]parsedContextSubtable),
+		}
+	}
+	return g.cache
 }
 
 // GlyphPosition holds separate placement offsets and advance deltas for a positioned glyph.
@@ -92,19 +208,35 @@ func (g *GPOS) Position(glyphs []int) []api.Vector {
 }
 
 func (g *GPOS) PositionDetailed(glyphs []int) []GlyphPosition {
-	if g.LookupList == nil {
-		return make([]GlyphPosition, len(glyphs))
+	positions := make([]GlyphPosition, len(glyphs))
+	g.PositionDetailedInto(glyphs, positions)
+	return positions
+}
+
+// PositionDetailedInto applies GPOS positioning directly into pre-populated positions
+// (for example, initialized with base glyph advances from hmtx so mark attachments
+// subtract the cumulative advance between each mark and its base).
+func (g *GPOS) PositionDetailedInto(glyphs []int, positions []GlyphPosition) {
+	if g.LookupList == nil || len(glyphs) == 0 {
+		return
+	}
+	if len(positions) < len(glyphs) {
+		glyphs = glyphs[:len(positions)]
 	}
 	// If we have features, apply them. Otherwise apply all lookups for simple cases.
 	if g.FeatureList != nil && len(g.FeatureList.Features) > 0 {
-		return g.PositionFeaturesDetailed(glyphs, defaultFeatureIndices(g.ScriptList, g.FeatureList, g.Data))
+		g.PositionFeaturesDetailedInto(glyphs, defaultFeatureIndices(g.ScriptList, g.FeatureList, g.Data), positions)
+		return
 	}
 
-	positions := make([]GlyphPosition, len(glyphs))
+	session := newGPOSSession(len(glyphs))
 	for _, lookup := range g.LookupList.Lookups {
-		g.applyLookupDetailed(lookup, glyphs, positions)
+		if !session.consumeOp() {
+			break
+		}
+		g.applyLookupSession(lookup, glyphs, positions, session)
 	}
-	return positions
+	finishAttachments(positions, session.attachParent)
 }
 
 // PositionDefaultDetailed applies only the standard OpenType default-on horizontal GPOS features
@@ -113,16 +245,28 @@ func (g *GPOS) PositionDefaultDetailed(glyphs []int) []GlyphPosition {
 	return g.PositionDefaultDetailedForScript(glyphs, 0)
 }
 
+// PositionDefaultDetailedInto applies default-on horizontal GPOS features into pre-populated positions.
+func (g *GPOS) PositionDefaultDetailedInto(glyphs []int, positions []GlyphPosition) {
+	g.PositionDefaultDetailedForScriptInto(glyphs, 0, positions)
+}
+
 // PositionDefaultDetailedForScript applies default-on horizontal GPOS features selected
 // for scriptTag (falling back to DFLT/dflt when scriptTag is absent or 0).
 func (g *GPOS) PositionDefaultDetailedForScript(glyphs []int, scriptTag uint32) []GlyphPosition {
-	if g.LookupList == nil {
-		return make([]GlyphPosition, len(glyphs))
+	positions := make([]GlyphPosition, len(glyphs))
+	g.PositionDefaultDetailedForScriptInto(glyphs, scriptTag, positions)
+	return positions
+}
+
+// PositionDefaultDetailedForScriptInto applies default-on horizontal GPOS features selected
+// for scriptTag into pre-populated positions (e.g. initialized with hmtx advances).
+func (g *GPOS) PositionDefaultDetailedForScriptInto(glyphs []int, scriptTag uint32, positions []GlyphPosition) {
+	if g.LookupList == nil || len(glyphs) == 0 {
+		return
 	}
 	if g.FeatureList != nil && len(g.FeatureList.Features) > 0 {
-		return g.PositionFeaturesDetailed(glyphs, defaultShapingFeatureIndicesForScript(g.ScriptList, g.FeatureList, g.Data, scriptTag, isDefaultGPOSFeatureTag))
+		g.PositionFeaturesDetailedInto(glyphs, defaultShapingFeatureIndicesForScript(g.ScriptList, g.FeatureList, g.Data, scriptTag, isDefaultGPOSFeatureTag), positions)
 	}
-	return make([]GlyphPosition, len(glyphs))
 }
 
 // HasKernFeatureForScript reports whether the GPOS table activates a non-empty
@@ -153,25 +297,41 @@ func (g *GPOS) PositionFeatures(glyphs []int, featureIndices []int) []api.Vector
 
 func (g *GPOS) PositionFeaturesDetailed(glyphs []int, featureIndices []int) []GlyphPosition {
 	positions := make([]GlyphPosition, len(glyphs))
-	if g.LookupList == nil || g.FeatureList == nil {
-		return positions
+	g.PositionFeaturesDetailedInto(glyphs, featureIndices, positions)
+	return positions
+}
+
+// PositionFeaturesDetailedInto applies the selected GPOS features in ascending LookupList
+// order directly into positions, resolving all mark attachment chains against cumulative
+// advances at the end of positioning.
+func (g *GPOS) PositionFeaturesDetailedInto(glyphs []int, featureIndices []int, positions []GlyphPosition) {
+	if g.LookupList == nil || g.FeatureList == nil || len(glyphs) == 0 {
+		return
+	}
+	if len(positions) < len(glyphs) {
+		glyphs = glyphs[:len(positions)]
 	}
 
-	activeLookups := make(map[int]bool)
+	activeLookups := make([]bool, len(g.LookupList.Lookups))
 	for _, fIdx := range featureIndices {
 		lIndices := g.FeatureList.GetFeatureLookups(g.Data, fIdx)
 		for _, lIdx := range lIndices {
-			activeLookups[int(lIdx)] = true
+			if int(lIdx) < len(activeLookups) {
+				activeLookups[int(lIdx)] = true
+			}
 		}
 	}
 
+	session := newGPOSSession(len(glyphs))
 	for i, lookup := range g.LookupList.Lookups {
 		if activeLookups[i] {
-			g.applyLookupDetailed(lookup, glyphs, positions)
+			if !session.consumeOp() {
+				break
+			}
+			g.applyLookupSession(lookup, glyphs, positions, session)
 		}
 	}
-
-	return positions
+	finishAttachments(positions, session.attachParent)
 }
 
 func (g *GPOS) applyLookup(lookup *LookupTable, glyphs []int, adjustments []api.Vector) {
@@ -181,26 +341,115 @@ func (g *GPOS) applyLookup(lookup *LookupTable, glyphs []int, adjustments []api.
 }
 
 func (g *GPOS) applyLookupDetailed(lookup *LookupTable, glyphs []int, positions []GlyphPosition) {
-	if lookup == nil {
+	if lookup == nil || len(glyphs) == 0 {
 		return
 	}
+	if len(positions) < len(glyphs) {
+		glyphs = glyphs[:len(positions)]
+	}
+	session := newGPOSSession(len(glyphs))
+	g.applyLookupSession(lookup, glyphs, positions, session)
+	finishAttachments(positions, session.attachParent)
+}
+
+func (g *GPOS) applyLookupSession(lookup *LookupTable, glyphs []int, positions []GlyphPosition, session *gposSession) {
+	if lookup == nil || len(glyphs) == 0 || !session.consumeOp() {
+		return
+	}
+	if lookup.Type == 9 {
+		resolved, ok := resolveExtensionLookup(g.Data, lookup, 9)
+		if !ok {
+			return
+		}
+		lookup = resolved
+	}
+
 	switch lookup.Type {
 	case 1: // Single Adjustment
-		g.applySinglePosDetailed(lookup, glyphs, positions)
+		g.applySinglePosSession(lookup, glyphs, positions, session)
 	case 2: // Pair Adjustment
-		g.applyPairAdjDetailed(lookup, glyphs, positions)
+		g.applyPairAdjSession(lookup, glyphs, positions, session)
 	case 3: // Cursive Attachment
-		g.applyCursivePosDetailed(lookup, glyphs, positions)
+		g.applyCursivePosSession(lookup, glyphs, positions, session)
 	case 4: // Mark-to-Base
-		g.applyMarkToBasePosDetailed(lookup, glyphs, positions)
+		g.applyMarkToBasePosSession(lookup, glyphs, positions, session)
 	case 5: // Mark-to-Ligature
-		g.applyMarkToLigaturePosDetailed(lookup, glyphs, positions)
+		g.applyMarkToLigaturePosSession(lookup, glyphs, positions, session)
 	case 6: // Mark-to-Mark
-		g.applyMarkToMarkPosDetailed(lookup, glyphs, positions)
-	case 9: // Extension Positioning
-		g.applyExtensionPosDetailed(lookup, glyphs, positions)
+		g.applyMarkToMarkPosSession(lookup, glyphs, positions, session)
+	case 7: // Context Positioning
+		g.applyContextPosSession(lookup, glyphs, positions, session)
+	case 8: // Chaining Context Positioning
+		g.applyChainingContextPosSession(lookup, glyphs, positions, session)
 	default:
 		// Unsupported
+	}
+}
+
+// --- Type 3: Cursive Attachment Positioning ---
+
+type parsedCursivePosSubtable struct {
+	valid          bool
+	off            int
+	coverage       CoverageTable
+	entryExitCount uint16
+}
+
+func (g *GPOS) getCursivePosSubtables(lookup *LookupTable) []parsedCursivePosSubtable {
+	offsets := lookup.getSubtableOffsets()
+	subtables := make([]parsedCursivePosSubtable, 0, len(offsets))
+	for _, off := range offsets {
+		g.cacheMu.RLock()
+		var cached parsedCursivePosSubtable
+		var found bool
+		if g.cache != nil {
+			cached, found = g.cache.cursive[off]
+		}
+		g.cacheMu.RUnlock()
+
+		if found {
+			if cached.valid {
+				subtables = append(subtables, cached)
+			}
+			continue
+		}
+
+		parsed := g.parseCursivePosSubtableAt(off)
+		g.cacheMu.Lock()
+		g.ensureCacheLocked().cursive[off] = parsed
+		g.cacheMu.Unlock()
+		if parsed.valid {
+			subtables = append(subtables, parsed)
+		}
+	}
+	return subtables
+}
+
+func (g *GPOS) parseCursivePosSubtableAt(off int) parsedCursivePosSubtable {
+	if !hasBytesAt(g.Data, off, 6) {
+		return parsedCursivePosSubtable{}
+	}
+	d := g.Data[off:]
+	if binary.BigEndian.Uint16(d[0:2]) != 1 {
+		return parsedCursivePosSubtable{}
+	}
+	coverageOffset, ok := resolveOffset(off, binary.BigEndian.Uint16(d[2:4]))
+	if !ok {
+		return parsedCursivePosSubtable{}
+	}
+	coverage, err := parseCoverage(g.Data, coverageOffset)
+	if err != nil {
+		return parsedCursivePosSubtable{}
+	}
+	entryExitCount := binary.BigEndian.Uint16(d[4:6])
+	if !hasBytesAt(g.Data, off, 6+int(entryExitCount)*4) {
+		return parsedCursivePosSubtable{}
+	}
+	return parsedCursivePosSubtable{
+		valid:          true,
+		off:            off,
+		coverage:       coverage,
+		entryExitCount: entryExitCount,
 	}
 }
 
@@ -211,57 +460,51 @@ func (g *GPOS) applyCursivePos(lookup *LookupTable, glyphs []int, adjustments []
 }
 
 func (g *GPOS) applyCursivePosDetailed(lookup *LookupTable, glyphs []int, positions []GlyphPosition) {
-	for _, off := range lookup.getSubtableOffsets() {
-		if !hasBytesAt(g.Data, off, 6) {
-			continue
-		}
-		d := g.Data[off:]
-		format := binary.BigEndian.Uint16(d[0:2])
-		if format != 1 {
-			continue
-		}
+	session := newGPOSSession(len(glyphs))
+	g.applyCursivePosSession(lookup, glyphs, positions, session)
+}
 
-		coverageOffset, ok := resolveOffset(off, binary.BigEndian.Uint16(d[2:4]))
-		if !ok {
-			continue
-		}
-		coverage, err := parseCoverage(g.Data, coverageOffset)
-		if err != nil {
-			continue
-		}
-
-		entryExitCount := binary.BigEndian.Uint16(d[4:6])
-		if !hasBytesAt(g.Data, off, 6+int(entryExitCount)*4) {
-			continue
-		}
-
-		for i := 0; i < len(glyphs); i++ {
-			if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[i]) {
-				continue
-			}
-			prevGlyphIndex := prevLookupGlyphIndex(g.GDEF, lookup, glyphs, i-1)
-			if prevGlyphIndex < 0 {
-				continue
-			}
-			prevIndex := coverage.GetIndex(glyphs[prevGlyphIndex])
-			currIndex := coverage.GetIndex(glyphs[i])
-			if prevIndex < 0 || prevIndex >= int(entryExitCount) || currIndex < 0 || currIndex >= int(entryExitCount) {
-				continue
-			}
-
-			_, exitAnchor, ok := g.readEntryExitRecord(off, prevIndex)
-			if !ok || exitAnchor == nil {
-				continue
-			}
-			entryAnchor, _, ok := g.readEntryExitRecord(off, currIndex)
-			if !ok || entryAnchor == nil {
-				continue
-			}
-
-			positions[i].XPlacement += positions[prevGlyphIndex].XPlacement + int32(exitAnchor.X-entryAnchor.X)
-			positions[i].YPlacement += positions[prevGlyphIndex].YPlacement + int32(exitAnchor.Y-entryAnchor.Y)
-		}
+func (g *GPOS) applyCursivePosSession(lookup *LookupTable, glyphs []int, positions []GlyphPosition, session *gposSession) {
+	subtables := g.getCursivePosSubtables(lookup)
+	if len(subtables) == 0 {
+		return
 	}
+	for i := 0; i < len(glyphs); i++ {
+		if !session.consumeOp() {
+			break
+		}
+		if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[i]) {
+			continue
+		}
+		g.applyCursivePosAt(lookup, subtables, glyphs, positions, i)
+	}
+}
+
+func (g *GPOS) applyCursivePosAt(lookup *LookupTable, subtables []parsedCursivePosSubtable, glyphs []int, positions []GlyphPosition, i int) bool {
+	prevGlyphIndex := prevLookupGlyphIndex(g.GDEF, lookup, glyphs, i-1)
+	if prevGlyphIndex < 0 {
+		return false
+	}
+	for si := range subtables {
+		st := &subtables[si]
+		prevIndex := st.coverage.GetIndex(glyphs[prevGlyphIndex])
+		currIndex := st.coverage.GetIndex(glyphs[i])
+		if prevIndex < 0 || prevIndex >= int(st.entryExitCount) || currIndex < 0 || currIndex >= int(st.entryExitCount) {
+			continue
+		}
+		_, exitAnchor, ok := g.readEntryExitRecord(st.off, prevIndex)
+		if !ok || exitAnchor == nil {
+			continue
+		}
+		entryAnchor, _, ok := g.readEntryExitRecord(st.off, currIndex)
+		if !ok || entryAnchor == nil {
+			continue
+		}
+		positions[i].XPlacement += positions[prevGlyphIndex].XPlacement + int32(exitAnchor.X-entryAnchor.X)
+		positions[i].YPlacement += positions[prevGlyphIndex].YPlacement + int32(exitAnchor.Y-entryAnchor.Y)
+		return true
+	}
+	return false
 }
 
 func (g *GPOS) readEntryExitRecord(cursiveOffset int, coverageIndex int) (*anchor, *anchor, bool) {
@@ -295,6 +538,8 @@ func (g *GPOS) readEntryExitRecord(cursiveOffset int, coverageIndex int) (*ancho
 	return entryAnchor, exitAnchor, true
 }
 
+// --- Type 1: Single Adjustment Positioning ---
+
 func (g *GPOS) applySinglePos(lookup *LookupTable, glyphs []int, adjustments []api.Vector) {
 	positions := adjustmentsToGlyphPositions(adjustments)
 	g.applySinglePosDetailed(lookup, glyphs, positions)
@@ -302,6 +547,7 @@ func (g *GPOS) applySinglePos(lookup *LookupTable, glyphs []int, adjustments []a
 }
 
 type parsedSinglePosSubtable struct {
+	valid       bool
 	format      uint16
 	coverage    CoverageTable
 	valueFormat uint16
@@ -311,91 +557,217 @@ type parsedSinglePosSubtable struct {
 	valuesStart int
 }
 
-func (g *GPOS) parseSinglePosSubtables(lookup *LookupTable) []parsedSinglePosSubtable {
+func (g *GPOS) getSinglePosSubtables(lookup *LookupTable) []parsedSinglePosSubtable {
 	offsets := lookup.getSubtableOffsets()
 	subtables := make([]parsedSinglePosSubtable, 0, len(offsets))
 	for _, off := range offsets {
-		if !hasBytesAt(g.Data, off, 6) {
-			continue
+		g.cacheMu.RLock()
+		var cached parsedSinglePosSubtable
+		var found bool
+		if g.cache != nil {
+			cached, found = g.cache.single[off]
 		}
-		d := g.Data[off:]
-		format := binary.BigEndian.Uint16(d[0:2])
-		coverageOff := binary.BigEndian.Uint16(d[2:4])
-		if coverageOff == 0 {
-			continue
-		}
-		coverageOffset, ok := resolveOffset(off, coverageOff)
-		if !ok {
-			continue
-		}
-		coverage, err := parseCoverage(g.Data, coverageOffset)
-		if err != nil {
-			continue
-		}
-		valueFormat := binary.BigEndian.Uint16(d[4:6])
-		valueSize := ValueRecordSize(valueFormat)
+		g.cacheMu.RUnlock()
 
-		if format == 1 {
-			if !hasBytesAt(g.Data, off, 6+valueSize) {
-				continue
+		if found {
+			if cached.valid {
+				subtables = append(subtables, cached)
 			}
-			vr, _ := ParseValueRecord(d[6:6+valueSize], valueFormat)
-			subtables = append(subtables, parsedSinglePosSubtable{
-				format:      1,
-				coverage:    coverage,
-				valueFormat: valueFormat,
-				valueSize:   valueSize,
-				value1:      vr,
-			})
-		} else if format == 2 {
-			if !hasBytesAt(g.Data, off, 8) {
-				continue
-			}
-			count := binary.BigEndian.Uint16(d[6:8])
-			valuesStart := off + 8
-			if !hasBytesAt(g.Data, valuesStart, int(count)*valueSize) {
-				continue
-			}
-			subtables = append(subtables, parsedSinglePosSubtable{
-				format:      2,
-				coverage:    coverage,
-				valueFormat: valueFormat,
-				valueSize:   valueSize,
-				valueCount:  count,
-				valuesStart: valuesStart,
-			})
+			continue
+		}
+
+		parsed := g.parseSinglePosSubtableAt(off)
+		g.cacheMu.Lock()
+		g.ensureCacheLocked().single[off] = parsed
+		g.cacheMu.Unlock()
+		if parsed.valid {
+			subtables = append(subtables, parsed)
 		}
 	}
 	return subtables
 }
 
+func (g *GPOS) parseSinglePosSubtableAt(off int) parsedSinglePosSubtable {
+	if !hasBytesAt(g.Data, off, 6) {
+		return parsedSinglePosSubtable{}
+	}
+	d := g.Data[off:]
+	format := binary.BigEndian.Uint16(d[0:2])
+	coverageOff := binary.BigEndian.Uint16(d[2:4])
+	if coverageOff == 0 {
+		return parsedSinglePosSubtable{}
+	}
+	coverageOffset, ok := resolveOffset(off, coverageOff)
+	if !ok {
+		return parsedSinglePosSubtable{}
+	}
+	coverage, err := parseCoverage(g.Data, coverageOffset)
+	if err != nil {
+		return parsedSinglePosSubtable{}
+	}
+	valueFormat := binary.BigEndian.Uint16(d[4:6])
+	valueSize := ValueRecordSize(valueFormat)
+
+	if format == 1 {
+		if !hasBytesAt(g.Data, off, 6+valueSize) {
+			return parsedSinglePosSubtable{}
+		}
+		vr, _ := ParseValueRecord(d[6:6+valueSize], valueFormat)
+		return parsedSinglePosSubtable{
+			valid:       true,
+			format:      1,
+			coverage:    coverage,
+			valueFormat: valueFormat,
+			valueSize:   valueSize,
+			value1:      vr,
+		}
+	} else if format == 2 {
+		if !hasBytesAt(g.Data, off, 8) {
+			return parsedSinglePosSubtable{}
+		}
+		count := binary.BigEndian.Uint16(d[6:8])
+		valuesStart := off + 8
+		if !hasBytesAt(g.Data, valuesStart, int(count)*valueSize) {
+			return parsedSinglePosSubtable{}
+		}
+		return parsedSinglePosSubtable{
+			valid:       true,
+			format:      2,
+			coverage:    coverage,
+			valueFormat: valueFormat,
+			valueSize:   valueSize,
+			valueCount:  count,
+			valuesStart: valuesStart,
+		}
+	}
+	return parsedSinglePosSubtable{}
+}
+
 func (g *GPOS) applySinglePosDetailed(lookup *LookupTable, glyphs []int, positions []GlyphPosition) {
-	subtables := g.parseSinglePosSubtables(lookup)
+	session := newGPOSSession(len(glyphs))
+	g.applySinglePosSession(lookup, glyphs, positions, session)
+}
+
+func (g *GPOS) applySinglePosSession(lookup *LookupTable, glyphs []int, positions []GlyphPosition, session *gposSession) {
+	subtables := g.getSinglePosSubtables(lookup)
 	if len(subtables) == 0 {
 		return
 	}
 
 	for i, gid := range glyphs {
+		if !session.consumeOp() {
+			break
+		}
 		if lookupIgnoresGlyph(g.GDEF, lookup, gid) {
 			continue
 		}
-		for si := range subtables {
-			st := &subtables[si]
-			idx := st.coverage.GetIndex(gid)
-			if idx < 0 {
-				continue
-			}
-			if st.format == 1 {
-				applyValueRecordDetailed(positions, i, st.value1)
-				break
-			}
-			if idx < int(st.valueCount) {
-				valueOff := st.valuesStart + idx*st.valueSize
-				vr, _ := ParseValueRecord(g.Data[valueOff:valueOff+st.valueSize], st.valueFormat)
-				applyValueRecordDetailed(positions, i, vr)
-				break
-			}
+		g.applySinglePosSubtablesAt(subtables, gid, positions, i)
+	}
+}
+
+func (g *GPOS) applySinglePosSubtablesAt(subtables []parsedSinglePosSubtable, gid int, positions []GlyphPosition, index int) bool {
+	for si := range subtables {
+		st := &subtables[si]
+		idx := st.coverage.GetIndex(gid)
+		if idx < 0 {
+			continue
 		}
+		if st.format == 1 {
+			applyValueRecordDetailed(positions, index, st.value1)
+			return true
+		}
+		if idx < int(st.valueCount) {
+			valueOff := st.valuesStart + idx*st.valueSize
+			vr, _ := ParseValueRecord(g.Data[valueOff:valueOff+st.valueSize], st.valueFormat)
+			applyValueRecordDetailed(positions, index, vr)
+			return true
+		}
+	}
+	return false
+}
+
+// --- Type 4: Mark-to-Base Attachment Positioning ---
+
+type parsedMarkBaseSubtable struct {
+	valid           bool
+	markCoverage    CoverageTable
+	baseCoverage    CoverageTable
+	markClassCount  uint16
+	markArrayOffset int
+	baseArrayOffset int
+}
+
+func (g *GPOS) getMarkBaseSubtables(lookup *LookupTable) []parsedMarkBaseSubtable {
+	offsets := lookup.getSubtableOffsets()
+	subtables := make([]parsedMarkBaseSubtable, 0, len(offsets))
+	for _, off := range offsets {
+		g.cacheMu.RLock()
+		var cached parsedMarkBaseSubtable
+		var found bool
+		if g.cache != nil {
+			cached, found = g.cache.markBase[off]
+		}
+		g.cacheMu.RUnlock()
+
+		if found {
+			if cached.valid {
+				subtables = append(subtables, cached)
+			}
+			continue
+		}
+
+		parsed := g.parseMarkBaseSubtableAt(off)
+		g.cacheMu.Lock()
+		g.ensureCacheLocked().markBase[off] = parsed
+		g.cacheMu.Unlock()
+		if parsed.valid {
+			subtables = append(subtables, parsed)
+		}
+	}
+	return subtables
+}
+
+func (g *GPOS) parseMarkBaseSubtableAt(off int) parsedMarkBaseSubtable {
+	if !hasBytesAt(g.Data, off, 12) {
+		return parsedMarkBaseSubtable{}
+	}
+	d := g.Data[off:]
+	if binary.BigEndian.Uint16(d[0:2]) != 1 {
+		return parsedMarkBaseSubtable{}
+	}
+	markCoverageOff := binary.BigEndian.Uint16(d[2:4])
+	baseCoverageOff := binary.BigEndian.Uint16(d[4:6])
+	markClassCount := binary.BigEndian.Uint16(d[6:8])
+	markArrayOff := binary.BigEndian.Uint16(d[8:10])
+	baseArrayOff := binary.BigEndian.Uint16(d[10:12])
+	if markClassCount == 0 {
+		return parsedMarkBaseSubtable{}
+	}
+
+	markCoverage, ok := parseCoverageAtData(g.Data, off, markCoverageOff)
+	if !ok {
+		return parsedMarkBaseSubtable{}
+	}
+	baseCoverage, ok := parseCoverageAtData(g.Data, off, baseCoverageOff)
+	if !ok {
+		return parsedMarkBaseSubtable{}
+	}
+	markArrayOffset, ok := resolveOffset(off, markArrayOff)
+	if !ok || !hasBytesAt(g.Data, markArrayOffset, 2) {
+		return parsedMarkBaseSubtable{}
+	}
+	baseArrayOffset, ok := resolveOffset(off, baseArrayOff)
+	if !ok || !hasBytesAt(g.Data, baseArrayOffset, 2) {
+		return parsedMarkBaseSubtable{}
+	}
+
+	return parsedMarkBaseSubtable{
+		valid:           true,
+		markCoverage:    markCoverage,
+		baseCoverage:    baseCoverage,
+		markClassCount:  markClassCount,
+		markArrayOffset: markArrayOffset,
+		baseArrayOffset: baseArrayOffset,
 	}
 }
 
@@ -406,129 +778,171 @@ func (g *GPOS) applyMarkToBasePos(lookup *LookupTable, glyphs []int, adjustments
 }
 
 func (g *GPOS) applyMarkToBasePosDetailed(lookup *LookupTable, glyphs []int, positions []GlyphPosition) {
-	for _, off := range lookup.getSubtableOffsets() {
-		if !hasBytesAt(g.Data, off, 12) {
+	session := newGPOSSession(len(glyphs))
+	g.applyMarkToBasePosSession(lookup, glyphs, positions, session)
+	finishAttachments(positions, session.attachParent)
+}
+
+func (g *GPOS) applyMarkToBasePosSession(lookup *LookupTable, glyphs []int, positions []GlyphPosition, session *gposSession) {
+	subtables := g.getMarkBaseSubtables(lookup)
+	if len(subtables) == 0 {
+		return
+	}
+	for i := 1; i < len(glyphs); i++ {
+		if !session.consumeOp() {
+			break
+		}
+		if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[i]) {
 			continue
 		}
-		d := g.Data[off:]
-		format := binary.BigEndian.Uint16(d[0:2])
-		if format != 1 {
+		g.applyMarkToBaseAt(lookup, subtables, glyphs, positions, i, session)
+	}
+}
+
+func (g *GPOS) findMarkBaseIndex(st *parsedMarkBaseSubtable, glyphs []int, markGlyphIndex int) (int, int) {
+	for j := markGlyphIndex - 1; j >= 0; j-- {
+		gid := glyphs[j]
+		if g.GDEF != nil && g.GDEF.GlyphClassDef != nil {
+			if g.GDEF.glyphClass(gid) == gdefGlyphClassMark {
+				continue
+			}
+			// Stop at the first non-mark glyph; never skip across an unmatched base
+			// to attach to an earlier unrelated base glyph.
+			baseCovIdx := st.baseCoverage.GetIndex(gid)
+			if baseCovIdx < 0 {
+				return -1, -1
+			}
+			return j, baseCovIdx
+		}
+		// Without GDEF, skip intervening marks covered by this subtable's markCoverage,
+		// and stop immediately at the first non-mark glyph.
+		if st.markCoverage.GetIndex(gid) >= 0 {
 			continue
 		}
-		markCoverageOff := binary.BigEndian.Uint16(d[2:4])
-		baseCoverageOff := binary.BigEndian.Uint16(d[4:6])
-		markClassCount := binary.BigEndian.Uint16(d[6:8])
-		markArrayOff := binary.BigEndian.Uint16(d[8:10])
-		baseArrayOff := binary.BigEndian.Uint16(d[10:12])
-		if markClassCount == 0 {
+		baseCovIdx := st.baseCoverage.GetIndex(gid)
+		if baseCovIdx < 0 {
+			return -1, -1
+		}
+		return j, baseCovIdx
+	}
+	return -1, -1
+}
+
+func (g *GPOS) applyMarkToBaseAt(lookup *LookupTable, subtables []parsedMarkBaseSubtable, glyphs []int, positions []GlyphPosition, i int, session *gposSession) bool {
+	markGid := glyphs[i]
+	for si := range subtables {
+		st := &subtables[si]
+		markIdx := st.markCoverage.GetIndex(markGid)
+		if markIdx < 0 {
 			continue
 		}
 
-		markCoverageOffset, ok := resolveOffset(off, markCoverageOff)
+		baseIdxInGlyphs, baseIdx := g.findMarkBaseIndex(st, glyphs, i)
+		if baseIdxInGlyphs < 0 {
+			continue
+		}
+
+		class, markAnchor, ok := g.readMarkArrayRecord(st.markArrayOffset, markIdx, st.markClassCount)
 		if !ok {
 			continue
 		}
-		baseCoverageOffset, ok := resolveOffset(off, baseCoverageOff)
+		baseAnchor, ok := g.readBaseArrayAnchor(st.baseArrayOffset, baseIdx, int(class), st.markClassCount)
 		if !ok {
 			continue
 		}
-		markCoverage, err := parseCoverage(g.Data, markCoverageOffset)
-		if err != nil {
+
+		positions[i].XPlacement = int32(baseAnchor.X - markAnchor.X)
+		positions[i].YPlacement = int32(baseAnchor.Y - markAnchor.Y)
+		if session != nil && i < len(session.attachParent) {
+			session.attachParent[i] = baseIdxInGlyphs
+		}
+		return true
+	}
+	return false
+}
+
+// --- Type 5: Mark-to-Ligature Attachment Positioning ---
+
+type parsedMarkLigSubtable struct {
+	valid               bool
+	markCoverage        CoverageTable
+	ligatureCoverage    CoverageTable
+	markClassCount      uint16
+	markArrayOffset     int
+	ligatureArrayOffset int
+}
+
+func (g *GPOS) getMarkLigSubtables(lookup *LookupTable) []parsedMarkLigSubtable {
+	offsets := lookup.getSubtableOffsets()
+	subtables := make([]parsedMarkLigSubtable, 0, len(offsets))
+	for _, off := range offsets {
+		g.cacheMu.RLock()
+		var cached parsedMarkLigSubtable
+		var found bool
+		if g.cache != nil {
+			cached, found = g.cache.markLig[off]
+		}
+		g.cacheMu.RUnlock()
+
+		if found {
+			if cached.valid {
+				subtables = append(subtables, cached)
+			}
 			continue
 		}
-		baseCoverage, err := parseCoverage(g.Data, baseCoverageOffset)
-		if err != nil {
-			continue
+
+		parsed := g.parseMarkLigSubtableAt(off)
+		g.cacheMu.Lock()
+		g.ensureCacheLocked().markLig[off] = parsed
+		g.cacheMu.Unlock()
+		if parsed.valid {
+			subtables = append(subtables, parsed)
 		}
-		markArrayOffset, ok := resolveOffset(off, markArrayOff)
-		if !ok || !hasBytesAt(g.Data, markArrayOffset, 2) {
-			continue
-		}
-		baseArrayOffset, ok := resolveOffset(off, baseArrayOff)
-		if !ok || !hasBytesAt(g.Data, baseArrayOffset, 2) {
-			continue
-		}
+	}
+	return subtables
+}
 
-		// Iterate through glyphs to find marks
-		for i := 1; i < len(glyphs); i++ {
-			markGid := glyphs[i]
-			if lookupIgnoresGlyph(g.GDEF, lookup, markGid) {
-				continue
-			}
-			markIdx := markCoverage.GetIndex(markGid)
-			if markIdx < 0 {
-				continue
-			}
+func (g *GPOS) parseMarkLigSubtableAt(off int) parsedMarkLigSubtable {
+	if !hasBytesAt(g.Data, off, 12) {
+		return parsedMarkLigSubtable{}
+	}
+	d := g.Data[off:]
+	if binary.BigEndian.Uint16(d[0:2]) != 1 {
+		return parsedMarkLigSubtable{}
+	}
+	markCoverageOff := binary.BigEndian.Uint16(d[2:4])
+	ligatureCoverageOff := binary.BigEndian.Uint16(d[4:6])
+	markClassCount := binary.BigEndian.Uint16(d[6:8])
+	markArrayOff := binary.BigEndian.Uint16(d[8:10])
+	ligatureArrayOff := binary.BigEndian.Uint16(d[10:12])
+	if markClassCount == 0 {
+		return parsedMarkLigSubtable{}
+	}
 
-			// Found a mark, find its preceding base
-			baseIdxInGlyphs := -1
-			for j := i - 1; j >= 0; j-- {
-				if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[j]) {
-					continue
-				}
-				if baseCoverage.GetIndex(glyphs[j]) >= 0 {
-					baseIdxInGlyphs = j
-					break
-				}
-			}
+	markCoverage, ok := parseCoverageAtData(g.Data, off, markCoverageOff)
+	if !ok {
+		return parsedMarkLigSubtable{}
+	}
+	ligatureCoverage, ok := parseCoverageAtData(g.Data, off, ligatureCoverageOff)
+	if !ok {
+		return parsedMarkLigSubtable{}
+	}
+	markArrayOffset, ok := resolveOffset(off, markArrayOff)
+	if !ok || !hasBytesAt(g.Data, markArrayOffset, 2) {
+		return parsedMarkLigSubtable{}
+	}
+	ligatureArrayOffset, ok := resolveOffset(off, ligatureArrayOff)
+	if !ok || !hasBytesAt(g.Data, ligatureArrayOffset, 2) {
+		return parsedMarkLigSubtable{}
+	}
 
-			if baseIdxInGlyphs == -1 {
-				continue
-			}
-
-			baseGid := glyphs[baseIdxInGlyphs]
-			baseIdx := baseCoverage.GetIndex(baseGid)
-
-			// Get mark anchor
-			mad := g.Data[markArrayOffset:]
-			markCount := binary.BigEndian.Uint16(mad[0:2])
-			if markIdx >= int(markCount) {
-				continue
-			}
-
-			mRecOff := markArrayOffset + 2 + markIdx*4
-			if !hasBytesAt(g.Data, mRecOff, 4) {
-				continue
-			}
-			class := binary.BigEndian.Uint16(g.Data[mRecOff : mRecOff+2])
-			if class >= markClassCount {
-				continue
-			}
-			markAnchorOff := binary.BigEndian.Uint16(g.Data[mRecOff+2 : mRecOff+4])
-			if markAnchorOff == 0 {
-				continue
-			}
-			markAnchorOffset, ok := resolveOffset(markArrayOffset, markAnchorOff)
-			if !ok || !hasBytesAt(g.Data, markAnchorOffset, 6) {
-				continue
-			}
-			markAnchor := parseAnchor(g.Data, markAnchorOffset)
-
-			// Get base anchor
-			bad := g.Data[baseArrayOffset:]
-			baseCount := binary.BigEndian.Uint16(bad[0:2])
-			if baseIdx >= int(baseCount) {
-				continue
-			}
-
-			bRecOff := baseArrayOffset + 2 + baseIdx*(int(markClassCount)*2)
-			baseAnchorOffsetEntry := bRecOff + int(class)*2
-			if !hasBytesAt(g.Data, baseAnchorOffsetEntry, 2) {
-				continue
-			}
-			baseAnchorOff := binary.BigEndian.Uint16(g.Data[baseAnchorOffsetEntry : baseAnchorOffsetEntry+2])
-			if baseAnchorOff == 0 {
-				continue
-			}
-			baseAnchorOffset, ok := resolveOffset(baseArrayOffset, baseAnchorOff)
-			if !ok || !hasBytesAt(g.Data, baseAnchorOffset, 6) {
-				continue
-			}
-			baseAnchor := parseAnchor(g.Data, baseAnchorOffset)
-
-			positions[i].XPlacement += int32(baseAnchor.X-markAnchor.X) + positions[baseIdxInGlyphs].XPlacement
-			positions[i].YPlacement += int32(baseAnchor.Y-markAnchor.Y) + positions[baseIdxInGlyphs].YPlacement
-		}
+	return parsedMarkLigSubtable{
+		valid:               true,
+		markCoverage:        markCoverage,
+		ligatureCoverage:    ligatureCoverage,
+		markClassCount:      markClassCount,
+		markArrayOffset:     markArrayOffset,
+		ligatureArrayOffset: ligatureArrayOffset,
 	}
 }
 
@@ -539,91 +953,170 @@ func (g *GPOS) applyMarkToLigaturePos(lookup *LookupTable, glyphs []int, adjustm
 }
 
 func (g *GPOS) applyMarkToLigaturePosDetailed(lookup *LookupTable, glyphs []int, positions []GlyphPosition) {
-	for _, off := range lookup.getSubtableOffsets() {
-		if !hasBytesAt(g.Data, off, 12) {
+	session := newGPOSSession(len(glyphs))
+	g.applyMarkToLigaturePosSession(lookup, glyphs, positions, session)
+	finishAttachments(positions, session.attachParent)
+}
+
+func (g *GPOS) applyMarkToLigaturePosSession(lookup *LookupTable, glyphs []int, positions []GlyphPosition, session *gposSession) {
+	subtables := g.getMarkLigSubtables(lookup)
+	if len(subtables) == 0 {
+		return
+	}
+	for i := 1; i < len(glyphs); i++ {
+		if !session.consumeOp() {
+			break
+		}
+		if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[i]) {
 			continue
 		}
-		d := g.Data[off:]
-		format := binary.BigEndian.Uint16(d[0:2])
-		if format != 1 {
+		g.applyMarkToLigatureAt(lookup, subtables, glyphs, positions, i, session)
+	}
+}
+
+func (g *GPOS) findMarkLigatureIndex(st *parsedMarkLigSubtable, glyphs []int, markGlyphIndex int) (int, int) {
+	for j := markGlyphIndex - 1; j >= 0; j-- {
+		gid := glyphs[j]
+		if g.GDEF != nil && g.GDEF.GlyphClassDef != nil {
+			if g.GDEF.glyphClass(gid) == gdefGlyphClassMark {
+				continue
+			}
+			ligCovIdx := st.ligatureCoverage.GetIndex(gid)
+			if ligCovIdx < 0 {
+				return -1, -1
+			}
+			return j, ligCovIdx
+		}
+		if st.markCoverage.GetIndex(gid) >= 0 {
+			continue
+		}
+		ligCovIdx := st.ligatureCoverage.GetIndex(gid)
+		if ligCovIdx < 0 {
+			return -1, -1
+		}
+		return j, ligCovIdx
+	}
+	return -1, -1
+}
+
+func (g *GPOS) applyMarkToLigatureAt(lookup *LookupTable, subtables []parsedMarkLigSubtable, glyphs []int, positions []GlyphPosition, i int, session *gposSession) bool {
+	for si := range subtables {
+		st := &subtables[si]
+		markIndex := st.markCoverage.GetIndex(glyphs[i])
+		if markIndex < 0 {
 			continue
 		}
 
-		markCoverageOff := binary.BigEndian.Uint16(d[2:4])
-		ligatureCoverageOff := binary.BigEndian.Uint16(d[4:6])
-		markClassCount := binary.BigEndian.Uint16(d[6:8])
-		markArrayOff := binary.BigEndian.Uint16(d[8:10])
-		ligatureArrayOff := binary.BigEndian.Uint16(d[10:12])
-		if markClassCount == 0 {
+		ligatureGlyphIndex, ligatureCoverageIndex := g.findMarkLigatureIndex(st, glyphs, i)
+		if ligatureGlyphIndex < 0 {
 			continue
 		}
 
-		markCoverageOffset, ok := resolveOffset(off, markCoverageOff)
+		class, markAnchor, ok := g.readMarkArrayRecord(st.markArrayOffset, markIndex, st.markClassCount)
 		if !ok {
 			continue
 		}
-		ligatureCoverageOffset, ok := resolveOffset(off, ligatureCoverageOff)
+		componentIndex := i - ligatureGlyphIndex - 1
+		if g.GDEF != nil {
+			componentIndex = countNonMarkGlyphs(g.GDEF, lookup, glyphs, ligatureGlyphIndex+1, i)
+		}
+		ligatureAnchor, ok := g.readLigatureArrayAnchor(st.ligatureArrayOffset, ligatureCoverageIndex, componentIndex, int(class), st.markClassCount)
 		if !ok {
 			continue
 		}
-		markCoverage, err := parseCoverage(g.Data, markCoverageOffset)
-		if err != nil {
-			continue
+
+		positions[i].XPlacement = int32(ligatureAnchor.X - markAnchor.X)
+		positions[i].YPlacement = int32(ligatureAnchor.Y - markAnchor.Y)
+		if session != nil && i < len(session.attachParent) {
+			session.attachParent[i] = ligatureGlyphIndex
 		}
-		ligatureCoverage, err := parseCoverage(g.Data, ligatureCoverageOffset)
-		if err != nil {
-			continue
+		return true
+	}
+	return false
+}
+
+// --- Type 6: Mark-to-Mark Attachment Positioning ---
+
+type parsedMarkMarkSubtable struct {
+	valid            bool
+	mark1Coverage    CoverageTable
+	mark2Coverage    CoverageTable
+	markClassCount   uint16
+	mark1ArrayOffset int
+	mark2ArrayOffset int
+}
+
+func (g *GPOS) getMarkMarkSubtables(lookup *LookupTable) []parsedMarkMarkSubtable {
+	offsets := lookup.getSubtableOffsets()
+	subtables := make([]parsedMarkMarkSubtable, 0, len(offsets))
+	for _, off := range offsets {
+		g.cacheMu.RLock()
+		var cached parsedMarkMarkSubtable
+		var found bool
+		if g.cache != nil {
+			cached, found = g.cache.markMark[off]
 		}
-		markArrayOffset, ok := resolveOffset(off, markArrayOff)
-		if !ok || !hasBytesAt(g.Data, markArrayOffset, 2) {
-			continue
-		}
-		ligatureArrayOffset, ok := resolveOffset(off, ligatureArrayOff)
-		if !ok || !hasBytesAt(g.Data, ligatureArrayOffset, 2) {
+		g.cacheMu.RUnlock()
+
+		if found {
+			if cached.valid {
+				subtables = append(subtables, cached)
+			}
 			continue
 		}
 
-		for i := 1; i < len(glyphs); i++ {
-			if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[i]) {
-				continue
-			}
-			markIndex := markCoverage.GetIndex(glyphs[i])
-			if markIndex < 0 {
-				continue
-			}
-
-			ligatureGlyphIndex := -1
-			ligatureCoverageIndex := -1
-			for j := i - 1; j >= 0; j-- {
-				if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[j]) {
-					continue
-				}
-				if coverageIndex := ligatureCoverage.GetIndex(glyphs[j]); coverageIndex >= 0 {
-					ligatureGlyphIndex = j
-					ligatureCoverageIndex = coverageIndex
-					break
-				}
-			}
-			if ligatureGlyphIndex < 0 {
-				continue
-			}
-
-			class, markAnchor, ok := g.readMarkArrayRecord(markArrayOffset, markIndex, markClassCount)
-			if !ok {
-				continue
-			}
-			componentIndex := i - ligatureGlyphIndex - 1
-			if g.GDEF != nil {
-				componentIndex = countNonMarkGlyphs(g.GDEF, lookup, glyphs, ligatureGlyphIndex+1, i)
-			}
-			ligatureAnchor, ok := g.readLigatureArrayAnchor(ligatureArrayOffset, ligatureCoverageIndex, componentIndex, int(class), markClassCount)
-			if !ok {
-				continue
-			}
-
-			positions[i].XPlacement += int32(ligatureAnchor.X-markAnchor.X) + positions[ligatureGlyphIndex].XPlacement
-			positions[i].YPlacement += int32(ligatureAnchor.Y-markAnchor.Y) + positions[ligatureGlyphIndex].YPlacement
+		parsed := g.parseMarkMarkSubtableAt(off)
+		g.cacheMu.Lock()
+		g.ensureCacheLocked().markMark[off] = parsed
+		g.cacheMu.Unlock()
+		if parsed.valid {
+			subtables = append(subtables, parsed)
 		}
+	}
+	return subtables
+}
+
+func (g *GPOS) parseMarkMarkSubtableAt(off int) parsedMarkMarkSubtable {
+	if !hasBytesAt(g.Data, off, 12) {
+		return parsedMarkMarkSubtable{}
+	}
+	d := g.Data[off:]
+	if binary.BigEndian.Uint16(d[0:2]) != 1 {
+		return parsedMarkMarkSubtable{}
+	}
+	mark1CoverageOff := binary.BigEndian.Uint16(d[2:4])
+	mark2CoverageOff := binary.BigEndian.Uint16(d[4:6])
+	markClassCount := binary.BigEndian.Uint16(d[6:8])
+	mark1ArrayOff := binary.BigEndian.Uint16(d[8:10])
+	mark2ArrayOff := binary.BigEndian.Uint16(d[10:12])
+	if markClassCount == 0 {
+		return parsedMarkMarkSubtable{}
+	}
+
+	mark1Coverage, ok := parseCoverageAtData(g.Data, off, mark1CoverageOff)
+	if !ok {
+		return parsedMarkMarkSubtable{}
+	}
+	mark2Coverage, ok := parseCoverageAtData(g.Data, off, mark2CoverageOff)
+	if !ok {
+		return parsedMarkMarkSubtable{}
+	}
+	mark1ArrayOffset, ok := resolveOffset(off, mark1ArrayOff)
+	if !ok || !hasBytesAt(g.Data, mark1ArrayOffset, 2) {
+		return parsedMarkMarkSubtable{}
+	}
+	mark2ArrayOffset, ok := resolveOffset(off, mark2ArrayOff)
+	if !ok || !hasBytesAt(g.Data, mark2ArrayOffset, 2) {
+		return parsedMarkMarkSubtable{}
+	}
+
+	return parsedMarkMarkSubtable{
+		valid:            true,
+		mark1Coverage:    mark1Coverage,
+		mark2Coverage:    mark2Coverage,
+		markClassCount:   markClassCount,
+		mark1ArrayOffset: mark1ArrayOffset,
+		mark2ArrayOffset: mark2ArrayOffset,
 	}
 }
 
@@ -634,88 +1127,100 @@ func (g *GPOS) applyMarkToMarkPos(lookup *LookupTable, glyphs []int, adjustments
 }
 
 func (g *GPOS) applyMarkToMarkPosDetailed(lookup *LookupTable, glyphs []int, positions []GlyphPosition) {
-	for _, off := range lookup.getSubtableOffsets() {
-		if !hasBytesAt(g.Data, off, 12) {
-			continue
-		}
-		d := g.Data[off:]
-		format := binary.BigEndian.Uint16(d[0:2])
-		if format != 1 {
-			continue
-		}
+	session := newGPOSSession(len(glyphs))
+	g.applyMarkToMarkPosSession(lookup, glyphs, positions, session)
+	finishAttachments(positions, session.attachParent)
+}
 
-		mark1CoverageOff := binary.BigEndian.Uint16(d[2:4])
-		mark2CoverageOff := binary.BigEndian.Uint16(d[4:6])
-		markClassCount := binary.BigEndian.Uint16(d[6:8])
-		mark1ArrayOff := binary.BigEndian.Uint16(d[8:10])
-		mark2ArrayOff := binary.BigEndian.Uint16(d[10:12])
-		if markClassCount == 0 {
-			continue
-		}
-
-		mark1CoverageOffset, ok := resolveOffset(off, mark1CoverageOff)
-		if !ok {
-			continue
-		}
-		mark2CoverageOffset, ok := resolveOffset(off, mark2CoverageOff)
-		if !ok {
-			continue
-		}
-		mark1Coverage, err := parseCoverage(g.Data, mark1CoverageOffset)
-		if err != nil {
-			continue
-		}
-		mark2Coverage, err := parseCoverage(g.Data, mark2CoverageOffset)
-		if err != nil {
-			continue
-		}
-		mark1ArrayOffset, ok := resolveOffset(off, mark1ArrayOff)
-		if !ok || !hasBytesAt(g.Data, mark1ArrayOffset, 2) {
-			continue
-		}
-		mark2ArrayOffset, ok := resolveOffset(off, mark2ArrayOff)
-		if !ok || !hasBytesAt(g.Data, mark2ArrayOffset, 2) {
-			continue
-		}
-
-		for i := 1; i < len(glyphs); i++ {
-			if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[i]) {
-				continue
-			}
-			mark1Index := mark1Coverage.GetIndex(glyphs[i])
-			if mark1Index < 0 {
-				continue
-			}
-
-			mark2GlyphIndex := -1
-			mark2CoverageIndex := -1
-			for j := i - 1; j >= 0; j-- {
-				if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[j]) {
-					continue
-				}
-				if coverageIndex := mark2Coverage.GetIndex(glyphs[j]); coverageIndex >= 0 {
-					mark2GlyphIndex = j
-					mark2CoverageIndex = coverageIndex
-					break
-				}
-			}
-			if mark2GlyphIndex < 0 {
-				continue
-			}
-
-			class, mark1Anchor, ok := g.readMarkArrayRecord(mark1ArrayOffset, mark1Index, markClassCount)
-			if !ok {
-				continue
-			}
-			mark2Anchor, ok := g.readMark2ArrayAnchor(mark2ArrayOffset, mark2CoverageIndex, int(class), markClassCount)
-			if !ok {
-				continue
-			}
-
-			positions[i].XPlacement += int32(mark2Anchor.X-mark1Anchor.X) + positions[mark2GlyphIndex].XPlacement
-			positions[i].YPlacement += int32(mark2Anchor.Y-mark1Anchor.Y) + positions[mark2GlyphIndex].YPlacement
-		}
+func (g *GPOS) applyMarkToMarkPosSession(lookup *LookupTable, glyphs []int, positions []GlyphPosition, session *gposSession) {
+	subtables := g.getMarkMarkSubtables(lookup)
+	if len(subtables) == 0 {
+		return
 	}
+	for i := 1; i < len(glyphs); i++ {
+		if !session.consumeOp() {
+			break
+		}
+		if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[i]) {
+			continue
+		}
+		g.applyMarkToMarkAt(lookup, subtables, glyphs, positions, i, session)
+	}
+}
+
+func (g *GPOS) findMark2Index(lookup *LookupTable, st *parsedMarkMarkSubtable, glyphs []int, mark1GlyphIndex int) (int, int) {
+	for j := mark1GlyphIndex - 1; j >= 0; j-- {
+		gid := glyphs[j]
+		if g.GDEF != nil && g.GDEF.GlyphClassDef != nil && g.GDEF.glyphClass(gid) != gdefGlyphClassMark {
+			// Hit a base/ligature barrier: never attach across clusters.
+			return -1, -1
+		}
+		if lookupIgnoresGlyph(g.GDEF, lookup, gid) {
+			continue
+		}
+		mark2CovIdx := st.mark2Coverage.GetIndex(gid)
+		if mark2CovIdx < 0 {
+			return -1, -1
+		}
+		return j, mark2CovIdx
+	}
+	return -1, -1
+}
+
+func (g *GPOS) applyMarkToMarkAt(lookup *LookupTable, subtables []parsedMarkMarkSubtable, glyphs []int, positions []GlyphPosition, i int, session *gposSession) bool {
+	for si := range subtables {
+		st := &subtables[si]
+		mark1Index := st.mark1Coverage.GetIndex(glyphs[i])
+		if mark1Index < 0 {
+			continue
+		}
+
+		mark2GlyphIndex, mark2CoverageIndex := g.findMark2Index(lookup, st, glyphs, i)
+		if mark2GlyphIndex < 0 {
+			continue
+		}
+
+		class, mark1Anchor, ok := g.readMarkArrayRecord(st.mark1ArrayOffset, mark1Index, st.markClassCount)
+		if !ok {
+			continue
+		}
+		mark2Anchor, ok := g.readMark2ArrayAnchor(st.mark2ArrayOffset, mark2CoverageIndex, int(class), st.markClassCount)
+		if !ok {
+			continue
+		}
+
+		positions[i].XPlacement = int32(mark2Anchor.X - mark1Anchor.X)
+		positions[i].YPlacement = int32(mark2Anchor.Y - mark1Anchor.Y)
+		if session != nil && i < len(session.attachParent) {
+			session.attachParent[i] = mark2GlyphIndex
+		}
+		return true
+	}
+	return false
+}
+
+func (g *GPOS) readBaseArrayAnchor(baseArrayOffset int, baseIndex int, class int, markClassCount uint16) (anchor, bool) {
+	if baseIndex < 0 || class < 0 || class >= int(markClassCount) || !hasBytesAt(g.Data, baseArrayOffset, 2) {
+		return anchor{}, false
+	}
+	baseCount := binary.BigEndian.Uint16(g.Data[baseArrayOffset : baseArrayOffset+2])
+	if baseIndex >= int(baseCount) {
+		return anchor{}, false
+	}
+	recordOffset := baseArrayOffset + 2 + baseIndex*int(markClassCount)*2
+	anchorOffsetEntry := recordOffset + class*2
+	if !hasBytesAt(g.Data, anchorOffsetEntry, 2) {
+		return anchor{}, false
+	}
+	anchorOffset := binary.BigEndian.Uint16(g.Data[anchorOffsetEntry : anchorOffsetEntry+2])
+	if anchorOffset == 0 {
+		return anchor{}, false
+	}
+	anchorAbsoluteOffset, ok := resolveOffset(baseArrayOffset, anchorOffset)
+	if !ok || !hasBytesAt(g.Data, anchorAbsoluteOffset, 6) {
+		return anchor{}, false
+	}
+	return parseAnchor(g.Data, anchorAbsoluteOffset), true
 }
 
 func (g *GPOS) readMarkArrayRecord(markArrayOffset int, markIndex int, markClassCount uint16) (uint16, anchor, bool) {
@@ -740,8 +1245,8 @@ func (g *GPOS) readMarkArrayRecord(markArrayOffset int, markIndex int, markClass
 	if anchorOffset == 0 {
 		return 0, anchor{}, false
 	}
-	anchorAbsoluteOffset := markArrayOffset + int(anchorOffset)
-	if !hasBytesAt(g.Data, anchorAbsoluteOffset, 6) {
+	anchorAbsoluteOffset, ok := resolveOffset(markArrayOffset, anchorOffset)
+	if !ok || !hasBytesAt(g.Data, anchorAbsoluteOffset, 6) {
 		return 0, anchor{}, false
 	}
 	return class, parseAnchor(g.Data, anchorAbsoluteOffset), true
@@ -766,8 +1271,8 @@ func (g *GPOS) readMark2ArrayAnchor(mark2ArrayOffset int, mark2Index int, class 
 		return anchor{}, false
 	}
 
-	anchorAbsoluteOffset := mark2ArrayOffset + int(anchorOffset)
-	if !hasBytesAt(g.Data, anchorAbsoluteOffset, 6) {
+	anchorAbsoluteOffset, ok := resolveOffset(mark2ArrayOffset, anchorOffset)
+	if !ok || !hasBytesAt(g.Data, anchorAbsoluteOffset, 6) {
 		return anchor{}, false
 	}
 	return parseAnchor(g.Data, anchorAbsoluteOffset), true
@@ -790,8 +1295,8 @@ func (g *GPOS) readLigatureArrayAnchor(ligatureArrayOffset int, ligatureIndex in
 	if ligatureAttachRel == 0 {
 		return anchor{}, false
 	}
-	ligatureAttachOffset := ligatureArrayOffset + int(ligatureAttachRel)
-	if !hasBytesAt(g.Data, ligatureAttachOffset, 2) {
+	ligatureAttachOffset, ok := resolveOffset(ligatureArrayOffset, ligatureAttachRel)
+	if !ok || !hasBytesAt(g.Data, ligatureAttachOffset, 2) {
 		return anchor{}, false
 	}
 	componentCount := binary.BigEndian.Uint16(g.Data[ligatureAttachOffset : ligatureAttachOffset+2])
@@ -815,8 +1320,8 @@ func (g *GPOS) readLigatureArrayAnchor(ligatureArrayOffset int, ligatureIndex in
 		return anchor{}, false
 	}
 
-	anchorAbsoluteOffset := ligatureAttachOffset + int(anchorOffset)
-	if !hasBytesAt(g.Data, anchorAbsoluteOffset, 6) {
+	anchorAbsoluteOffset, ok := resolveOffset(ligatureAttachOffset, anchorOffset)
+	if !ok || !hasBytesAt(g.Data, anchorAbsoluteOffset, 6) {
 		return anchor{}, false
 	}
 	return parseAnchor(g.Data, anchorAbsoluteOffset), true
@@ -837,6 +1342,8 @@ func parseAnchor(data []byte, offset int) anchor {
 	return anchor{X: x, Y: y}
 }
 
+// --- Type 2: Pair Adjustment Positioning ---
+
 func (g *GPOS) applyPairAdj(lookup *LookupTable, glyphs []int, adjustments []api.Vector) {
 	positions := adjustmentsToGlyphPositions(adjustments)
 	g.applyPairAdjDetailed(lookup, glyphs, positions)
@@ -844,6 +1351,7 @@ func (g *GPOS) applyPairAdj(lookup *LookupTable, glyphs []int, adjustments []api
 }
 
 type parsedPairPosSubtable struct {
+	valid              bool
 	format             uint16
 	off                int
 	coverage           CoverageTable
@@ -851,6 +1359,8 @@ type parsedPairPosSubtable struct {
 	valFormat2         uint16
 	valueSize1         int
 	valueSize2         int
+	pairRecordSize     int
+	class2RecordSize   int
 	pairSetCount       uint16
 	classDef1          ClassDefTable
 	classDef2          ClassDefTable
@@ -859,112 +1369,136 @@ type parsedPairPosSubtable struct {
 	classRecordsOffset int
 }
 
-func (g *GPOS) parsePairPosSubtables(lookup *LookupTable) []parsedPairPosSubtable {
+func (g *GPOS) getPairPosSubtables(lookup *LookupTable) []parsedPairPosSubtable {
 	offsets := lookup.getSubtableOffsets()
 	subtables := make([]parsedPairPosSubtable, 0, len(offsets))
 	for _, off := range offsets {
-		if !hasBytesAt(g.Data, off, 8) {
-			continue
+		g.cacheMu.RLock()
+		var cached parsedPairPosSubtable
+		var found bool
+		if g.cache != nil {
+			cached, found = g.cache.pair[off]
 		}
-		d := g.Data[off:]
-		format := binary.BigEndian.Uint16(d[0:2])
-		coverageOff := binary.BigEndian.Uint16(d[2:4])
-		if coverageOff == 0 {
-			continue
-		}
-		coverageOffset, ok := resolveOffset(off, coverageOff)
-		if !ok {
-			continue
-		}
-		coverage, err := parseCoverage(g.Data, coverageOffset)
-		if err != nil {
+		g.cacheMu.RUnlock()
+
+		if found {
+			if cached.valid {
+				subtables = append(subtables, cached)
+			}
 			continue
 		}
 
-		valFormat1 := binary.BigEndian.Uint16(d[4:6])
-		valFormat2 := binary.BigEndian.Uint16(d[6:8])
-		valueSize1 := ValueRecordSize(valFormat1)
-		valueSize2 := ValueRecordSize(valFormat2)
-
-		if format == 1 {
-			if !hasBytesAt(g.Data, off, 10) {
-				continue
-			}
-			pairSetCount := binary.BigEndian.Uint16(d[8:10])
-			if !hasBytesAt(g.Data, off, 10+int(pairSetCount)*2) {
-				continue
-			}
-			subtables = append(subtables, parsedPairPosSubtable{
-				format:       1,
-				off:          off,
-				coverage:     coverage,
-				valFormat1:   valFormat1,
-				valFormat2:   valFormat2,
-				valueSize1:   valueSize1,
-				valueSize2:   valueSize2,
-				pairSetCount: pairSetCount,
-			})
-		} else if format == 2 {
-			if !hasBytesAt(g.Data, off, 16) {
-				continue
-			}
-			classDef1Off := binary.BigEndian.Uint16(d[8:10])
-			classDef2Off := binary.BigEndian.Uint16(d[10:12])
-			class1Count := binary.BigEndian.Uint16(d[12:14])
-			class2Count := binary.BigEndian.Uint16(d[14:16])
-			if class1Count == 0 || class2Count == 0 {
-				continue
-			}
-
-			var classDef1 ClassDefTable = zeroClassDef{}
-			if classDef1Off != 0 {
-				classDef1Offset, ok := resolveOffset(off, classDef1Off)
-				if !ok {
-					continue
-				}
-				classDef1, err = parseClassDef(g.Data, classDef1Offset)
-				if err != nil {
-					continue
-				}
-			}
-			var classDef2 ClassDefTable = zeroClassDef{}
-			if classDef2Off != 0 {
-				classDef2Offset, ok := resolveOffset(off, classDef2Off)
-				if !ok {
-					continue
-				}
-				classDef2, err = parseClassDef(g.Data, classDef2Offset)
-				if err != nil {
-					continue
-				}
-			}
-
-			subtables = append(subtables, parsedPairPosSubtable{
-				format:             2,
-				off:                off,
-				coverage:           coverage,
-				valFormat1:         valFormat1,
-				valFormat2:         valFormat2,
-				valueSize1:         valueSize1,
-				valueSize2:         valueSize2,
-				classDef1:          classDef1,
-				classDef2:          classDef2,
-				class1Count:        class1Count,
-				class2Count:        class2Count,
-				classRecordsOffset: off + 16,
-			})
+		parsed := g.parsePairPosSubtableAt(off)
+		g.cacheMu.Lock()
+		g.ensureCacheLocked().pair[off] = parsed
+		g.cacheMu.Unlock()
+		if parsed.valid {
+			subtables = append(subtables, parsed)
 		}
 	}
 	return subtables
 }
 
+func (g *GPOS) parsePairPosSubtableAt(off int) parsedPairPosSubtable {
+	if !hasBytesAt(g.Data, off, 8) {
+		return parsedPairPosSubtable{}
+	}
+	d := g.Data[off:]
+	format := binary.BigEndian.Uint16(d[0:2])
+	coverageOff := binary.BigEndian.Uint16(d[2:4])
+	if coverageOff == 0 {
+		return parsedPairPosSubtable{}
+	}
+	coverageOffset, ok := resolveOffset(off, coverageOff)
+	if !ok {
+		return parsedPairPosSubtable{}
+	}
+	coverage, err := parseCoverage(g.Data, coverageOffset)
+	if err != nil {
+		return parsedPairPosSubtable{}
+	}
+
+	valFormat1 := binary.BigEndian.Uint16(d[4:6])
+	valFormat2 := binary.BigEndian.Uint16(d[6:8])
+	valueSize1 := ValueRecordSize(valFormat1)
+	valueSize2 := ValueRecordSize(valFormat2)
+
+	if format == 1 {
+		if !hasBytesAt(g.Data, off, 10) {
+			return parsedPairPosSubtable{}
+		}
+		pairSetCount := binary.BigEndian.Uint16(d[8:10])
+		if !hasBytesAt(g.Data, off, 10+int(pairSetCount)*2) {
+			return parsedPairPosSubtable{}
+		}
+		return parsedPairPosSubtable{
+			valid:          true,
+			format:         1,
+			off:            off,
+			coverage:       coverage,
+			valFormat1:     valFormat1,
+			valFormat2:     valFormat2,
+			valueSize1:     valueSize1,
+			valueSize2:     valueSize2,
+			pairRecordSize: 2 + valueSize1 + valueSize2,
+			pairSetCount:   pairSetCount,
+		}
+	} else if format == 2 {
+		if !hasBytesAt(g.Data, off, 16) {
+			return parsedPairPosSubtable{}
+		}
+		classDef1Off := binary.BigEndian.Uint16(d[8:10])
+		classDef2Off := binary.BigEndian.Uint16(d[10:12])
+		class1Count := binary.BigEndian.Uint16(d[12:14])
+		class2Count := binary.BigEndian.Uint16(d[14:16])
+		if class1Count == 0 || class2Count == 0 {
+			return parsedPairPosSubtable{}
+		}
+
+		classDef1, ok := parseOptionalClassDefAtData(g.Data, off, classDef1Off)
+		if !ok {
+			return parsedPairPosSubtable{}
+		}
+		classDef2, ok := parseOptionalClassDefAtData(g.Data, off, classDef2Off)
+		if !ok {
+			return parsedPairPosSubtable{}
+		}
+
+		return parsedPairPosSubtable{
+			valid:              true,
+			format:             2,
+			off:                off,
+			coverage:           coverage,
+			valFormat1:         valFormat1,
+			valFormat2:         valFormat2,
+			valueSize1:         valueSize1,
+			valueSize2:         valueSize2,
+			class2RecordSize:   valueSize1 + valueSize2,
+			classDef1:          classDef1,
+			classDef2:          classDef2,
+			class1Count:        class1Count,
+			class2Count:        class2Count,
+			classRecordsOffset: off + 16,
+		}
+	}
+	return parsedPairPosSubtable{}
+}
+
 func (g *GPOS) applyPairAdjDetailed(lookup *LookupTable, glyphs []int, positions []GlyphPosition) {
-	subtables := g.parsePairPosSubtables(lookup)
+	session := newGPOSSession(len(glyphs))
+	g.applyPairAdjSession(lookup, glyphs, positions, session)
+}
+
+func (g *GPOS) applyPairAdjSession(lookup *LookupTable, glyphs []int, positions []GlyphPosition, session *gposSession) {
+	subtables := g.getPairPosSubtables(lookup)
 	if len(subtables) == 0 {
 		return
 	}
 
 	for i := 0; i < len(glyphs); i++ {
+		if !session.consumeOp() {
+			break
+		}
 		if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[i]) {
 			continue
 		}
@@ -972,74 +1506,288 @@ func (g *GPOS) applyPairAdjDetailed(lookup *LookupTable, glyphs []int, positions
 		if secondIndex < 0 {
 			continue
 		}
-		gid1 := glyphs[i]
-		gid2 := glyphs[secondIndex]
+		if matched, advanceSecond := g.applyPairPosSubtablesAt(subtables, glyphs, positions, i, secondIndex); matched && advanceSecond {
+			i = secondIndex
+		}
+	}
+}
 
-		for si := range subtables {
-			st := &subtables[si]
-			covIdx := st.coverage.GetIndex(gid1)
-			if covIdx < 0 {
+func (g *GPOS) applyPairPosSubtablesAt(subtables []parsedPairPosSubtable, glyphs []int, positions []GlyphPosition, i int, secondIndex int) (matched bool, advanceSecond bool) {
+	gid1 := glyphs[i]
+	gid2 := glyphs[secondIndex]
+
+	for si := range subtables {
+		st := &subtables[si]
+		covIdx := st.coverage.GetIndex(gid1)
+		if covIdx < 0 {
+			continue
+		}
+
+		if st.format == 1 {
+			if covIdx >= int(st.pairSetCount) || gid2 < 0 || gid2 > 0xffff {
+				continue
+			}
+			pairSetRel := binary.BigEndian.Uint16(g.Data[st.off+10+covIdx*2 : st.off+12+covIdx*2])
+			psOff, ok := resolveOffset(st.off, pairSetRel)
+			if !ok || !hasBytesAt(g.Data, psOff, 2) {
+				continue
+			}
+			pairValueCount := int(binary.BigEndian.Uint16(g.Data[psOff : psOff+2]))
+			if pairValueCount == 0 {
+				continue
+			}
+			recordsStart := psOff + 2
+			recordSize := st.pairRecordSize
+			maxAvail := (len(g.Data) - recordsStart) / recordSize
+			if pairValueCount > maxAvail {
+				pairValueCount = maxAvail
+			}
+			if pairValueCount <= 0 {
 				continue
 			}
 
-			if st.format == 1 {
-				if covIdx >= int(st.pairSetCount) {
-					continue
-				}
-				pairSetRel := binary.BigEndian.Uint16(g.Data[st.off+10+covIdx*2 : st.off+12+covIdx*2])
-				psOff, ok := resolveOffset(st.off, pairSetRel)
-				if !ok || !hasBytesAt(g.Data, psOff, 2) {
-					continue
-				}
-				pairValueCount := binary.BigEndian.Uint16(g.Data[psOff : psOff+2])
-				recordSize := 2 + st.valueSize1 + st.valueSize2
-				curr := psOff + 2
-				matched := false
-				for j := 0; j < int(pairValueCount); j++ {
-					if !hasBytesAt(g.Data, curr, recordSize) {
-						break
-					}
-					secondGlyph := binary.BigEndian.Uint16(g.Data[curr : curr+2])
-					if int(secondGlyph) == gid2 {
-						vr1, _ := ParseValueRecord(g.Data[curr+2:curr+2+st.valueSize1], st.valFormat1)
-						vr2, _ := ParseValueRecord(g.Data[curr+2+st.valueSize1:curr+recordSize], st.valFormat2)
-						applyValueRecordDetailed(positions, i, vr1)
-						applyValueRecordDetailed(positions, secondIndex, vr2)
-						matched = true
-						break
-					}
-					curr += recordSize
-				}
-				if matched {
-					if st.valFormat2 != 0 {
-						i = secondIndex
-					}
-					break
-				}
-			} else if st.format == 2 {
-				class1 := st.classDef1.GetClass(gid1)
-				class2 := st.classDef2.GetClass(gid2)
-				if class1 < 0 || class1 >= int(st.class1Count) || class2 < 0 || class2 >= int(st.class2Count) {
-					continue
-				}
-				class2RecordSize := st.valueSize1 + st.valueSize2
-				if class2RecordSize > 0 {
-					pairIndex := class1*int(st.class2Count) + class2
-					recordOffset := st.classRecordsOffset + pairIndex*class2RecordSize
-					if recordOffset < st.classRecordsOffset || !hasBytesAt(g.Data, recordOffset, class2RecordSize) {
-						continue
-					}
-					vr1, _ := ParseValueRecord(g.Data[recordOffset:recordOffset+st.valueSize1], st.valFormat1)
-					vr2, _ := ParseValueRecord(g.Data[recordOffset+st.valueSize1:recordOffset+class2RecordSize], st.valFormat2)
+			// OpenType PairSet PairValueRecords are sorted by secondGlyph: O(log N) binary search.
+			target := uint16(gid2)
+			j := sort.Search(pairValueCount, func(j int) bool {
+				recOff := recordsStart + j*recordSize
+				return binary.BigEndian.Uint16(g.Data[recOff:recOff+2]) >= target
+			})
+			if j < pairValueCount {
+				recOff := recordsStart + j*recordSize
+				if binary.BigEndian.Uint16(g.Data[recOff:recOff+2]) == target {
+					vr1, _ := ParseValueRecord(g.Data[recOff+2:recOff+2+st.valueSize1], st.valFormat1)
+					vr2, _ := ParseValueRecord(g.Data[recOff+2+st.valueSize1:recOff+recordSize], st.valFormat2)
 					applyValueRecordDetailed(positions, i, vr1)
 					applyValueRecordDetailed(positions, secondIndex, vr2)
+					return true, st.valFormat2 != 0
 				}
-				if st.valFormat2 != 0 {
-					i = secondIndex
+			}
+		} else if st.format == 2 {
+			class1 := st.classDef1.GetClass(gid1)
+			class2 := st.classDef2.GetClass(gid2)
+			if class1 < 0 || class1 >= int(st.class1Count) || class2 < 0 || class2 >= int(st.class2Count) {
+				continue
+			}
+			class2RecordSize := st.class2RecordSize
+			if class2RecordSize > 0 {
+				pairIndex := class1*int(st.class2Count) + class2
+				recordOffset := st.classRecordsOffset + pairIndex*class2RecordSize
+				if recordOffset < st.classRecordsOffset || !hasBytesAt(g.Data, recordOffset, class2RecordSize) {
+					continue
 				}
-				break
+				vr1, _ := ParseValueRecord(g.Data[recordOffset:recordOffset+st.valueSize1], st.valFormat1)
+				vr2, _ := ParseValueRecord(g.Data[recordOffset+st.valueSize1:recordOffset+class2RecordSize], st.valFormat2)
+				applyValueRecordDetailed(positions, i, vr1)
+				applyValueRecordDetailed(positions, secondIndex, vr2)
+			}
+			return true, st.valFormat2 != 0
+		}
+	}
+	return false, false
+}
+
+// --- Type 7 (ContextPos) & Type 8 (ChainingContextPos) ---
+
+func (g *GPOS) getContextPosSubtable(off int, chained bool) (parsedContextSubtable, bool) {
+	g.cacheMu.RLock()
+	if g.cache != nil {
+		if chained {
+			if st, ok := g.cache.chainContext[off]; ok {
+				g.cacheMu.RUnlock()
+				return st, st.valid
+			}
+		} else {
+			if st, ok := g.cache.context[off]; ok {
+				g.cacheMu.RUnlock()
+				return st, st.valid
 			}
 		}
+	}
+	g.cacheMu.RUnlock()
+
+	var parsed parsedContextSubtable
+	var ok bool
+	if chained {
+		parsed, ok = parseChainingContextSubtableData(g.Data, off)
+	} else {
+		parsed, ok = parseContextSubtableData(g.Data, off)
+	}
+	parsed.valid = ok
+
+	g.cacheMu.Lock()
+	c := g.ensureCacheLocked()
+	if chained {
+		c.chainContext[off] = parsed
+	} else {
+		c.context[off] = parsed
+	}
+	g.cacheMu.Unlock()
+	return parsed, ok
+}
+
+func (g *GPOS) getContextualPosSubtables(lookup *LookupTable, chained bool) []parsedContextSubtable {
+	offsets := lookup.getSubtableOffsets()
+	subtables := make([]parsedContextSubtable, 0, len(offsets))
+	for _, off := range offsets {
+		if st, ok := g.getContextPosSubtable(off, chained); ok {
+			subtables = append(subtables, st)
+		}
+	}
+	return subtables
+}
+
+func (g *GPOS) applyContextPosSession(lookup *LookupTable, glyphs []int, positions []GlyphPosition, session *gposSession) {
+	g.applyContextualPosSession(lookup, glyphs, positions, false, session)
+}
+
+func (g *GPOS) applyChainingContextPosSession(lookup *LookupTable, glyphs []int, positions []GlyphPosition, session *gposSession) {
+	g.applyContextualPosSession(lookup, glyphs, positions, true, session)
+}
+
+func (g *GPOS) applyContextualPosSession(lookup *LookupTable, glyphs []int, positions []GlyphPosition, chained bool, session *gposSession) {
+	if g.LookupList == nil || len(glyphs) == 0 {
+		return
+	}
+	subtables := g.getContextualPosSubtables(lookup, chained)
+	if len(subtables) == 0 {
+		return
+	}
+
+	// OpenType: iterate glyph positions on the outside, trying subtables 0..N-1
+	// in order at each position and stopping at the first matching rule/subtable.
+	for i := 0; i < len(glyphs); {
+		if !session.consumeOp() {
+			break
+		}
+		if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[i]) {
+			i++
+			continue
+		}
+		nextPos, matched := g.applyContextPosSubtablesAt(lookup, subtables, glyphs, positions, i, len(glyphs), 0, session)
+		if !matched {
+			i++
+			continue
+		}
+		if nextPos > i {
+			i = nextPos
+		} else {
+			i++
+		}
+	}
+}
+
+func (g *GPOS) applyContextPosSubtablesAt(
+	lookup *LookupTable,
+	subtables []parsedContextSubtable,
+	glyphs []int,
+	positions []GlyphPosition,
+	index int,
+	limit int,
+	depth int,
+	session *gposSession,
+) (int, bool) {
+	if depth >= maxGPOSNestingDepth || g.LookupList == nil || !session.consumeOp() {
+		return index, false
+	}
+	if index < 0 || index >= limit || limit > len(glyphs) {
+		return index, false
+	}
+	if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[index]) {
+		return index, false
+	}
+
+	for si := range subtables {
+		rule, inputIndexes, ok := subtables[si].matchAt(g.GDEF, lookup, glyphs, index, limit)
+		if !ok {
+			continue
+		}
+		inputEnd := inputIndexes[len(inputIndexes)-1] + 1
+		for _, rec := range rule.substRecords {
+			if !session.consumeOp() {
+				break
+			}
+			if int(rec.lookupIndex) >= len(g.LookupList.Lookups) {
+				continue
+			}
+			sequenceIndex := int(rec.index)
+			if sequenceIndex < 0 || sequenceIndex >= len(inputIndexes) {
+				continue
+			}
+			targetIndex := inputIndexes[sequenceIndex]
+			if targetIndex < 0 || targetIndex >= len(glyphs) {
+				continue
+			}
+			g.applyContextPosLookupAt(g.LookupList.Lookups[rec.lookupIndex], glyphs, positions, targetIndex, inputEnd, depth+1, session)
+		}
+		return inputEnd, true
+	}
+	return index, false
+}
+
+func (g *GPOS) applyContextPosLookupAt(
+	lookup *LookupTable,
+	glyphs []int,
+	positions []GlyphPosition,
+	index int,
+	limit int,
+	depth int,
+	session *gposSession,
+) {
+	if depth >= maxGPOSNestingDepth || lookup == nil || index < 0 || index >= len(glyphs) || !session.consumeOp() {
+		return
+	}
+	if lookup.Type == 9 {
+		resolved, ok := resolveExtensionLookup(g.Data, lookup, 9)
+		if !ok {
+			return
+		}
+		lookup = resolved
+	}
+	if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[index]) {
+		return
+	}
+	if limit > len(glyphs) {
+		limit = len(glyphs)
+	}
+	if limit <= index {
+		return
+	}
+
+	switch lookup.Type {
+	case 1: // Single Adjustment
+		subtables := g.getSinglePosSubtables(lookup)
+		g.applySinglePosSubtablesAt(subtables, glyphs[index], positions, index)
+	case 2: // Pair Adjustment
+		secondIndex := nextLookupGlyphIndex(g.GDEF, lookup, glyphs, index+1)
+		if secondIndex < 0 || secondIndex >= limit {
+			return
+		}
+		subtables := g.getPairPosSubtables(lookup)
+		g.applyPairPosSubtablesAt(subtables, glyphs, positions, index, secondIndex)
+	case 3: // Cursive Attachment
+		subtables := g.getCursivePosSubtables(lookup)
+		g.applyCursivePosAt(lookup, subtables, glyphs, positions, index)
+	case 4: // Mark-to-Base
+		if index > 0 {
+			subtables := g.getMarkBaseSubtables(lookup)
+			g.applyMarkToBaseAt(lookup, subtables, glyphs, positions, index, session)
+		}
+	case 5: // Mark-to-Ligature
+		if index > 0 {
+			subtables := g.getMarkLigSubtables(lookup)
+			g.applyMarkToLigatureAt(lookup, subtables, glyphs, positions, index, session)
+		}
+	case 6: // Mark-to-Mark
+		if index > 0 {
+			subtables := g.getMarkMarkSubtables(lookup)
+			g.applyMarkToMarkAt(lookup, subtables, glyphs, positions, index, session)
+		}
+	case 7: // Context Positioning
+		subtables := g.getContextualPosSubtables(lookup, false)
+		g.applyContextPosSubtablesAt(lookup, subtables, glyphs, positions, index, limit, depth, session)
+	case 8: // Chaining Context Positioning
+		subtables := g.getContextualPosSubtables(lookup, true)
+		g.applyContextPosSubtablesAt(lookup, subtables, glyphs, positions, index, limit, depth, session)
 	}
 }
 

@@ -3,8 +3,31 @@ package layout
 import (
 	"encoding/binary"
 	"fmt"
+	"sort"
 	"unicode"
 )
+
+const (
+	maxLayoutNestingDepth      = 32
+	maxContextRulesPerSubtable = 65536
+	minLayoutOpBudget          = 65536
+	maxLayoutOpBudget          = 4 << 20
+	layoutOpBudgetPerGlyph     = 1024
+)
+
+func layoutOpBudget(glyphCount int) int {
+	if glyphCount <= 0 {
+		return minLayoutOpBudget
+	}
+	if glyphCount > maxLayoutOpBudget/layoutOpBudgetPerGlyph {
+		return maxLayoutOpBudget
+	}
+	budget := glyphCount * layoutOpBudgetPerGlyph
+	if budget < minLayoutOpBudget {
+		return minLayoutOpBudget
+	}
+	return budget
+}
 
 func hasBytesAt(data []byte, offset int, size int) bool {
 	if offset < 0 || size < 0 || offset > len(data) {
@@ -317,20 +340,35 @@ type CoverageTable interface {
 }
 
 type CoverageFormat1 struct {
-	Glyphs []uint16
+	Glyphs   []uint16
+	unsorted bool
 }
 
 func (c *CoverageFormat1) GetIndex(glyphID int) int {
-	for i, g := range c.Glyphs {
-		if int(g) == glyphID {
-			return i
+	if glyphID < 0 || glyphID > 0xffff {
+		return -1
+	}
+	if c.unsorted {
+		for i, g := range c.Glyphs {
+			if int(g) == glyphID {
+				return i
+			}
 		}
+		return -1
+	}
+	target := uint16(glyphID)
+	i := sort.Search(len(c.Glyphs), func(i int) bool {
+		return c.Glyphs[i] >= target
+	})
+	if i < len(c.Glyphs) && c.Glyphs[i] == target {
+		return i
 	}
 	return -1
 }
 
 type CoverageFormat2 struct {
-	Ranges []RangeRecord
+	Ranges   []RangeRecord
+	unsorted bool
 }
 
 type RangeRecord struct {
@@ -340,10 +378,23 @@ type RangeRecord struct {
 }
 
 func (c *CoverageFormat2) GetIndex(glyphID int) int {
-	for _, r := range c.Ranges {
-		if glyphID >= int(r.Start) && glyphID <= int(r.End) {
-			return int(r.StartCoverageIndex) + (glyphID - int(r.Start))
+	if glyphID < 0 || glyphID > 0xffff {
+		return -1
+	}
+	if c.unsorted {
+		for _, r := range c.Ranges {
+			if glyphID >= int(r.Start) && glyphID <= int(r.End) {
+				return int(r.StartCoverageIndex) + (glyphID - int(r.Start))
+			}
 		}
+		return -1
+	}
+	target := uint16(glyphID)
+	i := sort.Search(len(c.Ranges), func(i int) bool {
+		return c.Ranges[i].End >= target
+	})
+	if i < len(c.Ranges) && target >= c.Ranges[i].Start && target <= c.Ranges[i].End {
+		return int(c.Ranges[i].StartCoverageIndex) + int(target-c.Ranges[i].Start)
 	}
 	return -1
 }
@@ -373,7 +424,8 @@ func (c *ClassDefFormat1) GetClass(glyphID int) int {
 }
 
 type ClassDefFormat2 struct {
-	Ranges []ClassRangeRecord
+	Ranges   []ClassRangeRecord
+	unsorted bool
 }
 
 type ClassRangeRecord struct {
@@ -383,10 +435,23 @@ type ClassRangeRecord struct {
 }
 
 func (c *ClassDefFormat2) GetClass(glyphID int) int {
-	for _, r := range c.Ranges {
-		if glyphID >= int(r.Start) && glyphID <= int(r.End) {
-			return int(r.Class)
+	if glyphID < 0 || glyphID > 0xffff {
+		return 0
+	}
+	if c.unsorted {
+		for _, r := range c.Ranges {
+			if glyphID >= int(r.Start) && glyphID <= int(r.End) {
+				return int(r.Class)
+			}
 		}
+		return 0
+	}
+	target := uint16(glyphID)
+	i := sort.Search(len(c.Ranges), func(i int) bool {
+		return c.Ranges[i].End >= target
+	})
+	if i < len(c.Ranges) && target >= c.Ranges[i].Start && target <= c.Ranges[i].End {
+		return int(c.Ranges[i].Class)
 	}
 	return 0
 }
@@ -682,10 +747,15 @@ func parseCoverage(data []byte, offset int) (CoverageTable, error) {
 			return nil, fmt.Errorf("coverage format 1 too short")
 		}
 		glyphs := make([]uint16, int(count))
+		unsorted := false
 		for i := 0; i < int(count); i++ {
-			glyphs[i] = binary.BigEndian.Uint16(d[4+i*2 : 6+i*2])
+			g := binary.BigEndian.Uint16(d[4+i*2 : 6+i*2])
+			glyphs[i] = g
+			if i > 0 && g < glyphs[i-1] {
+				unsorted = true
+			}
 		}
-		return &CoverageFormat1{Glyphs: glyphs}, nil
+		return &CoverageFormat1{Glyphs: glyphs, unsorted: unsorted}, nil
 	} else if format == 2 {
 		if !hasBytesAt(data, offset, 4) {
 			return nil, fmt.Errorf("coverage table too short")
@@ -695,12 +765,16 @@ func parseCoverage(data []byte, offset int) (CoverageTable, error) {
 			return nil, fmt.Errorf("coverage format 2 too short")
 		}
 		ranges := make([]RangeRecord, int(count))
+		unsorted := false
 		for i := 0; i < int(count); i++ {
 			ranges[i].Start = binary.BigEndian.Uint16(d[4+i*6 : 6+i*6])
 			ranges[i].End = binary.BigEndian.Uint16(d[6+i*6 : 8+i*6])
 			ranges[i].StartCoverageIndex = binary.BigEndian.Uint16(d[8+i*6 : 10+i*6])
+			if ranges[i].Start > ranges[i].End || (i > 0 && ranges[i].Start <= ranges[i-1].End) {
+				unsorted = true
+			}
 		}
-		return &CoverageFormat2{Ranges: ranges}, nil
+		return &CoverageFormat2{Ranges: ranges, unsorted: unsorted}, nil
 	}
 	return nil, fmt.Errorf("unsupported coverage format: %d", format)
 }
@@ -741,12 +815,16 @@ func parseClassDef(data []byte, offset int) (ClassDefTable, error) {
 			return nil, fmt.Errorf("class definition format 2 ranges too short")
 		}
 		ranges := make([]ClassRangeRecord, int(classRangeCount))
+		unsorted := false
 		for i := 0; i < int(classRangeCount); i++ {
 			ranges[i].Start = binary.BigEndian.Uint16(d[4+i*6 : 6+i*6])
 			ranges[i].End = binary.BigEndian.Uint16(d[6+i*6 : 8+i*6])
 			ranges[i].Class = binary.BigEndian.Uint16(d[8+i*6 : 10+i*6])
+			if ranges[i].Start > ranges[i].End || (i > 0 && ranges[i].Start <= ranges[i-1].End) {
+				unsorted = true
+			}
 		}
-		return &ClassDefFormat2{Ranges: ranges}, nil
+		return &ClassDefFormat2{Ranges: ranges, unsorted: unsorted}, nil
 	}
 
 	return nil, fmt.Errorf("unsupported class definition format: %d", format)
@@ -816,4 +894,968 @@ func ValueRecordSize(format uint16) int {
 		}
 	}
 	return size
+}
+
+// --- Shared OpenType Contextual / Chaining Contextual Subtable Support (GSUB 5/6 & GPOS 7/8) ---
+
+type chainSubstRecord struct {
+	index       uint16
+	lookupIndex uint16
+}
+
+type glyphMatcher interface {
+	matchesGlyph(glyphID int) bool
+}
+
+type anyGlyphMatcher struct{}
+
+func (anyGlyphMatcher) matchesGlyph(int) bool {
+	return true
+}
+
+type exactGlyphMatcher uint16
+
+func (m exactGlyphMatcher) matchesGlyph(glyphID int) bool {
+	return glyphID == int(m)
+}
+
+type coverageGlyphMatcher struct {
+	coverage CoverageTable
+}
+
+func (m coverageGlyphMatcher) matchesGlyph(glyphID int) bool {
+	return m.coverage != nil && m.coverage.GetIndex(glyphID) >= 0
+}
+
+type coverageIndexGlyphMatcher struct {
+	coverage CoverageTable
+	index    int
+}
+
+func (m coverageIndexGlyphMatcher) matchesGlyph(glyphID int) bool {
+	return m.coverage != nil && m.coverage.GetIndex(glyphID) == m.index
+}
+
+type classGlyphMatcher struct {
+	classDef ClassDefTable
+	class    uint16
+}
+
+func (m classGlyphMatcher) matchesGlyph(glyphID int) bool {
+	return m.classDef != nil && m.classDef.GetClass(glyphID) == int(m.class)
+}
+
+type coverageClassGlyphMatcher struct {
+	coverage CoverageTable
+	classDef ClassDefTable
+	class    uint16
+}
+
+func (m coverageClassGlyphMatcher) matchesGlyph(glyphID int) bool {
+	return m.coverage != nil && m.coverage.GetIndex(glyphID) >= 0 && m.classDef != nil && m.classDef.GetClass(glyphID) == int(m.class)
+}
+
+type contextSubstRule struct {
+	backtrack    []glyphMatcher
+	input        []glyphMatcher
+	lookahead    []glyphMatcher
+	substRecords []chainSubstRecord
+}
+
+func (r *contextSubstRule) matches(glyphs []int, index int) bool {
+	_, ok := r.matchIndexes(nil, nil, glyphs, index, len(glyphs))
+	return ok
+}
+
+func (r *contextSubstRule) matchIndexes(gdef *GDEF, lookup *LookupTable, glyphs []int, index int, limit int) ([]int, bool) {
+	if limit > len(glyphs) {
+		limit = len(glyphs)
+	}
+	if r == nil || len(r.input) == 0 || index < 0 || index >= limit {
+		return nil, false
+	}
+	// Fast reject on first input glyph before any slice allocation or GDEF lookup.
+	first := r.input[0]
+	if first == nil || !first.matchesGlyph(glyphs[index]) {
+		return nil, false
+	}
+	if !lookupGlyphApplies(gdef, lookup, glyphs, index) {
+		return nil, false
+	}
+	var stackBuf [8]int
+	var inputIndexes []int
+	if len(r.input) <= len(stackBuf) {
+		inputIndexes = stackBuf[:len(r.input)]
+	} else {
+		inputIndexes = make([]int, len(r.input))
+	}
+	inputIndexes[0] = index
+	curr := index
+	for i := 1; i < len(r.input); i++ {
+		curr = nextLookupGlyphIndex(gdef, lookup, glyphs, curr+1)
+		if curr < 0 || curr >= limit {
+			return nil, false
+		}
+		matcher := r.input[i]
+		if matcher == nil || !matcher.matchesGlyph(glyphs[curr]) {
+			return nil, false
+		}
+		inputIndexes[i] = curr
+	}
+	// Backtrack sequence is stored in reverse order: backtrack[0] immediately precedes input[0].
+	curr = index
+	for _, matcher := range r.backtrack {
+		curr = prevLookupGlyphIndex(gdef, lookup, glyphs, curr-1)
+		if curr < 0 || matcher == nil || !matcher.matchesGlyph(glyphs[curr]) {
+			return nil, false
+		}
+	}
+	curr = inputIndexes[len(inputIndexes)-1]
+	for _, matcher := range r.lookahead {
+		curr = nextLookupGlyphIndex(gdef, lookup, glyphs, curr+1)
+		if curr < 0 || matcher == nil || !matcher.matchesGlyph(glyphs[curr]) {
+			return nil, false
+		}
+	}
+	out := make([]int, len(inputIndexes))
+	copy(out, inputIndexes)
+	return out, true
+}
+
+// parsedContextSubtable represents a single parsed GSUB 5/6 or GPOS 7/8 subtable
+// (Format 1, 2, or 3) with fast first-glyph dispatch and shared/memoized rule sets.
+type parsedContextSubtable struct {
+	valid         bool
+	format        uint16
+	coverage      CoverageTable
+	inputClassDef ClassDefTable
+	ruleSets      [][]*contextSubstRule // Format 1 (by coverage index) or Format 2 (by input class)
+	format3Rule   contextSubstRule      // Format 3
+}
+
+func (s *parsedContextSubtable) matchAt(gdef *GDEF, lookup *LookupTable, glyphs []int, index int, limit int) (*contextSubstRule, []int, bool) {
+	if !s.valid || index < 0 || index >= len(glyphs) {
+		return nil, nil, false
+	}
+	gid := glyphs[index]
+	switch s.format {
+	case 1:
+		if s.coverage == nil {
+			return nil, nil, false
+		}
+		covIdx := s.coverage.GetIndex(gid)
+		if covIdx < 0 || covIdx >= len(s.ruleSets) {
+			return nil, nil, false
+		}
+		rules := s.ruleSets[covIdx]
+		for _, rule := range rules {
+			if inputIndexes, ok := rule.matchIndexes(gdef, lookup, glyphs, index, limit); ok {
+				return rule, inputIndexes, true
+			}
+		}
+		return nil, nil, false
+	case 2:
+		if s.coverage == nil || s.coverage.GetIndex(gid) < 0 {
+			return nil, nil, false
+		}
+		cls := 0
+		if s.inputClassDef != nil {
+			cls = s.inputClassDef.GetClass(gid)
+		}
+		if cls < 0 || cls >= len(s.ruleSets) {
+			return nil, nil, false
+		}
+		rules := s.ruleSets[cls]
+		for _, rule := range rules {
+			if inputIndexes, ok := rule.matchIndexes(gdef, lookup, glyphs, index, limit); ok {
+				return rule, inputIndexes, true
+			}
+		}
+		return nil, nil, false
+	case 3:
+		if inputIndexes, ok := s.format3Rule.matchIndexes(gdef, lookup, glyphs, index, limit); ok {
+			return &s.format3Rule, inputIndexes, true
+		}
+		return nil, nil, false
+	default:
+		return nil, nil, false
+	}
+}
+
+func parseCoverageAtData(data []byte, base int, rel uint16) (CoverageTable, bool) {
+	if rel == 0 {
+		return nil, false
+	}
+	offset, ok := resolveOffset(base, rel)
+	if !ok {
+		return nil, false
+	}
+	coverage, err := parseCoverage(data, offset)
+	return coverage, err == nil
+}
+
+func parseOptionalClassDefAtData(data []byte, base int, rel uint16) (ClassDefTable, bool) {
+	if rel == 0 {
+		return zeroClassDef{}, true
+	}
+	offset, ok := resolveOffset(base, rel)
+	if !ok {
+		return nil, false
+	}
+	classDef, err := parseClassDef(data, offset)
+	return classDef, err == nil
+}
+
+func readSequenceLookupRecords(data []byte, offset int, count uint16) ([]chainSubstRecord, bool) {
+	if !hasBytesAt(data, offset, int(count)*4) {
+		return nil, false
+	}
+	records := make([]chainSubstRecord, int(count))
+	for i := 0; i < int(count); i++ {
+		recordOffset := offset + i*4
+		records[i] = chainSubstRecord{
+			index:       binary.BigEndian.Uint16(data[recordOffset : recordOffset+2]),
+			lookupIndex: binary.BigEndian.Uint16(data[recordOffset+2 : recordOffset+4]),
+		}
+	}
+	return records, true
+}
+
+func parseContextSubtableData(data []byte, off int) (parsedContextSubtable, bool) {
+	if !hasBytesAt(data, off, 2) {
+		return parsedContextSubtable{}, false
+	}
+	format := binary.BigEndian.Uint16(data[off : off+2])
+	switch format {
+	case 1:
+		return parseContextFormat1Data(data, off)
+	case 2:
+		return parseContextFormat2Data(data, off)
+	case 3:
+		return parseContextFormat3Data(data, off)
+	default:
+		return parsedContextSubtable{}, false
+	}
+}
+
+func parseChainingContextSubtableData(data []byte, off int) (parsedContextSubtable, bool) {
+	if !hasBytesAt(data, off, 2) {
+		return parsedContextSubtable{}, false
+	}
+	format := binary.BigEndian.Uint16(data[off : off+2])
+	switch format {
+	case 1:
+		return parseChainingContextFormat1Data(data, off)
+	case 2:
+		return parseChainingContextFormat2Data(data, off)
+	case 3:
+		return parseChainingContextFormat3Data(data, off)
+	default:
+		return parsedContextSubtable{}, false
+	}
+}
+
+func parseContextFormat1Data(data []byte, off int) (parsedContextSubtable, bool) {
+	if !hasBytesAt(data, off, 6) {
+		return parsedContextSubtable{}, false
+	}
+	d := data[off:]
+	coverage, ok := parseCoverageAtData(data, off, binary.BigEndian.Uint16(d[2:4]))
+	if !ok {
+		return parsedContextSubtable{}, false
+	}
+	subRuleSetCount := binary.BigEndian.Uint16(d[4:6])
+	if !hasBytesAt(data, off, 6+int(subRuleSetCount)*2) {
+		return parsedContextSubtable{}, false
+	}
+
+	ruleSets := make([][]*contextSubstRule, int(subRuleSetCount))
+	ruleSetCache := make(map[int][]*contextSubstRule)
+	ruleCache := make(map[int]*contextSubstRule)
+	totalParsedRules := 0
+	hasAny := false
+
+	for setIndex := 0; setIndex < int(subRuleSetCount); setIndex++ {
+		setRel := binary.BigEndian.Uint16(d[6+setIndex*2 : 8+setIndex*2])
+		if setRel == 0 {
+			continue
+		}
+		setOffset, ok := resolveOffset(off, setRel)
+		if !ok || !hasBytesAt(data, setOffset, 2) {
+			continue
+		}
+		if cachedSet, exists := ruleSetCache[setOffset]; exists {
+			if len(cachedSet) > 0 {
+				ruleSets[setIndex] = cachedSet
+				hasAny = true
+			}
+			continue
+		}
+		if totalParsedRules >= maxContextRulesPerSubtable {
+			break
+		}
+		subRuleCount := binary.BigEndian.Uint16(data[setOffset : setOffset+2])
+		if !hasBytesAt(data, setOffset, 2+int(subRuleCount)*2) {
+			ruleSetCache[setOffset] = nil
+			continue
+		}
+		capHint := int(subRuleCount)
+		if rem := maxContextRulesPerSubtable - totalParsedRules; capHint > rem {
+			capHint = rem
+		}
+		rules := make([]*contextSubstRule, 0, capHint)
+		seenRule := make(map[int]struct{})
+		for i := 0; i < int(subRuleCount) && totalParsedRules < maxContextRulesPerSubtable; i++ {
+			ruleRel := binary.BigEndian.Uint16(data[setOffset+2+i*2 : setOffset+4+i*2])
+			if ruleRel == 0 {
+				continue
+			}
+			ruleOffset, ok := resolveOffset(setOffset, ruleRel)
+			if !ok {
+				continue
+			}
+			if _, dup := seenRule[ruleOffset]; dup {
+				continue
+			}
+			seenRule[ruleOffset] = struct{}{}
+
+			rule, cached := ruleCache[ruleOffset]
+			if !cached {
+				parsed, ok := parseContextSubRuleData(data, ruleOffset, anyGlyphMatcher{})
+				if !ok {
+					ruleCache[ruleOffset] = nil
+					continue
+				}
+				rule = &parsed
+				ruleCache[ruleOffset] = rule
+			}
+			if rule == nil {
+				continue
+			}
+			rules = append(rules, rule)
+			totalParsedRules++
+		}
+		ruleSetCache[setOffset] = rules
+		if len(rules) > 0 {
+			ruleSets[setIndex] = rules
+			hasAny = true
+		}
+	}
+	if !hasAny {
+		return parsedContextSubtable{}, false
+	}
+	return parsedContextSubtable{
+		valid:    true,
+		format:   1,
+		coverage: coverage,
+		ruleSets: ruleSets,
+	}, true
+}
+
+func parseContextFormat2Data(data []byte, off int) (parsedContextSubtable, bool) {
+	if !hasBytesAt(data, off, 8) {
+		return parsedContextSubtable{}, false
+	}
+	d := data[off:]
+	coverage, ok := parseCoverageAtData(data, off, binary.BigEndian.Uint16(d[2:4]))
+	if !ok {
+		return parsedContextSubtable{}, false
+	}
+	classDef, ok := parseOptionalClassDefAtData(data, off, binary.BigEndian.Uint16(d[4:6]))
+	if !ok {
+		return parsedContextSubtable{}, false
+	}
+	subClassSetCount := binary.BigEndian.Uint16(d[6:8])
+	if !hasBytesAt(data, off, 8+int(subClassSetCount)*2) {
+		return parsedContextSubtable{}, false
+	}
+
+	ruleSets := make([][]*contextSubstRule, int(subClassSetCount))
+	ruleSetCache := make(map[int][]*contextSubstRule)
+	ruleCache := make(map[int]*contextSubstRule)
+	totalParsedRules := 0
+	hasAny := false
+
+	for setIndex := 0; setIndex < int(subClassSetCount); setIndex++ {
+		setRel := binary.BigEndian.Uint16(d[8+setIndex*2 : 10+setIndex*2])
+		if setRel == 0 {
+			continue
+		}
+		setOffset, ok := resolveOffset(off, setRel)
+		if !ok || !hasBytesAt(data, setOffset, 2) {
+			continue
+		}
+		if cachedSet, exists := ruleSetCache[setOffset]; exists {
+			if len(cachedSet) > 0 {
+				ruleSets[setIndex] = cachedSet
+				hasAny = true
+			}
+			continue
+		}
+		if totalParsedRules >= maxContextRulesPerSubtable {
+			break
+		}
+		subClassRuleCount := binary.BigEndian.Uint16(data[setOffset : setOffset+2])
+		if !hasBytesAt(data, setOffset, 2+int(subClassRuleCount)*2) {
+			ruleSetCache[setOffset] = nil
+			continue
+		}
+		capHint := int(subClassRuleCount)
+		if rem := maxContextRulesPerSubtable - totalParsedRules; capHint > rem {
+			capHint = rem
+		}
+		rules := make([]*contextSubstRule, 0, capHint)
+		seenRule := make(map[int]struct{})
+		for i := 0; i < int(subClassRuleCount) && totalParsedRules < maxContextRulesPerSubtable; i++ {
+			ruleRel := binary.BigEndian.Uint16(data[setOffset+2+i*2 : setOffset+4+i*2])
+			if ruleRel == 0 {
+				continue
+			}
+			ruleOffset, ok := resolveOffset(setOffset, ruleRel)
+			if !ok {
+				continue
+			}
+			if _, dup := seenRule[ruleOffset]; dup {
+				continue
+			}
+			seenRule[ruleOffset] = struct{}{}
+
+			rule, cached := ruleCache[ruleOffset]
+			if !cached {
+				parsed, ok := parseContextSubClassRuleData(data, ruleOffset, classDef, anyGlyphMatcher{})
+				if !ok {
+					ruleCache[ruleOffset] = nil
+					continue
+				}
+				rule = &parsed
+				ruleCache[ruleOffset] = rule
+			}
+			if rule == nil {
+				continue
+			}
+			rules = append(rules, rule)
+			totalParsedRules++
+		}
+		ruleSetCache[setOffset] = rules
+		if len(rules) > 0 {
+			ruleSets[setIndex] = rules
+			hasAny = true
+		}
+	}
+	if !hasAny {
+		return parsedContextSubtable{}, false
+	}
+	return parsedContextSubtable{
+		valid:         true,
+		format:        2,
+		coverage:      coverage,
+		inputClassDef: classDef,
+		ruleSets:      ruleSets,
+	}, true
+}
+
+func parseContextFormat3Data(data []byte, off int) (parsedContextSubtable, bool) {
+	if !hasBytesAt(data, off, 6) {
+		return parsedContextSubtable{}, false
+	}
+	d := data[off:]
+	glyphCount := binary.BigEndian.Uint16(d[2:4])
+	substCount := binary.BigEndian.Uint16(d[4:6])
+	if glyphCount == 0 || !hasBytesAt(data, off, 6+int(glyphCount)*2+int(substCount)*4) {
+		return parsedContextSubtable{}, false
+	}
+
+	covCache := make(map[uint16]CoverageTable)
+	input := make([]glyphMatcher, int(glyphCount))
+	for i := 0; i < int(glyphCount); i++ {
+		rel := binary.BigEndian.Uint16(d[6+i*2 : 8+i*2])
+		cov, cached := covCache[rel]
+		if !cached {
+			var ok bool
+			cov, ok = parseCoverageAtData(data, off, rel)
+			if !ok {
+				return parsedContextSubtable{}, false
+			}
+			covCache[rel] = cov
+		}
+		input[i] = coverageGlyphMatcher{coverage: cov}
+	}
+	records, ok := readSequenceLookupRecords(data, off+6+int(glyphCount)*2, substCount)
+	if !ok {
+		return parsedContextSubtable{}, false
+	}
+
+	return parsedContextSubtable{
+		valid:       true,
+		format:      3,
+		format3Rule: contextSubstRule{input: input, substRecords: records},
+	}, true
+}
+
+func parseChainingContextFormat1Data(data []byte, off int) (parsedContextSubtable, bool) {
+	if !hasBytesAt(data, off, 6) {
+		return parsedContextSubtable{}, false
+	}
+	d := data[off:]
+	coverage, ok := parseCoverageAtData(data, off, binary.BigEndian.Uint16(d[2:4]))
+	if !ok {
+		return parsedContextSubtable{}, false
+	}
+	chainSubRuleSetCount := binary.BigEndian.Uint16(d[4:6])
+	if !hasBytesAt(data, off, 6+int(chainSubRuleSetCount)*2) {
+		return parsedContextSubtable{}, false
+	}
+
+	ruleSets := make([][]*contextSubstRule, int(chainSubRuleSetCount))
+	ruleSetCache := make(map[int][]*contextSubstRule)
+	ruleCache := make(map[int]*contextSubstRule)
+	totalParsedRules := 0
+	hasAny := false
+
+	for setIndex := 0; setIndex < int(chainSubRuleSetCount); setIndex++ {
+		setRel := binary.BigEndian.Uint16(d[6+setIndex*2 : 8+setIndex*2])
+		if setRel == 0 {
+			continue
+		}
+		setOffset, ok := resolveOffset(off, setRel)
+		if !ok || !hasBytesAt(data, setOffset, 2) {
+			continue
+		}
+		if cachedSet, exists := ruleSetCache[setOffset]; exists {
+			if len(cachedSet) > 0 {
+				ruleSets[setIndex] = cachedSet
+				hasAny = true
+			}
+			continue
+		}
+		if totalParsedRules >= maxContextRulesPerSubtable {
+			break
+		}
+		chainSubRuleCount := binary.BigEndian.Uint16(data[setOffset : setOffset+2])
+		if !hasBytesAt(data, setOffset, 2+int(chainSubRuleCount)*2) {
+			ruleSetCache[setOffset] = nil
+			continue
+		}
+		capHint := int(chainSubRuleCount)
+		if rem := maxContextRulesPerSubtable - totalParsedRules; capHint > rem {
+			capHint = rem
+		}
+		rules := make([]*contextSubstRule, 0, capHint)
+		seenRule := make(map[int]struct{})
+		for i := 0; i < int(chainSubRuleCount) && totalParsedRules < maxContextRulesPerSubtable; i++ {
+			ruleRel := binary.BigEndian.Uint16(data[setOffset+2+i*2 : setOffset+4+i*2])
+			if ruleRel == 0 {
+				continue
+			}
+			ruleOffset, ok := resolveOffset(setOffset, ruleRel)
+			if !ok {
+				continue
+			}
+			if _, dup := seenRule[ruleOffset]; dup {
+				continue
+			}
+			seenRule[ruleOffset] = struct{}{}
+
+			rule, cached := ruleCache[ruleOffset]
+			if !cached {
+				parsed, ok := parseChainSubRuleData(data, ruleOffset, anyGlyphMatcher{})
+				if !ok {
+					ruleCache[ruleOffset] = nil
+					continue
+				}
+				rule = &parsed
+				ruleCache[ruleOffset] = rule
+			}
+			if rule == nil {
+				continue
+			}
+			rules = append(rules, rule)
+			totalParsedRules++
+		}
+		ruleSetCache[setOffset] = rules
+		if len(rules) > 0 {
+			ruleSets[setIndex] = rules
+			hasAny = true
+		}
+	}
+	if !hasAny {
+		return parsedContextSubtable{}, false
+	}
+	return parsedContextSubtable{
+		valid:    true,
+		format:   1,
+		coverage: coverage,
+		ruleSets: ruleSets,
+	}, true
+}
+
+func parseChainingContextFormat2Data(data []byte, off int) (parsedContextSubtable, bool) {
+	if !hasBytesAt(data, off, 12) {
+		return parsedContextSubtable{}, false
+	}
+	d := data[off:]
+	coverage, ok := parseCoverageAtData(data, off, binary.BigEndian.Uint16(d[2:4]))
+	if !ok {
+		return parsedContextSubtable{}, false
+	}
+	backtrackClassDef, ok := parseOptionalClassDefAtData(data, off, binary.BigEndian.Uint16(d[4:6]))
+	if !ok {
+		return parsedContextSubtable{}, false
+	}
+	inputClassDef, ok := parseOptionalClassDefAtData(data, off, binary.BigEndian.Uint16(d[6:8]))
+	if !ok {
+		return parsedContextSubtable{}, false
+	}
+	lookaheadClassDef, ok := parseOptionalClassDefAtData(data, off, binary.BigEndian.Uint16(d[8:10]))
+	if !ok {
+		return parsedContextSubtable{}, false
+	}
+	chainSubClassSetCount := binary.BigEndian.Uint16(d[10:12])
+	if !hasBytesAt(data, off, 12+int(chainSubClassSetCount)*2) {
+		return parsedContextSubtable{}, false
+	}
+
+	ruleSets := make([][]*contextSubstRule, int(chainSubClassSetCount))
+	ruleSetCache := make(map[int][]*contextSubstRule)
+	ruleCache := make(map[int]*contextSubstRule)
+	totalParsedRules := 0
+	hasAny := false
+
+	for setIndex := 0; setIndex < int(chainSubClassSetCount); setIndex++ {
+		setRel := binary.BigEndian.Uint16(d[12+setIndex*2 : 14+setIndex*2])
+		if setRel == 0 {
+			continue
+		}
+		setOffset, ok := resolveOffset(off, setRel)
+		if !ok || !hasBytesAt(data, setOffset, 2) {
+			continue
+		}
+		if cachedSet, exists := ruleSetCache[setOffset]; exists {
+			if len(cachedSet) > 0 {
+				ruleSets[setIndex] = cachedSet
+				hasAny = true
+			}
+			continue
+		}
+		if totalParsedRules >= maxContextRulesPerSubtable {
+			break
+		}
+		chainSubClassRuleCount := binary.BigEndian.Uint16(data[setOffset : setOffset+2])
+		if !hasBytesAt(data, setOffset, 2+int(chainSubClassRuleCount)*2) {
+			ruleSetCache[setOffset] = nil
+			continue
+		}
+		capHint := int(chainSubClassRuleCount)
+		if rem := maxContextRulesPerSubtable - totalParsedRules; capHint > rem {
+			capHint = rem
+		}
+		rules := make([]*contextSubstRule, 0, capHint)
+		seenRule := make(map[int]struct{})
+		for i := 0; i < int(chainSubClassRuleCount) && totalParsedRules < maxContextRulesPerSubtable; i++ {
+			ruleRel := binary.BigEndian.Uint16(data[setOffset+2+i*2 : setOffset+4+i*2])
+			if ruleRel == 0 {
+				continue
+			}
+			ruleOffset, ok := resolveOffset(setOffset, ruleRel)
+			if !ok {
+				continue
+			}
+			if _, dup := seenRule[ruleOffset]; dup {
+				continue
+			}
+			seenRule[ruleOffset] = struct{}{}
+
+			rule, cached := ruleCache[ruleOffset]
+			if !cached {
+				parsed, ok := parseChainSubClassRuleData(data, ruleOffset, backtrackClassDef, inputClassDef, lookaheadClassDef, anyGlyphMatcher{})
+				if !ok {
+					ruleCache[ruleOffset] = nil
+					continue
+				}
+				rule = &parsed
+				ruleCache[ruleOffset] = rule
+			}
+			if rule == nil {
+				continue
+			}
+			rules = append(rules, rule)
+			totalParsedRules++
+		}
+		ruleSetCache[setOffset] = rules
+		if len(rules) > 0 {
+			ruleSets[setIndex] = rules
+			hasAny = true
+		}
+	}
+	if !hasAny {
+		return parsedContextSubtable{}, false
+	}
+	return parsedContextSubtable{
+		valid:         true,
+		format:        2,
+		coverage:      coverage,
+		inputClassDef: inputClassDef,
+		ruleSets:      ruleSets,
+	}, true
+}
+
+func parseChainingContextFormat3Data(data []byte, off int) (parsedContextSubtable, bool) {
+	if !hasBytesAt(data, off, 4) {
+		return parsedContextSubtable{}, false
+	}
+
+	covCache := make(map[uint16]CoverageTable)
+	curr := 2
+	readCoverages := func() ([]glyphMatcher, bool) {
+		if !hasBytesAt(data, off+curr, 2) {
+			return nil, false
+		}
+		count := binary.BigEndian.Uint16(data[off+curr : off+curr+2])
+		curr += 2
+		if !hasBytesAt(data, off+curr, int(count)*2) {
+			return nil, false
+		}
+
+		coverages := make([]glyphMatcher, int(count))
+		for i := 0; i < int(count); i++ {
+			coverageRel := binary.BigEndian.Uint16(data[off+curr : off+curr+2])
+			curr += 2
+			cov, cached := covCache[coverageRel]
+			if !cached {
+				var ok bool
+				cov, ok = parseCoverageAtData(data, off, coverageRel)
+				if !ok {
+					return nil, false
+				}
+				covCache[coverageRel] = cov
+			}
+			coverages[i] = coverageGlyphMatcher{coverage: cov}
+		}
+		return coverages, true
+	}
+
+	backtrack, ok := readCoverages()
+	if !ok {
+		return parsedContextSubtable{}, false
+	}
+	input, ok := readCoverages()
+	if !ok || len(input) == 0 {
+		return parsedContextSubtable{}, false
+	}
+	lookahead, ok := readCoverages()
+	if !ok {
+		return parsedContextSubtable{}, false
+	}
+
+	if !hasBytesAt(data, off+curr, 2) {
+		return parsedContextSubtable{}, false
+	}
+	substCount := binary.BigEndian.Uint16(data[off+curr : off+curr+2])
+	curr += 2
+	records, ok := readSequenceLookupRecords(data, off+curr, substCount)
+	if !ok {
+		return parsedContextSubtable{}, false
+	}
+
+	return parsedContextSubtable{
+		valid:  true,
+		format: 3,
+		format3Rule: contextSubstRule{
+			backtrack:    backtrack,
+			input:        input,
+			lookahead:    lookahead,
+			substRecords: records,
+		},
+	}, true
+}
+
+func parseContextSubRuleData(data []byte, ruleOffset int, first glyphMatcher) (contextSubstRule, bool) {
+	if !hasBytesAt(data, ruleOffset, 4) {
+		return contextSubstRule{}, false
+	}
+	glyphCount := binary.BigEndian.Uint16(data[ruleOffset : ruleOffset+2])
+	substCount := binary.BigEndian.Uint16(data[ruleOffset+2 : ruleOffset+4])
+	if glyphCount == 0 {
+		return contextSubstRule{}, false
+	}
+	sequenceCount := int(glyphCount) - 1
+	if !hasBytesAt(data, ruleOffset, 4+sequenceCount*2+int(substCount)*4) {
+		return contextSubstRule{}, false
+	}
+
+	input := make([]glyphMatcher, int(glyphCount))
+	input[0] = first
+	for i := 0; i < sequenceCount; i++ {
+		input[i+1] = exactGlyphMatcher(binary.BigEndian.Uint16(data[ruleOffset+4+i*2 : ruleOffset+6+i*2]))
+	}
+	records, ok := readSequenceLookupRecords(data, ruleOffset+4+sequenceCount*2, substCount)
+	if !ok {
+		return contextSubstRule{}, false
+	}
+	return contextSubstRule{input: input, substRecords: records}, true
+}
+
+func parseContextSubClassRuleData(data []byte, ruleOffset int, classDef ClassDefTable, first glyphMatcher) (contextSubstRule, bool) {
+	if !hasBytesAt(data, ruleOffset, 4) {
+		return contextSubstRule{}, false
+	}
+	glyphCount := binary.BigEndian.Uint16(data[ruleOffset : ruleOffset+2])
+	substCount := binary.BigEndian.Uint16(data[ruleOffset+2 : ruleOffset+4])
+	if glyphCount == 0 {
+		return contextSubstRule{}, false
+	}
+	sequenceCount := int(glyphCount) - 1
+	if !hasBytesAt(data, ruleOffset, 4+sequenceCount*2+int(substCount)*4) {
+		return contextSubstRule{}, false
+	}
+
+	input := make([]glyphMatcher, int(glyphCount))
+	input[0] = first
+	for i := 0; i < sequenceCount; i++ {
+		input[i+1] = classGlyphMatcher{
+			classDef: classDef,
+			class:    binary.BigEndian.Uint16(data[ruleOffset+4+i*2 : ruleOffset+6+i*2]),
+		}
+	}
+	records, ok := readSequenceLookupRecords(data, ruleOffset+4+sequenceCount*2, substCount)
+	if !ok {
+		return contextSubstRule{}, false
+	}
+	return contextSubstRule{input: input, substRecords: records}, true
+}
+
+func parseChainSubRuleData(data []byte, ruleOffset int, first glyphMatcher) (contextSubstRule, bool) {
+	curr := ruleOffset
+	backtrack, ok := readExactGlyphMatchersData(data, &curr)
+	if !ok {
+		return contextSubstRule{}, false
+	}
+	input, ok := readChainInputExactGlyphMatchersData(data, &curr, first)
+	if !ok {
+		return contextSubstRule{}, false
+	}
+	lookahead, ok := readExactGlyphMatchersData(data, &curr)
+	if !ok {
+		return contextSubstRule{}, false
+	}
+	if !hasBytesAt(data, curr, 2) {
+		return contextSubstRule{}, false
+	}
+	substCount := binary.BigEndian.Uint16(data[curr : curr+2])
+	curr += 2
+	records, ok := readSequenceLookupRecords(data, curr, substCount)
+	if !ok {
+		return contextSubstRule{}, false
+	}
+	return contextSubstRule{backtrack: backtrack, input: input, lookahead: lookahead, substRecords: records}, true
+}
+
+func parseChainSubClassRuleData(data []byte, ruleOffset int, backtrackClassDef, inputClassDef, lookaheadClassDef ClassDefTable, first glyphMatcher) (contextSubstRule, bool) {
+	curr := ruleOffset
+	backtrack, ok := readClassGlyphMatchersData(data, &curr, backtrackClassDef)
+	if !ok {
+		return contextSubstRule{}, false
+	}
+	input, ok := readChainInputClassGlyphMatchersData(data, &curr, inputClassDef, first)
+	if !ok {
+		return contextSubstRule{}, false
+	}
+	lookahead, ok := readClassGlyphMatchersData(data, &curr, lookaheadClassDef)
+	if !ok {
+		return contextSubstRule{}, false
+	}
+	if !hasBytesAt(data, curr, 2) {
+		return contextSubstRule{}, false
+	}
+	substCount := binary.BigEndian.Uint16(data[curr : curr+2])
+	curr += 2
+	records, ok := readSequenceLookupRecords(data, curr, substCount)
+	if !ok {
+		return contextSubstRule{}, false
+	}
+	return contextSubstRule{backtrack: backtrack, input: input, lookahead: lookahead, substRecords: records}, true
+}
+
+func readExactGlyphMatchersData(data []byte, curr *int) ([]glyphMatcher, bool) {
+	if !hasBytesAt(data, *curr, 2) {
+		return nil, false
+	}
+	count := binary.BigEndian.Uint16(data[*curr : *curr+2])
+	*curr += 2
+	if !hasBytesAt(data, *curr, int(count)*2) {
+		return nil, false
+	}
+	matchers := make([]glyphMatcher, int(count))
+	for i := 0; i < int(count); i++ {
+		matchers[i] = exactGlyphMatcher(binary.BigEndian.Uint16(data[*curr+i*2 : *curr+i*2+2]))
+	}
+	*curr += int(count) * 2
+	return matchers, true
+}
+
+func readChainInputExactGlyphMatchersData(data []byte, curr *int, first glyphMatcher) ([]glyphMatcher, bool) {
+	if !hasBytesAt(data, *curr, 2) {
+		return nil, false
+	}
+	count := binary.BigEndian.Uint16(data[*curr : *curr+2])
+	*curr += 2
+	if count == 0 {
+		return nil, false
+	}
+	suffixCount := int(count) - 1
+	if !hasBytesAt(data, *curr, suffixCount*2) {
+		return nil, false
+	}
+	matchers := make([]glyphMatcher, int(count))
+	matchers[0] = first
+	for i := 0; i < suffixCount; i++ {
+		matchers[i+1] = exactGlyphMatcher(binary.BigEndian.Uint16(data[*curr+i*2 : *curr+i*2+2]))
+	}
+	*curr += suffixCount * 2
+	return matchers, true
+}
+
+func readClassGlyphMatchersData(data []byte, curr *int, classDef ClassDefTable) ([]glyphMatcher, bool) {
+	if !hasBytesAt(data, *curr, 2) {
+		return nil, false
+	}
+	count := binary.BigEndian.Uint16(data[*curr : *curr+2])
+	*curr += 2
+	if !hasBytesAt(data, *curr, int(count)*2) {
+		return nil, false
+	}
+	matchers := make([]glyphMatcher, int(count))
+	for i := 0; i < int(count); i++ {
+		matchers[i] = classGlyphMatcher{
+			classDef: classDef,
+			class:    binary.BigEndian.Uint16(data[*curr+i*2 : *curr+i*2+2]),
+		}
+	}
+	*curr += int(count) * 2
+	return matchers, true
+}
+
+func readChainInputClassGlyphMatchersData(data []byte, curr *int, classDef ClassDefTable, first glyphMatcher) ([]glyphMatcher, bool) {
+	if !hasBytesAt(data, *curr, 2) {
+		return nil, false
+	}
+	count := binary.BigEndian.Uint16(data[*curr : *curr+2])
+	*curr += 2
+	if count == 0 {
+		return nil, false
+	}
+	suffixCount := int(count) - 1
+	if !hasBytesAt(data, *curr, suffixCount*2) {
+		return nil, false
+	}
+	matchers := make([]glyphMatcher, int(count))
+	matchers[0] = first
+	for i := 0; i < suffixCount; i++ {
+		matchers[i+1] = classGlyphMatcher{
+			classDef: classDef,
+			class:    binary.BigEndian.Uint16(data[*curr+i*2 : *curr+i*2+2]),
+		}
+	}
+	*curr += suffixCount * 2
+	return matchers, true
 }

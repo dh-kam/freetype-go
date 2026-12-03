@@ -266,7 +266,7 @@ func TestRound26Dot6FreeTypePixRound(t *testing.T) {
 		{31, 0},
 		{32, 64},
 		{-31, 0},
-		{-32, 0},    // FreeType FT_PIX_ROUND(-32) == 0 (rounds half-pixel ties toward +inf)
+		{-32, 0}, // FreeType FT_PIX_ROUND(-32) == 0 (rounds half-pixel ties toward +inf)
 		{-33, -64},
 		{-288, -256}, // -4.5px -> -4.0px (e.g. JetBrainsMono 24px 'g' descender)
 		{-480, -448}, // -7.5px -> -7.0px (e.g. FiraCode 34px 'g' descender)
@@ -531,5 +531,238 @@ func TestAFCJKLightStemDeltaAndNoBlueFallback(t *testing.T) {
 		if aligned.Points[i] != origPts[i] {
 			t.Fatalf("aligned icon point %d moved: got %+v, want %+v", i, aligned.Points[i], origPts[i])
 		}
+	}
+}
+
+func TestLightHinterAFNearMergesAndSuppressesMicroSteps(t *testing.T) {
+	// 1. Short step (dy=-13 <= nearLimit=15 at 24px) before a long horizontal bar
+	// (like FiraCode 24px 'e' pt[23]->pt[24]->pt[0]): anchor-to-successor is
+	// (-560, -13), which satisfies |dx| >= 14*|dy|, so the near point merges into
+	// the horizontal segment with midpoint pos = (368 + 381) >> 1 = 374.
+	nearMerge := &core.Outline{
+		Points: []api.Vector{
+			{X: 260, Y: 368}, // [0] end of bar
+			{X: 260, Y: 0},   // [1] bottom-left
+			{X: 820, Y: 0},   // [2] bottom-right
+			{X: 820, Y: 600}, // [3] top-right
+			{X: 260, Y: 600}, // [4] top-left
+			{X: 260, Y: 470}, // [5] inner crossbar top-left
+			{X: 820, Y: 470}, // [6] inner crossbar top-right
+			{X: 820, Y: 381}, // [7] near predecessor (13 units above [8])
+			{X: 820, Y: 368}, // [8] start of bar
+		},
+		Tags:     []byte{1, 1, 1, 1, 1, 1, 1, 0, 1},
+		Contours: []int{8},
+	}
+	metrics24 := &LightFontMetrics{
+		PreScaledY: true,
+		YScaleFix:  49152,
+		StdHW26:    100,
+		BlueZones: []LightBlueZone{
+			{Ref: 0, Shoot: -15, Fitted: 0, ShootFitted: 0, HasShootFitted: true, IsTop: false},
+			{Ref: 600, Shoot: 600, Fitted: 576, ShootFitted: 576, HasShootFitted: true, IsTop: true},
+		},
+	}
+	if err := NewLightHinter().HintWithMetrics(nearMerge, 24, metrics24); err != nil {
+		t.Fatalf("HintWithMetrics(nearMerge) failed: %v", err)
+	}
+	// [7] must be pulled into the horizontal segment along with [8] and [0].
+	if nearMerge.Points[7].Y != nearMerge.Points[8].Y || nearMerge.Points[8].Y != nearMerge.Points[0].Y {
+		t.Fatalf("near predecessor not merged into segment: pt7=%d pt8=%d pt0=%d",
+			nearMerge.Points[7].Y, nearMerge.Points[8].Y, nearMerge.Points[0].Y)
+	}
+
+	// 2. Short step (dy=-24 <= nearLimit=30 at 48px) before a shorter foot where
+	// anchor-to-successor (-289, -24) fails |dx| >= 14*|dy| (289 < 336), matching
+	// Roboto 48px 'a' pt[23]->pt[24]->pt[25]: NO baseline edge is emitted at Y=0,
+	// so [pt24, pt25] interpolate upward with the bowl bottom (-30 -> 0, delta +30).
+	nearSuppress := &core.Outline{
+		Points: []api.Vector{
+			// Bowl-like CW contour with round bottom at Y=-30 and near-preceded foot at Y=0.
+			{X: 100, Y: 1653},
+			{X: 1500, Y: 1653},
+			{X: 1503, Y: 24},  // [2] near predecessor (24 <= 30)
+			{X: 1503, Y: 0},   // [3] foot right
+			{X: 1214, Y: 0},   // [4] foot left (dx=-289, combined dy=-24 -> dirNone)
+			{X: 1100, Y: 200}, // [5] notch
+			{X: 845, Y: -30},  // [6] bowl bottom right
+			{X: 548, Y: -30},  // [7] bowl bottom left
+			{X: 100, Y: 400},  // [8] left side
+		},
+		Tags:     []byte{1, 1, 1, 1, 1, 1, 0, 0, 1},
+		Contours: []int{8},
+	}
+	metrics48 := &LightFontMetrics{
+		PreScaledY: true,
+		YScaleFix:  98304,
+		StdHW26:    240,
+		BlueZones: []LightBlueZone{
+			{Ref: 0, Shoot: -30, Fitted: 0, IsTop: false},
+			{Ref: 1653, Shoot: 1653, Fitted: 1664, IsTop: true},
+		},
+	}
+	if err := NewLightHinter().HintWithMetrics(nearSuppress, 48, metrics48); err != nil {
+		t.Fatalf("HintWithMetrics(nearSuppress) failed: %v", err)
+	}
+	if nearSuppress.Points[3].Y <= 0 || nearSuppress.Points[4].Y <= 0 {
+		t.Fatalf("near-suppressed foot snapped to baseline 0 unexpectedly: pt3=%d pt4=%d, want > 0",
+			nearSuppress.Points[3].Y, nearSuppress.Points[4].Y)
+	}
+
+	// 3. Manhattan near check (like Merriweather 34px 't' pt[12]->pt[13]->pt[14]):
+	// dx=4, dy=18 gives Euclidean 18.4 <= 21 but Manhattan |4|+|18| = 22 > 21,
+	// so the top horizontal bar [13..14] must NOT be suppressed.
+	manhattanKeep := &core.Outline{
+		Points: []api.Vector{
+			{X: 300, Y: 0},
+			{X: 316, Y: 1504}, // [1]
+			{X: 320, Y: 1522}, // [2] dx=+4, dy=+18 -> |dx|+|dy|=22 > nearLimit(34)=21
+			{X: 448, Y: 1522}, // [3] top bar right
+			{X: 453, Y: 0},    // [4]
+		},
+		Tags:     []byte{1, 0, 1, 1, 1},
+		Contours: []int{4},
+	}
+	metrics34 := &LightFontMetrics{
+		PreScaledY: true,
+		YScaleFix:  70000,
+		StdHW26:    140,
+		BlueZones: []LightBlueZone{
+			{Ref: 0, Shoot: 0, Fitted: 0, IsTop: false},
+			{Ref: 1522, Shoot: 1522, Fitted: 1536, IsTop: true},
+		},
+	}
+	if err := NewLightHinter().HintWithMetrics(manhattanKeep, 34, metrics34); err != nil {
+		t.Fatalf("HintWithMetrics(manhattanKeep) failed: %v", err)
+	}
+	if manhattanKeep.Points[2].Y != 1536 || manhattanKeep.Points[3].Y != 1536 {
+		t.Fatalf("Manhattan-separated top bar suppressed: pt2=%d pt3=%d, want 1536",
+			manhattanKeep.Points[2].Y, manhattanKeep.Points[3].Y)
+	}
+}
+
+func TestComputeAFHorizontalEdgesOutlineOrderAndFposPreservation(t *testing.T) {
+	// Emulate OpenSans 24px 'm' where a round arch top at Y=837 wraps around
+	// contour index 0 (first in outline order) and a flat leg top at Y=822
+	// appears later within edgeDistThresh=16 (837-822=15 < 16).
+	// FreeType keeps the wrapping round segment first and preserves edge.fpos=837
+	// rather than overwriting it with 822.
+	pts := []api.Vector{
+		{X: 500, Y: 837}, // [0] middle of round top segment
+		{X: 700, Y: 837}, // [1] end of round top segment
+		{X: 700, Y: 0},   // [2]
+		{X: 600, Y: 0},   // [3]
+		{X: 600, Y: 732}, // [4] inner arch
+		{X: 400, Y: 732}, // [5]
+		{X: 400, Y: 0},   // [6]
+		{X: 131, Y: 0},   // [7]
+		{X: 131, Y: 822}, // [8] flat leg top
+		{X: 232, Y: 822}, // [9]
+		{X: 300, Y: 700}, // [10] crotch
+		{X: 450, Y: 837}, // [11] start of round top segment (wraps to [0])
+	}
+	tags := []byte{1, 0, 1, 1, 0, 0, 1, 1, 1, 1, 1, 0}
+	contours := []int{11}
+	inDir := make([]afDir, len(pts))
+	outDir := make([]afDir, len(pts))
+	for i := range pts {
+		prev := (i + len(pts) - 1) % len(pts)
+		next := (i + 1) % len(pts)
+		inDir[i] = afComputeDir(pts[i].X-pts[prev].X, pts[i].Y-pts[prev].Y)
+		outDir[i] = afComputeDir(pts[next].X-pts[i].X, pts[next].Y-pts[i].Y)
+	}
+	segs := detectAFHorizontalSegments(pts, tags, contours, inDir, outDir, true)
+	if len(segs) == 0 || segs[0].pos != 837 {
+		t.Fatalf("expected wrapping round segment (pos=837) first in outline order, got segs=%+v", segs)
+	}
+	edges := computeAFHorizontalEdges(segs, 16)
+	var topEdge *afLightEdge
+	for i := range edges {
+		if edges[i].isTop {
+			topEdge = &edges[i]
+			break
+		}
+	}
+	if topEdge == nil {
+		t.Fatalf("no top edge found")
+	}
+	if topEdge.fpos != 837 {
+		t.Fatalf("merged top edge fpos = %d, want 837 (must not be overwritten by later flat segment 822)", topEdge.fpos)
+	}
+	if !topEdge.isRound {
+		t.Fatalf("merged top edge isRound = false, want true (roundCnt=1 >= flatCnt=1)")
+	}
+}
+
+func TestLinkAFHorizontalSegmentsThresholdAndMaxSpan(t *testing.T) {
+	// 1. Narrow overlap >= len_threshold (23 >= 6 at 24px, like FiraCode 24px ';')
+	// must link as a stem when distance <= 0.80 EM.
+	segs := []afLightSeg{
+		{pos: -279, minX: 321, maxX: 440, dir: afDirLeft, isTop: false, link: -1, serif: -1},
+		{pos: 256, minX: 417, maxX: 526, dir: afDirRight, isTop: true, link: -1, serif: -1},
+	}
+	linkAFHorizontalSegments(segs, (24*64*4)/5, 24*64/3, (24*64)/256, 24)
+	if segs[0].link != 1 || segs[1].link != 0 {
+		t.Fatalf("expected semicolon comma segments to mutually link, got link0=%d link1=%d", segs[0].link, segs[1].link)
+	}
+
+	// 2. Full-height span > 0.80 EM (like OpenSans 24px '(' spanning 1340 > 1228)
+	// must NOT form a stem link.
+	parenSegs := []afLightSeg{
+		{pos: -243, minX: 287, maxX: 405, dir: afDirLeft, isTop: false, link: -1, serif: -1},
+		{pos: 1097, minX: 287, maxX: 407, dir: afDirRight, isTop: true, link: -1, serif: -1},
+	}
+	linkAFHorizontalSegments(parenSegs, (24*64*4)/5, 24*64/3, (24*64)/256, 24)
+	if parenSegs[0].link != -1 || parenSegs[1].link != -1 {
+		t.Fatalf("expected tall parenthesis (>0.80 EM) not to link, got link0=%d link1=%d", parenSegs[0].link, parenSegs[1].link)
+	}
+}
+
+func TestHintAFEdgesLightLowerAnchorOnBlueTopStem(t *testing.T) {
+	// Emulate JetBrainsMono 24px ';':
+	//   edges[0] = comma bottom (-256, unlinked)
+	//   edges[1] = comma top (242, unlinked)
+	//   edges[2] = dot bottom (656, linked to edges[3])
+	//   edges[3] = dot top (896, blue-aligned)
+	// Pass 2 aligns edges[2] from edges[3] and moves anchor down to edges[2] (656),
+	// so Pass 4 snaps edges[0] to 656 + roundHalf(-256 - 656) = 656 - 896 = -240.
+	edges := []afLightEdge{
+		{fpos: -256, pos: -256, isTop: false, link: -1, serif: -1, minX: 261, maxX: 384},
+		{fpos: 242, pos: 242, isTop: true, link: -1, serif: -1, minX: 384, maxX: 584},
+		{fpos: 656, pos: 656, isTop: false, link: 3, serif: -1, minX: 395, maxX: 527},
+		{fpos: 896, pos: 896, isTop: true, isBlue: true, isDone: true, link: 2, serif: -1, minX: 396, maxX: 525},
+	}
+	hintAFEdgesLight(edges, true, 160)
+	if edges[0].pos != -240 {
+		t.Fatalf("semicolon comma bottom pos = %d, want -240 (anchored on dot bottom 656)", edges[0].pos)
+	}
+	if edges[1].pos != 249 {
+		t.Fatalf("semicolon comma top pos = %d, want 249 (interpolated between -240 and 656)", edges[1].pos)
+	}
+}
+
+func TestAFCJKDuplicatePointWeakAndMidpointFloor(t *testing.T) {
+	// Emulate FA6 U+F000 inner triangle cutout where contour point [0] and last
+	// point [4] share identical coordinates (1088, 1007) while top edge shifts +14.
+	// Both [0] (idx==0) and [4] (zero-length step to [0]) must be weak and IUP
+	// with the top edge's +14 shift (1007 -> 1021).
+	outline := &core.Outline{
+		Points: []api.Vector{
+			// Outer CW box with top bar shifted by +14 (1632 -> 1646 via CJK stem)
+			{X: 0, Y: 0}, {X: 0, Y: 1632}, {X: 2000, Y: 1632}, {X: 2000, Y: 0},
+			// Inner triangle with duplicate apex at [4] and [8]
+			{X: 1088, Y: 1007}, // [4] idx==0 (weak)
+			{X: 463, Y: 1632},  // [5]
+			{X: 1713, Y: 1632}, // [6]
+			{X: 1088, Y: 1007}, // [7] duplicate of [4] (weak via immNext==curr)
+		},
+		Tags:     []byte{1, 1, 1, 1, 1, 1, 1, 1},
+		Contours: []int{3, 7},
+	}
+	if err := NewLightHinter().HintWithMetrics(outline, 34, &LightFontMetrics{}); err != nil {
+		t.Fatalf("HintWithMetrics(duplicate apex) failed: %v", err)
+	}
+	if outline.Points[4].Y != outline.Points[7].Y {
+		t.Fatalf("duplicate apex points diverged: pt4=%d pt7=%d", outline.Points[4].Y, outline.Points[7].Y)
 	}
 }

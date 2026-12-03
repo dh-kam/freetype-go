@@ -128,10 +128,7 @@ func (t *AvarTable) MapCoord(axisIndex int, coord float32) float32 {
 
 	start := segmentMap[0]
 	if coord <= start.FromCoord {
-		if coord == start.FromCoord {
-			return clampNormalizedCoord(start.ToCoord)
-		}
-		return coord
+		return clampNormalizedCoord(start.ToCoord)
 	}
 
 	for i := 1; i < len(segmentMap); i++ {
@@ -147,7 +144,7 @@ func (t *AvarTable) MapCoord(axisIndex int, coord float32) float32 {
 		}
 		start = end
 	}
-	return coord
+	return clampNormalizedCoord(start.ToCoord)
 }
 
 func interpolateAvarCoord(start, end AxisValueMap, coord float32) float32 {
@@ -255,6 +252,9 @@ func (ve *VariationEngine) normalize(val Fixed, axis AxisRecord) float32 {
 }
 
 func clampNormalizedCoord(coord float32) float32 {
+	if math.IsNaN(float64(coord)) {
+		return 0
+	}
 	if coord < -1 {
 		return -1
 	}
@@ -268,42 +268,42 @@ func (ve *VariationEngine) GetAdvanceDelta(glyphIndex int) int32 {
 	if ve.Hvar == nil {
 		return 0
 	}
-	return int32(ve.Hvar.GetAdvanceDelta(glyphIndex, ve.Coords))
+	return roundVariationDelta(ve.Hvar.GetAdvanceDelta(glyphIndex, ve.Coords))
 }
 
 func (ve *VariationEngine) GetLSBDelta(glyphIndex int) int32 {
 	if ve.Hvar == nil {
 		return 0
 	}
-	return int32(ve.Hvar.GetLSBDelta(glyphIndex, ve.Coords))
+	return roundVariationDelta(ve.Hvar.GetLSBDelta(glyphIndex, ve.Coords))
 }
 
 func (ve *VariationEngine) GetAdvanceHeightDelta(glyphIndex int) int32 {
 	if ve.Vvar == nil {
 		return 0
 	}
-	return int32(ve.Vvar.GetAdvanceHeightDelta(glyphIndex, ve.Coords))
+	return roundVariationDelta(ve.Vvar.GetAdvanceHeightDelta(glyphIndex, ve.Coords))
 }
 
 func (ve *VariationEngine) GetTSBDelta(glyphIndex int) int32 {
 	if ve.Vvar == nil {
 		return 0
 	}
-	return int32(ve.Vvar.GetTSBDelta(glyphIndex, ve.Coords))
+	return roundVariationDelta(ve.Vvar.GetTSBDelta(glyphIndex, ve.Coords))
 }
 
 func (ve *VariationEngine) GetBSBDelta(glyphIndex int) int32 {
 	if ve.Vvar == nil {
 		return 0
 	}
-	return int32(ve.Vvar.GetBSBDelta(glyphIndex, ve.Coords))
+	return roundVariationDelta(ve.Vvar.GetBSBDelta(glyphIndex, ve.Coords))
 }
 
 func (ve *VariationEngine) GetVOrgDelta(glyphIndex int) int32 {
 	if ve.Vvar == nil {
 		return 0
 	}
-	return int32(ve.Vvar.GetVOrgDelta(glyphIndex, ve.Coords))
+	return roundVariationDelta(ve.Vvar.GetVOrgDelta(glyphIndex, ve.Coords))
 }
 
 func (ve *VariationEngine) ApplyCVTDeltas(cvt []int32) error {
@@ -502,8 +502,8 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 	}
 
 	for i := range deltas {
-		deltas[i].X = int32(deltasX[i] * 64) // Convert back to 26.6
-		deltas[i].Y = int32(deltasY[i] * 64)
+		deltas[i].X = roundVariationDelta64(float64(deltasX[i]) * 64.0) // Convert back to 26.6
+		deltas[i].Y = roundVariationDelta64(float64(deltasY[i]) * 64.0)
 	}
 	return deltas, nil
 }
@@ -1071,6 +1071,8 @@ func calculateScalar(region []VariationRegion, coords []float32) float32 {
 	return scalar
 }
 
+const maxIVSTotalDeltaEntries = 4 << 20 // 4,194,304 entries (~16 MiB)
+
 func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, error) {
 	if !hasRange(s, offset, 8) {
 		return nil, errors.New("ItemVariationStore header truncated")
@@ -1103,6 +1105,9 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 	if regionCount&0x8000 != 0 {
 		return nil, errors.New("ItemVariationStore region count reserved bit set")
 	}
+	if int64(regionCount)*int64(axisCount) > maxIVSTotalDeltaEntries {
+		return nil, errors.New("ItemVariationStore region list exceeds maximum entry limit")
+	}
 	regionListSize := int64(4) + int64(regionCount)*int64(axisCount)*6
 	if !hasRange(s, rlOff, regionListSize) {
 		return nil, errors.New("ItemVariationStore region list truncated")
@@ -1127,12 +1132,19 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 		}
 	}
 
-	// Parse Variation Data
+	// Parse Variation Data with offset memoization and cumulative entry cap.
+	parsedData := make(map[uint32]VariationData)
+	var totalDeltaEntries int64
 	for i := 0; i < int(dataCount); i++ {
-		if dataOffsets[i] == 0 {
+		relOff := dataOffsets[i]
+		if relOff == 0 {
 			continue
 		}
-		dOff := offset + int64(dataOffsets[i])
+		if cached, ok := parsedData[relOff]; ok {
+			ivs.Data[i] = cached
+			continue
+		}
+		dOff := offset + int64(relOff)
 		if !hasRange(s, dOff, 6) {
 			return nil, errors.New("ItemVariationData header truncated")
 		}
@@ -1152,6 +1164,12 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 		if !hasRange(s, dOff+6+regionIndicesSize, int64(itemCount)*rowSize) {
 			return nil, errors.New("ItemVariationData delta sets truncated")
 		}
+		entries := int64(itemCount) + int64(itemCount)*int64(regionIndexCount)
+		if entries < 0 || totalDeltaEntries+entries > maxIVSTotalDeltaEntries {
+			return nil, errors.New("ItemVariationStore exceeds maximum delta entry limit")
+		}
+		totalDeltaEntries += entries
+
 		data := &ivs.Data[i]
 		data.ItemCount = itemCount
 		data.ShortDeltaCount = wordDeltaCount
@@ -1191,6 +1209,7 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 				}
 			}
 		}
+		parsedData[relOff] = *data
 	}
 
 	return ivs, nil
@@ -1807,14 +1826,14 @@ func unpackVariationDeltaValues(s api.Stream, offset int64, count int, numPoints
 }
 
 func roundVariationDelta(delta float32) int32 {
-	f := float64(delta)
+	return roundVariationDelta64(float64(delta))
+}
+
+func roundVariationDelta64(f float64) int32 {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0
 	}
-	if delta >= 0 {
-		return int32(delta + 0.5)
-	}
-	return int32(delta - 0.5)
+	return int32(math.Round(f))
 }
 
 func readUint16(s api.Stream, off int64) (uint16, error) {

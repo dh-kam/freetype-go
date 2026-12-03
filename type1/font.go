@@ -293,6 +293,8 @@ func parseType1LenIV(data []byte) (int, bool, error) {
 	return lenIV, true, nil
 }
 
+const maxType1Subrs = 65536
+
 func parseType1Subrs(data []byte, lenIV int) ([][]byte, error) {
 	start := findPSToken(data, "/Subrs", 0)
 	if start < 0 {
@@ -305,7 +307,10 @@ func parseType1Subrs(data []byte, lenIV int) ([][]byte, error) {
 
 	declaredCount := 0
 	if tok, _, _, ok := readPSToken(data, start+len("/Subrs")); ok {
-		if count, err := strconv.Atoi(tok); err == nil && count > 0 {
+		if count, err := strconv.Atoi(tok); err == nil {
+			if count < 0 || count > maxType1Subrs {
+				return nil, fmt.Errorf("Type 1 Subrs count %d exceeds limit %d", count, maxType1Subrs)
+			}
 			declaredCount = count
 		}
 	}
@@ -333,7 +338,7 @@ func parseType1Subrs(data []byte, lenIV int) ([][]byte, error) {
 			continue
 		}
 		idx, err := strconv.Atoi(idxTok)
-		if err != nil || idx < 0 {
+		if err != nil || idx < 0 || idx >= maxType1Subrs {
 			return nil, errors.New("invalid Type 1 Subrs index")
 		}
 		length, err := strconv.Atoi(lengthTok)
@@ -499,7 +504,10 @@ func readPSToken(data []byte, pos int) (token string, start, end int, ok bool) {
 		depth := 1
 		for pos < len(data) && depth > 0 {
 			if data[pos] == '\\' {
-				pos += 2
+				pos++
+				if pos < len(data) {
+					pos++
+				}
 				continue
 			}
 			if data[pos] == '(' {

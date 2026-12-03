@@ -54,8 +54,8 @@ type PCFMetrics struct {
 
 const (
 	maxPCFTableCount      = 4096
-	maxPCFBitmapDimension = 16384
-	maxPCFBitmapPixels    = 64 << 20
+	maxPCFBitmapDimension = maxBitmapFontGlyphDim
+	maxPCFBitmapPixels    = maxBitmapFontGlyphBytes
 )
 
 type PCF struct {
@@ -295,7 +295,7 @@ func (p *PCF) GetBitmaps() ([]api.Bitmap, error) {
 	glyphPadIndex := int(format & PCF_GLYPH_PAD_MASK)
 	glyphPad := 1 << glyphPadIndex
 	bitmapSize := bitmapSizes[glyphPadIndex]
-	if uint64(bitmapSize) > avail-headerBytes {
+	if uint64(bitmapSize) > avail-headerBytes || uint64(bitmapSize) > maxBitmapFontTotalBytes {
 		return nil, fmt.Errorf("bitmap data size %d exceeds remaining bytes %d", bitmapSize, avail-headerBytes)
 	}
 
@@ -305,6 +305,7 @@ func (p *PCF) GetBitmaps() ([]api.Bitmap, error) {
 	}
 
 	bitmaps := make([]api.Bitmap, int(glyphCount))
+	var totalBitmapBytes uint64
 	for i := uint32(0); i < glyphCount; i++ {
 		m := p.Metrics[i]
 		w := int(m.Right) - int(m.Left)
@@ -315,8 +316,15 @@ func (p *PCF) GetBitmaps() ([]api.Bitmap, error) {
 		if h <= 0 {
 			h = 1
 		}
-		if w > maxPCFBitmapDimension || h > maxPCFBitmapDimension || uint64(w)*uint64(h) > maxPCFBitmapPixels {
+		if w > maxPCFBitmapDimension || h > maxPCFBitmapDimension {
 			return nil, fmt.Errorf("glyph %d bitmap dimensions %dx%d exceed limits", i, w, h)
+		}
+		glyphBytes := uint64(w) * uint64(h)
+		if glyphBytes > maxPCFBitmapPixels {
+			return nil, fmt.Errorf("glyph %d bitmap size %d exceeds per-glyph limit %d", i, glyphBytes, maxPCFBitmapPixels)
+		}
+		if glyphBytes > maxBitmapFontTotalBytes || totalBitmapBytes > maxBitmapFontTotalBytes-glyphBytes {
+			return nil, fmt.Errorf("PCF cumulative bitmap allocation exceeds limit %d", maxBitmapFontTotalBytes)
 		}
 		rowBytes := (w + 7) >> 3
 		paddedRowBytes := alignPCFRow(rowBytes, glyphPad)
@@ -324,6 +332,7 @@ func (p *PCF) GetBitmaps() ([]api.Bitmap, error) {
 		if uint64(offsets[i]) > uint64(len(bitmapData)) || bytesNeeded > uint64(len(bitmapData))-uint64(offsets[i]) {
 			return nil, fmt.Errorf("glyph %d bitmap: offset %d needs %d bytes, have %d", i, offsets[i], bytesNeeded, len(bitmapData))
 		}
+		totalBitmapBytes += glyphBytes
 		bm := core.NewBitmap(w, h)
 		bm.SetPixelMode(api.MODE_MONO)
 		if err := unpackPCFBitmap(bm.GetBuffer(), bm.GetPitch(), w, h, bitmapData, offsets[i], glyphPad, format); err != nil {

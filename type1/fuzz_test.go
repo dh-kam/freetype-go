@@ -10,6 +10,7 @@ func FuzzParseFont(f *testing.F) {
 	f.Add([]byte("%!PS-AdobeFont-1.0: Missing 1.0\n/FontName /Missing def\n"))
 	f.Add(type1RobustnessPFA(type1RobustnessValidPrivate()))
 	f.Add(type1RobustnessPFB(type1RobustnessValidPrivate()))
+	f.Add([]byte("eexec d803371aec262a13a99e893c011235c0d3b9cc0da0cdd0x0c36e\n000"))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) > type1FuzzMaxInput {

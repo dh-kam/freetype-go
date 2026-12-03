@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/color"
 	"github.com/dh-kam/freetype-go/core"
 )
@@ -254,4 +255,124 @@ func TestFaceRenderColorGlyph_EndToEndSFNT(t *testing.T) {
 		}(i%2 == 0)
 	}
 	wg.Wait()
+}
+
+func TestFaceRenderColorGlyph_PaintTransformWireOrderAndSubFUnitPrecision(t *testing.T) {
+	// Verify clone26Dot6Outline preserves sub-FUnit 1/64 fractional precision while
+	// trimming trailing phantom points.
+	raw := &core.Outline{
+		Points: []api.Vector{
+			{X: 16, Y: 32},   // (0.25, 0.5) FUnits
+			{X: 6416, Y: 48}, // (100.25, 0.75) FUnits
+			{X: 9999, Y: 9999},
+		},
+		Tags:     []byte{1, 1, 1},
+		Contours: []int{1},
+	}
+	cloned := clone26Dot6Outline(raw, 2)
+	if len(cloned.Points) != 2 || cloned.Points[0] != (api.Vector{X: 16, Y: 32}) || cloned.Points[1] != (api.Vector{X: 6416, Y: 48}) {
+		t.Fatalf("clone26Dot6Outline lost fractional 26.6 coordinates: %+v", cloned.Points)
+	}
+	// Verify faceOutlineLoader satisfies color.Outline26Dot6Loader.
+	var _ color.Outline26Dot6Loader = faceOutlineLoader{}
+
+	// End-to-end SFNT test with binary COLR v1 PaintTransform:
+	// Glyph 1: asymmetric rectangle [0, 0] - [1000, 400]
+	// Affine2x3 wire order: xx=0, yx=1, xy=-1, yy=0, dx=500, dy=0 (all Fixed 16.16)
+	// Maps (x, y) -> (-y + 500, x), so [0,1000]x[0,400] -> [100,500]x[0,1000]!
+	g1 := buildRectSimpleGlyph(0, 0, 1000, 400)
+	loca := make([]byte, 12)
+	binary.BigEndian.PutUint32(loca[0:4], 0)
+	binary.BigEndian.PutUint32(loca[4:8], 0)
+	binary.BigEndian.PutUint32(loca[8:12], uint32(len(g1)))
+
+	head := make([]byte, 54)
+	head[1] = 1
+	head[12], head[13], head[14], head[15] = 0x5F, 0x0F, 0x3C, 0xF5
+	binary.BigEndian.PutUint16(head[18:20], 1000)
+	binary.BigEndian.PutUint16(head[50:52], 1)
+
+	maxp := make([]byte, 32)
+	maxp[1] = 1
+	binary.BigEndian.PutUint16(maxp[4:6], 2)
+
+	hhea := make([]byte, 36)
+	hhea[1] = 1
+	binary.BigEndian.PutUint16(hhea[34:36], 2)
+
+	hmtx := make([]byte, 8)
+	binary.BigEndian.PutUint16(hmtx[0:2], 1000)
+	binary.BigEndian.PutUint16(hmtx[4:6], 1000)
+
+	cpal := buildTestCPALTable([]color.RGBA{{R: 255, G: 0, B: 0, A: 255}})
+
+	var cb bytes.Buffer
+	wu16 := func(v uint16) { _ = binary.Write(&cb, binary.BigEndian, v) }
+	wu32 := func(v uint32) { _ = binary.Write(&cb, binary.BigEndian, v) }
+	wFixed := func(v int32) { _ = binary.Write(&cb, binary.BigEndian, v*65536) }
+	wOff24 := func(v uint32) { cb.Write([]byte{byte(v >> 16), byte(v >> 8), byte(v)}) }
+
+	wu16(1)
+	wu16(0)
+	wu32(0)
+	wu32(0)
+	wu16(0)
+	wu32(34)
+	wu32(0)
+	wu32(0)
+	wu32(0)
+	wu32(0)
+	wu32(1)
+	wu16(1)
+	wu32(10)
+	cb.WriteByte(12) // PaintTransform
+	wOff24(7)
+	wOff24(18)
+	cb.WriteByte(10) // PaintGlyph
+	wOff24(6)
+	wu16(1)
+	cb.WriteByte(2) // PaintSolid
+	wu16(0)
+	_ = binary.Write(&cb, binary.BigEndian, int16(16384))
+	// Affine2x3 wire order: xx, yx, xy, yy, dx, dy
+	wFixed(0)
+	wFixed(1)
+	wFixed(-1)
+	wFixed(0)
+	wFixed(500)
+	wFixed(0)
+
+	fontBytes := buildSFNTTestData(t, []sfntTestTable{
+		{tag: "COLR", data: cb.Bytes()},
+		{tag: "CPAL", data: cpal},
+		{tag: "glyf", data: g1},
+		{tag: "head", data: head},
+		{tag: "hhea", data: hhea},
+		{tag: "hmtx", data: hmtx},
+		{tag: "loca", data: loca},
+		{tag: "maxp", data: maxp},
+	})
+
+	loader := NewLoader(&mockSystem{})
+	apiFace, err := loader.LoadFace(core.NewMemoryStream(fontBytes))
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	face := apiFace.(*Face)
+	if err := face.SetPixelSizes(100, 100); err != nil {
+		t.Fatalf("SetPixelSizes failed: %v", err)
+	}
+
+	canvas := color.Rect{MinX: 0, MinY: 0, MaxX: 100, MaxY: 100}
+	img, err := face.RenderColorGlyph(1, color.RenderOptions{Canvas: &canvas})
+	if err != nil {
+		t.Fatalf("RenderColorGlyph PaintTransform failed: %v", err)
+	}
+	// Transformed box in 100px EM is X=[10, 50], Y_up=[0, 100] -> top-down X=[10, 50], Y=[0, 100).
+	if got := img.At(30, 50); got != (color.RGBA{R: 255, G: 0, B: 0, A: 255}) {
+		t.Fatalf("expected rotated+translated pixel at (30,50) to be red, got %+v", got)
+	}
+	if got := img.At(70, 50); got != (color.RGBA{}) {
+		t.Fatalf("expected pixel outside transformed box at (70,50) to be transparent, got %+v", got)
+	}
 }

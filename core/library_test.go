@@ -2,6 +2,8 @@ package core
 
 import (
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/dh-kam/freetype-go/api"
@@ -126,4 +128,57 @@ func (*coreTestFace) GetGlyphMetrics(glyphIndex int) (advance int32, lsb int32, 
 }
 func (*coreTestFace) Shape(text string) ([]int, []api.Vector) {
 	return nil, nil
+}
+
+type concurrentTestDriver struct {
+	lib     *Library
+	handles bool
+	face    api.Face
+	loads   atomic.Int64
+}
+
+func (d *concurrentTestDriver) Handles(stream api.Stream) bool {
+	return d.handles
+}
+
+func (d *concurrentTestDriver) LoadFace(stream api.Stream) (api.Face, error) {
+	// Verify registry lock is not held during driver I/O by reading Drivers().
+	_ = d.lib.Drivers()
+	d.loads.Add(1)
+	return d.face, nil
+}
+
+func TestLibraryConcurrentRegistrationAndLoadFace(t *testing.T) {
+	lib := NewLibrary()
+	face := &coreTestFace{}
+	match := &concurrentTestDriver{lib: lib, handles: true, face: face}
+	lib.AddDriver(match)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				lib.AddModule(struct{ id, iter int }{id, i})
+				lib.AddDriver(&concurrentTestDriver{lib: lib, handles: false})
+				_ = lib.Modules()
+				_ = lib.Drivers()
+				got, err := lib.LoadFace(NewMemoryStream([]byte{1, 2, 3}))
+				if err != nil {
+					t.Errorf("concurrent LoadFace failed: %v", err)
+					return
+				}
+				if got != face {
+					t.Errorf("concurrent LoadFace returned unexpected face")
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	if match.loads.Load() != 8*40 {
+		t.Fatalf("match driver loads = %d, want %d", match.loads.Load(), 8*40)
+	}
 }

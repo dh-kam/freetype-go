@@ -592,3 +592,163 @@ func TestSDKCanvas2DGammaConfigWiring(t *testing.T) {
 		t.Fatal("disabled GammaConfig GammaLUT() != nil, want nil")
 	}
 }
+
+func TestSDKHintingNoneDisablesHinting(t *testing.T) {
+	// Canvas2D with HintingNone must disable renderer hinting so HintOutline leaves
+	// non-grid-aligned Y coordinates untouched.
+	c2dHinted, err := freetype.New(api.Canvas2DConfig())
+	if err != nil {
+		t.Fatalf("New(Canvas2DConfig) error = %v", err)
+	}
+	c2dUnhinted, err := freetype.New(api.Canvas2DConfig().With(api.WithHintingMode(api.HintingNone)))
+	if err != nil {
+		t.Fatalf("New(Canvas2D + HintingNone) error = %v", err)
+	}
+
+	c2dRend, ok := c2dUnhinted.Renderer().(*raster.Canvas2DRenderer)
+	if !ok {
+		t.Fatalf("Renderer() = %T, want *raster.Canvas2DRenderer", c2dUnhinted.Renderer())
+	}
+	if c2dRend.HintingEnabled() {
+		t.Fatal("Canvas2DRenderer.HintingEnabled() = true for HintingNone, want false")
+	}
+
+	makeOutline := func() *core.Outline {
+		return &core.Outline{
+			Points: []api.Vector{
+				{X: 0, Y: 19},
+				{X: 256, Y: 19},
+				{X: 256, Y: 531},
+				{X: 0, Y: 531},
+			},
+			Tags:     []byte{1, 1, 1, 1},
+			Contours: []int{3},
+		}
+	}
+	orig := makeOutline()
+	unhintedOut := makeOutline()
+	hintedOut := makeOutline()
+
+	req := api.RenderRequest{PointCount: 4, PPEM: 16, LoadFlags: api.LoadDefault}
+	if err := c2dUnhinted.Renderer().HintOutline(unhintedOut, req); err != nil {
+		t.Fatalf("unhinted HintOutline error = %v", err)
+	}
+	if err := c2dHinted.Renderer().HintOutline(hintedOut, req); err != nil {
+		t.Fatalf("hinted HintOutline error = %v", err)
+	}
+	if !reflect.DeepEqual(unhintedOut.Points, orig.Points) {
+		t.Fatalf("HintingNone modified outline points: got %+v, want %+v", unhintedOut.Points, orig.Points)
+	}
+	if reflect.DeepEqual(hintedOut.Points, orig.Points) {
+		t.Fatalf("expected Canvas2D hinted outline to snap Y coordinates, but points remained %+v", hintedOut.Points)
+	}
+
+	// End-to-end face loading on Canvas2D + HintingNone vs explicit LoadNoHinting.
+	ttfBytes := buildTestTTF(t, 1000, 100, 17, 700, 683, 800)
+	faceUnhinted, err := c2dUnhinted.LoadFaceFromBytes(ttfBytes)
+	if err != nil {
+		t.Fatalf("c2dUnhinted.LoadFaceFromBytes failed: %v", err)
+	}
+	if err := faceUnhinted.SetPixelSizes(16, 16); err != nil {
+		t.Fatalf("SetPixelSizes failed: %v", err)
+	}
+	slotFromConfig, err := faceUnhinted.LoadGlyph(1, api.LoadDefault|api.LoadRender)
+	if err != nil {
+		t.Fatalf("LoadGlyph(LoadDefault|LoadRender) failed: %v", err)
+	}
+
+	faceHinted, err := c2dHinted.LoadFaceFromBytes(ttfBytes)
+	if err != nil {
+		t.Fatalf("c2dHinted.LoadFaceFromBytes failed: %v", err)
+	}
+	if err := faceHinted.SetPixelSizes(16, 16); err != nil {
+		t.Fatalf("SetPixelSizes failed: %v", err)
+	}
+	slotExplicitNoHint, err := faceHinted.LoadGlyph(1, api.LoadDefault|api.LoadNoHinting|api.LoadRender)
+	if err != nil {
+		t.Fatalf("LoadGlyph(LoadNoHinting|LoadRender) failed: %v", err)
+	}
+	if !reflect.DeepEqual(slotFromConfig.GetOutline().GetPoints(), slotExplicitNoHint.GetOutline().GetPoints()) {
+		t.Fatalf("HintingNone LoadGlyph outline = %+v, want explicit LoadNoHinting %+v",
+			slotFromConfig.GetOutline().GetPoints(), slotExplicitNoHint.GetOutline().GetPoints())
+	}
+
+	// Partial zero-Profile config with HintingNone must still register default drivers
+	// and disable hinting cleanly.
+	partialEng, err := freetype.New(api.Config{
+		Hinting: api.HintingConfig{Mode: api.HintingNone},
+	})
+	if err != nil {
+		t.Fatalf("New(partial HintingNone) failed: %v", err)
+	}
+	ftRend, ok := partialEng.Renderer().(*raster.FreeTypeRenderer)
+	if !ok {
+		t.Fatalf("partial engine renderer = %T, want *raster.FreeTypeRenderer", partialEng.Renderer())
+	}
+	if ftRend.HintingEnabled() {
+		t.Fatal("FreeTypeRenderer.HintingEnabled() = true for HintingNone, want false")
+	}
+	partialFace, err := partialEng.LoadFaceFromBytes(ttfBytes)
+	if err != nil {
+		t.Fatalf("partial HintingNone LoadFaceFromBytes failed: %v", err)
+	}
+	if err := partialFace.SetPixelSizes(16, 16); err != nil {
+		t.Fatalf("partialFace.SetPixelSizes failed: %v", err)
+	}
+	if _, err := partialFace.LoadGlyph(1, api.LoadDefault|api.LoadRender); err != nil {
+		t.Fatalf("partialFace.LoadGlyph failed: %v", err)
+	}
+}
+
+func TestSDKCanvas2DConcurrentGammaAndSubpixelMutation(t *testing.T) {
+	eng, err := freetype.NewCanvas2D()
+	if err != nil {
+		t.Fatalf("NewCanvas2D() error = %v", err)
+	}
+	c2d, ok := eng.Renderer().(*raster.Canvas2DRenderer)
+	if !ok {
+		t.Fatalf("Renderer() = %T, want *raster.Canvas2DRenderer", eng.Renderer())
+	}
+	ttfBytes := buildTestTTF(t, 1000, 100, -50, 700, 650, 800)
+	lut1 := raster.SkiaLinuxBlackMaskLUT()
+	lut2 := raster.BuildSkiaMaskGammaLUT(0, 2.0, 0.3)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			face, err := eng.LoadFaceFromBytes(ttfBytes)
+			if err != nil {
+				t.Errorf("concurrent LoadFaceFromBytes failed: %v", err)
+				return
+			}
+			if err := face.SetPixelSizes(20, 20); err != nil {
+				t.Errorf("concurrent SetPixelSizes failed: %v", err)
+				return
+			}
+			for i := 0; i < 30; i++ {
+				if (id+i)%3 == 0 {
+					c2d.SetGammaLUT(&lut1)
+				} else if (id+i)%3 == 1 {
+					c2d.SetGammaLUT(&lut2)
+				} else {
+					c2d.SetGammaLUT(nil)
+				}
+				c2d.SetSubpixelPositioning((id+i)%2 == 0)
+				_ = c2d.SupportsSubpixelPositioning()
+				_ = c2d.GammaLUT()
+				slot, err := face.LoadGlyph(1, api.LoadDefault|api.LoadRender)
+				if err != nil {
+					t.Errorf("concurrent LoadGlyph failed: %v", err)
+					return
+				}
+				if slot == nil || slot.GetBitmap() == nil {
+					t.Errorf("concurrent LoadGlyph returned nil bitmap")
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}

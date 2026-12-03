@@ -1,6 +1,8 @@
 package raster
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/dh-kam/freetype-go/api"
@@ -227,4 +229,134 @@ func TestCloneOutlineWithF26Dot6MidpointsAndShift(t *testing.T) {
 	if !found23 {
 		t.Errorf("missing negative trunc-toward-zero F26Dot6 midpoint %+v in %+v", wantMid23, expanded.Points)
 	}
+}
+
+type countingHinter struct {
+	calls atomic.Int64
+}
+
+func (h *countingHinter) Hint(outline api.Outline, size int32) error {
+	h.calls.Add(1)
+	return nil
+}
+
+func TestRenderersSetHintingEnabled(t *testing.T) {
+	outline := &core.Outline{
+		Points: []api.Vector{
+			{X: 0, Y: 10},
+			{X: 256, Y: 10},
+			{X: 256, Y: 520},
+			{X: 0, Y: 520},
+		},
+		Tags:     []byte{1, 1, 1, 1},
+		Contours: []int{3},
+	}
+
+	ftHinter := &countingHinter{}
+	ft := NewFreeTypeRendererWithServices(nil, ftHinter)
+	if !ft.HintingEnabled() {
+		t.Fatal("FreeTypeRenderer.HintingEnabled() = false, want true by default")
+	}
+	ft.SetHintingEnabled(false)
+	if ft.HintingEnabled() {
+		t.Fatal("FreeTypeRenderer.HintingEnabled() = true, want false after SetHintingEnabled(false)")
+	}
+	if err := ft.HintOutline(outline, api.RenderRequest{PPEM: 16, LoadFlags: api.LoadForceAutohint}); err != nil {
+		t.Fatalf("FreeTypeRenderer.HintOutline failed: %v", err)
+	}
+	if ftHinter.calls.Load() != 0 {
+		t.Fatalf("FreeTypeRenderer called hinter %d times while hinting disabled, want 0", ftHinter.calls.Load())
+	}
+	ft.SetHintingEnabled(true)
+	if err := ft.HintOutline(outline, api.RenderRequest{PPEM: 16, LoadFlags: api.LoadForceAutohint}); err != nil {
+		t.Fatalf("FreeTypeRenderer.HintOutline failed after re-enable: %v", err)
+	}
+	if ftHinter.calls.Load() != 1 {
+		t.Fatalf("FreeTypeRenderer called hinter %d times after re-enable, want 1", ftHinter.calls.Load())
+	}
+
+	c2dHinter := &countingHinter{}
+	c2d := NewCanvas2DRendererWithServices(nil, c2dHinter)
+	if !c2d.HintingEnabled() {
+		t.Fatal("Canvas2DRenderer.HintingEnabled() = false, want true by default")
+	}
+	c2d.SetHintingEnabled(false)
+	if c2d.HintingEnabled() {
+		t.Fatal("Canvas2DRenderer.HintingEnabled() = true, want false after SetHintingEnabled(false)")
+	}
+	if err := c2d.HintOutline(outline, api.RenderRequest{PPEM: 16, LoadFlags: api.LoadDefault}); err != nil {
+		t.Fatalf("Canvas2DRenderer.HintOutline failed: %v", err)
+	}
+	if c2dHinter.calls.Load() != 0 {
+		t.Fatalf("Canvas2DRenderer called hinter %d times while hinting disabled, want 0", c2dHinter.calls.Load())
+	}
+	c2d.SetHintingEnabled(true)
+	if err := c2d.HintOutline(outline, api.RenderRequest{PPEM: 16, LoadFlags: api.LoadDefault}); err != nil {
+		t.Fatalf("Canvas2DRenderer.HintOutline failed after re-enable: %v", err)
+	}
+	if c2dHinter.calls.Load() != 1 {
+		t.Fatalf("Canvas2DRenderer called hinter %d times after re-enable, want 1", c2dHinter.calls.Load())
+	}
+}
+
+func TestCanvas2DRendererConcurrentAccess(t *testing.T) {
+	// Deliberately start with a zero-value Canvas2DRenderer (lightHinter == nil)
+	// to exercise concurrent lazy lightHinter initialization alongside mutations
+	// to gammaLUT, subpixelPositioning, and hintingDisabled.
+	c2d := &Canvas2DRenderer{rasterizer: NewSkiaSuperScanRasterizer()}
+	lutA := SkiaLinuxBlackMaskLUT()
+	lutB := BuildSkiaMaskGammaLUT(0, 1.8, 0.4)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				if (id+i)%3 == 0 {
+					c2d.SetGammaLUT(&lutA)
+				} else if (id+i)%3 == 1 {
+					c2d.SetGammaLUT(&lutB)
+				} else {
+					c2d.SetGammaLUT(nil)
+				}
+				_ = c2d.GammaLUT()
+				c2d.SetSubpixelPositioning((id+i)%2 == 0)
+				_ = c2d.SupportsSubpixelPositioning()
+				_, _ = c2d.QuantizeSubpixelOffset(int32(i * 17))
+				c2d.SetHintingEnabled((id+i)%4 != 0)
+				_ = c2d.HintingEnabled()
+
+				outline := &core.Outline{
+					Points: []api.Vector{
+						{X: 16, Y: 10},
+						{X: 144, Y: 10},
+						{X: 144, Y: 260},
+						{X: 16, Y: 260},
+					},
+					Tags:     []byte{1, 1, 1, 1},
+					Contours: []int{3},
+				}
+				if err := c2d.HintOutline(outline, api.RenderRequest{PPEM: 16, LoadFlags: api.LoadDefault}); err != nil {
+					t.Errorf("concurrent HintOutline failed: %v", err)
+					return
+				}
+				bmp, err := c2d.RenderOutline(outline, api.RenderRequest{
+					PointCount: 4,
+					Mode:       api.RenderModeNormal,
+					LoadFlags:  api.LoadRender,
+					PPEM:       16,
+				})
+				if err != nil {
+					t.Errorf("concurrent RenderOutline failed: %v", err)
+					return
+				}
+				if bmp == nil || bmp.GetWidth() == 0 {
+					t.Errorf("concurrent RenderOutline returned empty bitmap")
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }
