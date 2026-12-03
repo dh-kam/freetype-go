@@ -78,6 +78,9 @@ func (h *LightHinter) HintWithMetrics(outline api.Outline, size int32, metrics *
 		}
 	}
 
+	if len(blueZones) == 0 {
+		return hintAFCJKOutlineLight(points, tags, contours, size)
+	}
 	return hintLightOutlineFreeType(points, tags, contours, size, blueZones, stdHW26, yScaleFix)
 }
 
@@ -161,6 +164,11 @@ type snappedYEdge struct {
 // rounding half-pixel ties toward +infinity (e.g. -32 -> 0, -288 -> -256).
 func round26Dot6(v int32) int32 {
 	return (v + 32) &^ 63
+}
+
+// roundHalf26Dot6 rounds to the nearest half-pixel (32-unit) grid point.
+func roundHalf26Dot6(v int32) int32 {
+	return (v + 16) &^ 31
 }
 
 func detectHorizontalFeatures(points []api.Vector, tags []byte, contours []int) []lightFeature {
@@ -746,13 +754,15 @@ func afComputeDir(dx, dy int32) afDir {
 	}
 	adx := abs(dx)
 	ady := abs(dy)
-	if adx >= 12*ady {
+	// Match FreeType afhints.c af_direction_compute:
+	// "value 14 is heuristic, corresponding to approx. 4.1 degrees".
+	if adx >= 14*ady {
 		if dx > 0 {
 			return afDirRight
 		}
 		return afDirLeft
 	}
-	if ady >= 12*adx {
+	if ady >= 14*adx {
 		if dy > 0 {
 			return afDirUp
 		}
@@ -852,14 +862,13 @@ func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, 
 				isWeak[i] = true
 				continue
 			}
-			// An on-curve point is weak if its incoming and outgoing directions
-			// match along a cardinal axis (not afDirNone — sharp diagonal corners
-			// like the inner apex of 'A' or slash corners of '0' are strong points
-			// in FreeType af_glyph_hints_reload), or if it is smooth/collinear
-			// between its neighbors.
-			if inDir[i] == outDir[i] && inDir[i] != afDirNone {
+			// Match FreeType afhints.c af_glyph_hints_reload:
+			// An on-curve point is weak when its incoming and outgoing cardinal
+			// directions match or oppose, or when the corner is flat
+			// (ft_corner_is_flat).
+			if (inDir[i] == outDir[i] || inDir[i] == -outDir[i]) && inDir[i] != afDirNone {
 				isWeak[i] = true
-			} else if isPointSmoothWeak(points[prev], points[i], points[next]) {
+			} else if inDir[i] == afDirNone && outDir[i] == afDirNone && (idx == 0 || ftCornerIsFlat(dxIn, dyIn, dxOut, dyOut)) {
 				isWeak[i] = true
 			}
 		}
@@ -873,10 +882,11 @@ func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, 
 	}
 
 	// 3. Link opposite-direction overlapping segments into stems and serifs.
-	// Allow local horizontal stems up to maxSerifW with any positive X-overlap,
-	// and allow tall vertical-span stems up to 1.0*EM (e.g. '+' and ';') only
-	// when the overlapping faces have genuine width so tiny crotch notches in
-	// 'g', 'b', 'p', 'm' do not form spurious long-range mutual stems.
+	// Allow local horizontal stems up to maxSerifW with overlap >= lenThreshold
+	// (matching FreeType aflatin.c AF_LATIN_CONSTANT(metrics, 8)), and allow
+	// tall vertical-span stems up to 1.0*EM (e.g. '+' and ';') only when the
+	// overlapping faces have genuine width so tiny crotch notches in 'g', 'b',
+	// 'p', 'm' do not form spurious long-range mutual stems.
 	maxSerifW := int32(4 * 64)
 	if s := size * 64 / 3; s > maxSerifW {
 		maxSerifW = s
@@ -892,10 +902,21 @@ func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, 
 	linkAFHorizontalSegments(segs, maxTallW, maxSerifW, minTallOverlap)
 
 	// 4. Cluster same-direction segments into horizontal edges.
-	// Estimate horizontal stem thickness from linked segments (matching
-	// FreeType's stdw / 5 edge_distance_threshold so serif hairlines don't
-	// collapse flat and round top zones while sans-serif arches do).
-	edgeDistThresh := estimateAFEdgeDistThreshold(segs, size, maxSerifW)
+	// Match FreeType aflatin.c af_latin_hints_compute_edges: use font-level
+	// stdHW / 5 (capped at 64/4 = 16) when available, falling back to a glyph
+	// stem estimate when stdHW26 is absent.
+	var edgeDistThresh int32
+	if stdHW26 > 0 {
+		edgeDistThresh = stdHW26 / 5
+		if edgeDistThresh < 1 {
+			edgeDistThresh = 1
+		}
+		if edgeDistThresh > 16 {
+			edgeDistThresh = 16
+		}
+	} else {
+		edgeDistThresh = estimateAFEdgeDistThreshold(segs, size, maxSerifW)
+	}
 	edges := computeAFHorizontalEdges(segs, edgeDistThresh)
 	if len(edges) == 0 {
 		return nil
@@ -999,30 +1020,21 @@ func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, 
 	return nil
 }
 
-func isPointSmoothWeak(prev, cur, next api.Vector) bool {
-	// If cur is a strict local Y extremum (peak or valley), it is NOT weak.
-	if (cur.Y > prev.Y && cur.Y > next.Y) || (cur.Y < prev.Y && cur.Y < next.Y) {
-		return false
+// ftCornerIsFlat matches FreeType's src/base/ftcalc.c ft_corner_is_flat:
+// returns true when (d_in + d_out - d_hypot) < (d_hypot >> 4) using FT_HYPOT.
+func ftCornerIsFlat(inX, inY, outX, outY int32) bool {
+	ftHypot := func(x, y int32) int64 {
+		ax := int64(abs(x))
+		ay := int64(abs(y))
+		if ax > ay {
+			return ax + ((3 * ay) >> 3)
+		}
+		return ay + ((3 * ax) >> 3)
 	}
-	// If cur is monotonic in Y and the angle between incoming and outgoing
-	// vectors is nearly straight (dot > 0 and small cross product), mark weak.
-	dx1 := int64(cur.X - prev.X)
-	dy1 := int64(cur.Y - prev.Y)
-	dx2 := int64(next.X - cur.X)
-	dy2 := int64(next.Y - cur.Y)
-	if (dx1 == 0 && dy1 == 0) || (dx2 == 0 && dy2 == 0) {
-		return true
-	}
-	dot := dx1*dx2 + dy1*dy2
-	if dot <= 0 {
-		return false
-	}
-	cross := dx1*dy2 - dy1*dx2
-	if cross < 0 {
-		cross = -cross
-	}
-	// sin(theta) < ~1/8 => smooth transition along curve/stroke.
-	return cross*8 < dot
+	dIn := ftHypot(inX, inY)
+	dOut := ftHypot(outX, outY)
+	dHypot := ftHypot(inX+outX, inY+outY)
+	return (dIn + dOut - dHypot) < (dHypot >> 4)
 }
 
 func detectAFHorizontalSegments(points []api.Vector, tags []byte, contours []int, inDir, outDir []afDir, cwOuter bool) []afLightSeg {
@@ -1341,13 +1353,13 @@ func computeAFHorizontalEdges(segs []afLightSeg, edgeDistThresh int32) []afLight
 	for _, sIdx := range order {
 		s := &segs[sIdx]
 		found := -1
-		bestDist := edgeDistThresh + 1
+		bestDist := edgeDistThresh
 		for eIdx := range edges {
 			if edges[eIdx].dir != s.dir {
 				continue
 			}
 			d := abs(s.pos - edges[eIdx].fpos)
-			if d <= edgeDistThresh && d < bestDist {
+			if d < bestDist {
 				bestDist = d
 				found = eIdx
 			}
@@ -1687,11 +1699,11 @@ func hintAFEdgesLight(edges []afLightEdge, hasBlueZones bool, stdHW26 int32) {
 				}
 				t.pos = b.pos + curLen
 			}
-			// Enforce 1-pixel white-space separation above a previous done top edge
-			// (e.g. upper bowl of 'g' sitting above lower loop) just like FreeType's
-			// aflatin.c af_latin_hint_edges.
-			if hasPrevTop && b.fpos-prevTopFpos >= 32 && b.pos < prevTopPos+64 {
-				shift := (prevTopPos + 64) - b.pos
+			// Prevent edge inversion against a previous done top edge without
+			// forcing an artificial 1-pixel gap on non-blue stems (which would
+			// over-push small diacritics like LiberationSerif 9px 'Å' ring).
+			if hasPrevTop && b.pos < prevTopPos {
+				shift := prevTopPos - b.pos
 				b.pos += shift
 				t.pos += shift
 			}
@@ -1704,26 +1716,45 @@ func hintAFEdgesLight(edges []afLightEdge, hasBlueZones bool, stdHW26 int32) {
 		}
 	}
 
-	// Pass 3: Align serif edges relative to their base edge.
-	for i := range edges {
+	// Pass 3 & 4: Hint remaining edges (serifs and standalone edges) in order,
+	// matching FreeType aflatin.c af_latin_hint_edges.
+	// Outermost edges (first and last) snap to the pixel grid relative to anchor
+	// unless they are close serifs (< 64 + 16 = 80); interior edges align as
+	// serifs when close or interpolate between bracketing done edges.
+	for i := 0; i < n; i++ {
 		e := &edges[i]
-		if e.isDone || e.serif < 0 || e.serif >= n {
+		if e.isDone {
 			continue
 		}
-		base := &edges[e.serif]
-		if !base.isDone {
-			continue
+		serifDelta := int32(1000)
+		hasSerifBase := e.serif >= 0 && e.serif < n && edges[e.serif].isDone
+		if hasSerifBase {
+			serifDelta = abs(edges[e.serif].fpos - e.fpos)
 		}
-		e.pos = base.pos + (e.fpos - base.fpos)
-		e.isDone = true
-	}
 
-	// Pass 4: Align any remaining standalone edges by interpolating between
-	// bracketing done edges (or shifting from the nearest done edge).
-	for i := range edges {
-		if edges[i].isDone {
+		if i == 0 || i == n-1 {
+			if hasSerifBase && serifDelta < 64+16 {
+				base := &edges[e.serif]
+				e.pos = base.pos + (e.fpos - base.fpos)
+			} else if anchorIdx < 0 {
+				e.pos = round26Dot6(e.fpos)
+				if hasBlueZones {
+					anchorIdx = i
+				}
+			} else {
+				e.pos = edges[anchorIdx].pos + roundHalf26Dot6(e.fpos-edges[anchorIdx].fpos)
+			}
+			e.isDone = true
 			continue
 		}
+
+		if hasSerifBase && serifDelta < 64+16 {
+			base := &edges[e.serif]
+			e.pos = base.pos + (e.fpos - base.fpos)
+			e.isDone = true
+			continue
+		}
+
 		before := -1
 		after := -1
 		for k := i - 1; k >= 0; k-- {
@@ -1742,18 +1773,18 @@ func hintAFEdgesLight(edges []afLightEdge, hasBlueZones bool, stdHW26 int32) {
 		case before >= 0 && after >= 0:
 			e1, e2 := edges[before], edges[after]
 			if e2.fpos > e1.fpos {
-				edges[i].pos = e1.pos + mulDivRound26(edges[i].fpos-e1.fpos, e2.pos-e1.pos, e2.fpos-e1.fpos)
+				e.pos = e1.pos + mulDivRound26(e.fpos-e1.fpos, e2.pos-e1.pos, e2.fpos-e1.fpos)
 			} else {
-				edges[i].pos = e1.pos
+				e.pos = e1.pos
 			}
 		case before >= 0:
-			edges[i].pos = edges[before].pos + (edges[i].fpos - edges[before].fpos)
+			e.pos = edges[before].pos + (e.fpos - edges[before].fpos)
 		case after >= 0:
-			edges[i].pos = edges[after].pos + (edges[i].fpos - edges[after].fpos)
+			e.pos = edges[after].pos + (e.fpos - edges[after].fpos)
 		default:
-			edges[i].pos = round26Dot6(edges[i].fpos)
+			e.pos = round26Dot6(e.fpos)
 		}
-		edges[i].isDone = true
+		e.isDone = true
 	}
 }
 
@@ -1853,6 +1884,635 @@ func alignAFContourWeakPoints(points []api.Vector, origY []int32, touched []bool
 					points[idx].Y = cur1 + mulDivRound26(y-org1, cur2-cur1, org2-org1)
 				default:
 					points[idx].Y = cur1
+				}
+			}
+			curOff = (curOff + 1) % n
+		}
+	}
+}
+
+// hintAFCJKOutlineLight implements FreeType's afcjk.c FT_LOAD_TARGET_LIGHT
+// autohinting pipeline used when no Latin blue zones apply (e.g. icon/symbol
+// fonts like FontAwesome and .notdef gid=0 fallback). Unlike Latin light mode,
+// FreeType's CJK light hinter aligns both X (vertical stems) and Y (horizontal
+// stems) using bounded ±14-unit (AF_LIGHT_MODE_MAX_DELTA_ABS) shifts and
+// gap thresholds (AF_LIGHT_MODE_MAX_HORZ_GAP=9, AF_LIGHT_MODE_MAX_VERT_GAP=15).
+func hintAFCJKOutlineLight(points []api.Vector, tags []byte, contours []int, size int32) error {
+	nPts := len(points)
+	if nPts == 0 || len(contours) == 0 {
+		return nil
+	}
+
+	origX := make([]int32, nPts)
+	origY := make([]int32, nPts)
+	for i, p := range points {
+		origX[i] = p.X
+		origY[i] = p.Y
+	}
+
+	// Determine global outline winding (TrueType CW outer => totalArea2 < 0).
+	var totalArea2 int64
+	start := 0
+	for _, end := range contours {
+		if end < start || end >= nPts {
+			start = end + 1
+			continue
+		}
+		n := end - start + 1
+		if n >= 3 {
+			for i := 0; i < n; i++ {
+				p1 := points[start+i]
+				p2 := points[start+(i+1)%n]
+				totalArea2 += int64(p1.X)*int64(p2.Y) - int64(p2.X)*int64(p1.Y)
+			}
+		}
+		start = end + 1
+	}
+	cwOuter := totalArea2 <= 0
+
+	// Compute per-point incoming/outgoing directions and weak flags, skipping
+	// zero-length duplicate consecutive points (common in icon fonts).
+	inDir := make([]afDir, nPts)
+	outDir := make([]afDir, nPts)
+	isWeak := make([]bool, nPts)
+
+	start = 0
+	for _, end := range contours {
+		if end < start || end >= nPts {
+			start = end + 1
+			continue
+		}
+		n := end - start + 1
+		if n < 2 {
+			start = end + 1
+			continue
+		}
+		for idx := 0; idx < n; idx++ {
+			i := start + idx
+			// Find previous distinct point on contour.
+			prev := start + (idx+n-1)%n
+			for step := 1; step < n; step++ {
+				cand := start + (idx+n-step)%n
+				if points[cand].X != points[i].X || points[cand].Y != points[i].Y {
+					prev = cand
+					break
+				}
+			}
+			// Find next distinct point on contour.
+			next := start + (idx+1)%n
+			for step := 1; step < n; step++ {
+				cand := start + (idx+step)%n
+				if points[cand].X != points[i].X || points[cand].Y != points[i].Y {
+					next = cand
+					break
+				}
+			}
+			dxIn := points[i].X - points[prev].X
+			dyIn := points[i].Y - points[prev].Y
+			dxOut := points[next].X - points[i].X
+			dyOut := points[next].Y - points[i].Y
+			inDir[i] = afComputeDir(dxIn, dyIn)
+			outDir[i] = afComputeDir(dxOut, dyOut)
+
+			if !isOnCurve(tags, i) {
+				isWeak[i] = true
+				continue
+			}
+			if (inDir[i] == outDir[i] || inDir[i] == -outDir[i]) && inDir[i] != afDirNone {
+				isWeak[i] = true
+			} else if inDir[i] == afDirNone && outDir[i] == afDirNone && (idx == 0 || ftCornerIsFlat(dxIn, dyIn, dxOut, dyOut)) {
+				isWeak[i] = true
+			}
+		}
+		start = end + 1
+	}
+
+	// Hint X-axis (AF_DIMENSION_HORZ, vertical stems) then Y-axis (AF_DIMENSION_VERT, horizontal stems).
+	hintAFCJKAxis(points, tags, contours, inDir, outDir, isWeak, origX, origY, size, cwOuter, true)
+	hintAFCJKAxis(points, tags, contours, inDir, outDir, isWeak, origX, origY, size, cwOuter, false)
+	return nil
+}
+
+func hintAFCJKAxis(
+	points []api.Vector,
+	tags []byte,
+	contours []int,
+	inDir, outDir []afDir,
+	isWeak []bool,
+	origX, origY []int32,
+	size int32,
+	cwOuter bool,
+	isHorzDim bool,
+) {
+	nPts := len(points)
+	origMain := origY
+	origOrtho := origX
+	if isHorzDim {
+		origMain = origX
+		origOrtho = origY
+	}
+
+	segs := detectAFCJKSegmentsAxis(origMain, origOrtho, tags, contours, inDir, outDir, cwOuter, isHorzDim)
+	if len(segs) == 0 {
+		return
+	}
+
+	linkAFCJKSegmentsAxis(segs, size)
+
+	edgeDistThresh := estimateAFEdgeDistThreshold(segs, size, size*64)
+	edges := computeAFHorizontalEdges(segs, edgeDistThresh)
+	if len(edges) == 0 {
+		return
+	}
+
+	hintAFCJKEdgesLight(edges, isHorzDim)
+
+	// Pass 1: Shift edge points by delta = e.pos - e.fpos (preserving curved
+	// segment shapes rather than flattening points onto e.pos).
+	touched := make([]bool, nPts)
+	outCoord := make([]int32, nPts)
+	copy(outCoord, origMain)
+
+	for eIdx := range edges {
+		e := &edges[eIdx]
+		delta := e.pos - e.fpos
+		for _, sIdx := range e.segIdxs {
+			for _, pIdx := range segs[sIdx].points {
+				outCoord[pIdx] = origMain[pIdx] + delta
+				touched[pIdx] = true
+			}
+		}
+	}
+
+	sortedEdges := make([]afLightEdge, len(edges))
+	copy(sortedEdges, edges)
+	sort.SliceStable(sortedEdges, func(i, j int) bool {
+		return sortedEdges[i].fpos < sortedEdges[j].fpos
+	})
+
+	// Pass 2: Strong points interpolated against sorted edges.
+	for i := 0; i < nPts; i++ {
+		if touched[i] || isWeak[i] {
+			continue
+		}
+		outCoord[i] = interpAFEdges(origMain[i], sortedEdges)
+		touched[i] = true
+	}
+
+	// Pass 3: Weak points via per-contour IUP.
+	start := 0
+	for _, end := range contours {
+		if end < start || end >= nPts {
+			start = end + 1
+			continue
+		}
+		n := end - start + 1
+		if n < 2 {
+			start = end + 1
+			continue
+		}
+		alignAFContourWeakCoord(outCoord, origMain, touched, start, n, sortedEdges)
+		start = end + 1
+	}
+
+	if isHorzDim {
+		for i := 0; i < nPts; i++ {
+			points[i].X = outCoord[i]
+		}
+	} else {
+		for i := 0; i < nPts; i++ {
+			points[i].Y = outCoord[i]
+		}
+	}
+}
+
+func detectAFCJKSegmentsAxis(
+	origMain, origOrtho []int32,
+	tags []byte,
+	contours []int,
+	inDir, outDir []afDir,
+	cwOuter bool,
+	isHorzDim bool,
+) []afLightSeg {
+	var segs []afLightSeg
+	dirA, dirB := afDirRight, afDirLeft
+	if isHorzDim {
+		dirA, dirB = afDirUp, afDirDown
+	}
+
+	start := 0
+	for _, end := range contours {
+		if end < start || end >= len(origMain) {
+			start = end + 1
+			continue
+		}
+		n := end - start + 1
+		if n < 3 {
+			start = end + 1
+			continue
+		}
+
+		firstOff := 0
+		for off := 0; off < n; off++ {
+			i := start + off
+			if inDir[i] != outDir[i] {
+				firstOff = off
+				break
+			}
+		}
+
+		step := 0
+		for step < n {
+			off := (firstOff + step) % n
+			i := start + off
+			d := outDir[i]
+			if d != dirA && d != dirB {
+				step++
+				continue
+			}
+
+			runPts := []int{i}
+			runSteps := 0
+			for runSteps < n {
+				nextOff := (firstOff + step + runSteps + 1) % n
+				nextIdx := start + nextOff
+				runPts = append(runPts, nextIdx)
+				runSteps++
+				// Allow duplicate consecutive points inside the same run.
+				if origMain[nextIdx] == origMain[runPts[len(runPts)-2]] &&
+					origOrtho[nextIdx] == origOrtho[runPts[len(runPts)-2]] {
+					if outDir[nextIdx] != d {
+						break
+					}
+					continue
+				}
+				if outDir[nextIdx] != d {
+					break
+				}
+			}
+
+			minO, maxO := origOrtho[runPts[0]], origOrtho[runPts[0]]
+			minM, maxM := origMain[runPts[0]], origMain[runPts[0]]
+			hasOff := false
+			for _, pIdx := range runPts {
+				if origOrtho[pIdx] < minO {
+					minO = origOrtho[pIdx]
+				}
+				if origOrtho[pIdx] > maxO {
+					maxO = origOrtho[pIdx]
+				}
+				if origMain[pIdx] < minM {
+					minM = origMain[pIdx]
+				}
+				if origMain[pIdx] > maxM {
+					maxM = origMain[pIdx]
+				}
+				if !isOnCurve(tags, pIdx) {
+					hasOff = true
+				}
+			}
+			spanO := maxO - minO
+			if spanO < 12 && !hasOff {
+				step += runSteps
+				continue
+			}
+
+			pos := (minM + maxM + 1) >> 1
+
+			hasFlatLine := false
+			for k := 0; k+1 < len(runPts); k++ {
+				if isOnCurve(tags, runPts[k]) && isOnCurve(tags, runPts[k+1]) &&
+					abs(origOrtho[runPts[k+1]]-origOrtho[runPts[k]]) >= 12 {
+					hasFlatLine = true
+					break
+				}
+			}
+			firstP := runPts[0]
+			lastP := runPts[len(runPts)-1]
+			prevOutIdx := start + ((firstP - start + n - 1) % n)
+			nextOutIdx := start + ((lastP - start + 1) % n)
+			isRound := !hasFlatLine && (hasOff || !isOnCurve(tags, prevOutIdx) || !isOnCurve(tags, nextOutIdx))
+
+			var isSecond bool
+			if isHorzDim {
+				// CW outer: Up=left(false), Down=right(true); CCW outer: Down=left(false), Up=right(true).
+				isSecond = (cwOuter && d == afDirDown) || (!cwOuter && d == afDirUp)
+			} else {
+				// CW outer: Right=top(true), Left=bottom(false); CCW outer: Left=top(true), Right=bottom(false).
+				isSecond = (cwOuter && d == afDirRight) || (!cwOuter && d == afDirLeft)
+			}
+
+			segs = append(segs, afLightSeg{
+				points:  runPts,
+				dir:     d,
+				isTop:   isSecond,
+				isRound: isRound,
+				pos:     pos,
+				minX:    minO,
+				maxX:    maxO,
+				link:    -1,
+				serif:   -1,
+				edgeIdx: -1,
+			})
+			step += runSteps
+		}
+		start = end + 1
+	}
+	return segs
+}
+
+func linkAFCJKSegmentsAxis(segs []afLightSeg, size int32) {
+	n := len(segs)
+	bestScore := make([]int64, n)
+	for i := range bestScore {
+		bestScore[i] = 1 << 60
+	}
+	maxStemW := size * 64
+	if maxStemW < 8*64 {
+		maxStemW = 8 * 64
+	}
+	maxSerifW := size * 64 / 3
+	if maxSerifW < 4*64 {
+		maxSerifW = 4 * 64
+	}
+
+	for i := 0; i < n; i++ {
+		if segs[i].isTop {
+			continue
+		}
+		for j := 0; j < n; j++ {
+			if !segs[j].isTop {
+				continue
+			}
+			dist := segs[j].pos - segs[i].pos
+			if dist <= 0 || dist > maxStemW {
+				continue
+			}
+			loO := segs[i].minX
+			if segs[j].minX > loO {
+				loO = segs[j].minX
+			}
+			hiO := segs[i].maxX
+			if segs[j].maxX < hiO {
+				hiO = segs[j].maxX
+			}
+			overlap := hiO - loO
+			if overlap <= 0 {
+				continue
+			}
+			score := int64(dist) + (4096 / int64(overlap+1))
+			if score < bestScore[i] {
+				bestScore[i] = score
+				segs[i].link = j
+				segs[i].linkScore = score
+			}
+			if score < bestScore[j] {
+				bestScore[j] = score
+				segs[j].link = i
+				segs[j].linkScore = score
+			}
+		}
+	}
+
+	for i := 0; i < n; i++ {
+		j := segs[i].link
+		if j >= 0 && segs[j].link != i {
+			if abs(segs[j].pos-segs[i].pos) <= maxSerifW {
+				segs[i].serif = j
+			}
+			segs[i].link = -1
+		}
+	}
+}
+
+// afCJKLightStemDelta computes the FreeType afcjk.c af_hint_normal_stem
+// light-mode shift (clamped to ±14 = AF_LIGHT_MODE_MAX_DELTA_ABS).
+func afCJKLightStemDelta(pos1, pos2 int32, round1, round2 bool, maxGap int32) int32 {
+	const maxDeltaAbs int32 = 14
+	stemLen := pos2 - pos1
+	if stemLen <= 0 {
+		return 0
+	}
+	// Match FreeType afcjk.c: only relax gap tolerance from maxGap/3 to maxGap
+	// when both opposing edges of the stem are round; any flat edge snaps tightly.
+	thresh := maxGap / 3
+	if round1 && round2 {
+		thresh = maxGap
+	}
+
+	var delta int32
+	if stemLen < 64-thresh {
+		// Thin stem (< ~1px): leave untouched if it fits inside a single pixel;
+		// otherwise push/pull across the straddled pixel boundary.
+		p1Floor := pos1 &^ 63
+		p2Ceil := p1Floor + 64
+		if pos2 <= p2Ceil {
+			return 0
+		}
+		d1 := p2Ceil - pos1
+		d2 := p2Ceil - pos2
+		if abs(d1) < abs(d2) {
+			delta = d1
+		} else {
+			delta = d2
+		}
+	} else {
+		// Stem >= ~1px: if fractional part < 0.5px and already spans floor(len/64)
+		// full pixels, leave untouched.
+		if (stemLen&63) < 32 && stemLen >= 64 {
+			fullPx := ((pos2 &^ 63) - ((pos1 + 63) &^ 63)) >> 6
+			if fullPx >= (stemLen >> 6) {
+				return 0
+			}
+		}
+		bandDelta := func(p int32) int32 {
+			r := p & 63
+			if r <= thresh || r >= 64-thresh {
+				return 0
+			}
+			if r <= 32 {
+				return thresh - r
+			}
+			return (64 - thresh) - r
+		}
+		d1 := bandDelta(pos1)
+		d2 := bandDelta(pos2)
+		if abs(d1) <= abs(d2) {
+			delta = d1
+		} else {
+			delta = d2
+		}
+	}
+
+	if delta > maxDeltaAbs {
+		delta = maxDeltaAbs
+	} else if delta < -maxDeltaAbs {
+		delta = -maxDeltaAbs
+	}
+	return delta
+}
+
+func hintAFCJKEdgesLight(edges []afLightEdge, isHorzDim bool) {
+	n := len(edges)
+	if n == 0 {
+		return
+	}
+	// FreeType afcjk.c constants:
+	// AF_LIGHT_MODE_MAX_VERT_GAP = 15 (X-axis / vertical stems)
+	// AF_LIGHT_MODE_MAX_HORZ_GAP =  9 (Y-axis / horizontal stems)
+	maxGap := int32(9)
+	if isHorzDim {
+		maxGap = 15
+	}
+
+	anchorIdx := -1
+	lastEdgeIdx := -1
+
+	// Pass 1: Hint non-nested linked stem pairs in ascending order.
+	for i := 0; i < n; i++ {
+		if i < lastEdgeIdx {
+			continue
+		}
+		e1 := &edges[i]
+		if e1.isTop || e1.link < 0 {
+			continue
+		}
+		j := e1.link
+		if j <= i || j >= n {
+			continue
+		}
+		e2 := &edges[j]
+		if e2.fpos <= e1.fpos {
+			continue
+		}
+
+		var baseDelta int32
+		if isHorzDim && anchorIdx >= 0 {
+			baseDelta = edges[anchorIdx].pos - edges[anchorIdx].fpos
+		}
+		d := afCJKLightStemDelta(e1.fpos+baseDelta, e2.fpos+baseDelta, e1.isRound, e2.isRound, maxGap)
+		totalDelta := baseDelta + d
+		e1.pos = e1.fpos + totalDelta
+		e2.pos = e2.fpos + totalDelta
+		e1.isDone = true
+		e2.isDone = true
+		lastEdgeIdx = j
+		if anchorIdx < 0 {
+			anchorIdx = i
+		}
+	}
+
+	// Pass 2: Interpolate/extrapolate remaining unhinted (serif, nested, or
+	// standalone) edges against done edges.
+	for i := 0; i < n; i++ {
+		e := &edges[i]
+		if e.isDone {
+			continue
+		}
+		if e.serif >= 0 && e.serif < n && edges[e.serif].isDone {
+			base := &edges[e.serif]
+			e.pos = base.pos + (e.fpos - base.fpos)
+			e.isDone = true
+			continue
+		}
+		before := -1
+		after := -1
+		for k := i - 1; k >= 0; k-- {
+			if edges[k].isDone {
+				before = k
+				break
+			}
+		}
+		for k := i + 1; k < n; k++ {
+			if edges[k].isDone {
+				after = k
+				break
+			}
+		}
+		switch {
+		case before >= 0 && after >= 0:
+			e1, e2 := edges[before], edges[after]
+			if e2.fpos > e1.fpos {
+				e.pos = e1.pos + mulDivRound26(e.fpos-e1.fpos, e2.pos-e1.pos, e2.fpos-e1.fpos)
+			} else {
+				e.pos = e1.pos
+			}
+		case before >= 0:
+			e.pos = edges[before].pos + (e.fpos - edges[before].fpos)
+		case after >= 0:
+			e.pos = edges[after].pos + (e.fpos - edges[after].fpos)
+		default:
+			e.pos = e.fpos
+		}
+		e.isDone = true
+	}
+}
+
+func alignAFContourWeakCoord(outCoord, origCoord []int32, touched []bool, start, n int, sortedEdges []afLightEdge) {
+	firstTouched := -1
+	for off := 0; off < n; off++ {
+		if touched[start+off] {
+			firstTouched = off
+			break
+		}
+	}
+	if firstTouched < 0 {
+		for off := 0; off < n; off++ {
+			idx := start + off
+			outCoord[idx] = interpAFEdges(origCoord[idx], sortedEdges)
+		}
+		return
+	}
+
+	var touchedOffs []int
+	for k := 0; k < n; k++ {
+		off := (firstTouched + k) % n
+		if touched[start+off] {
+			touchedOffs = append(touchedOffs, off)
+		}
+	}
+
+	if len(touchedOffs) == 1 {
+		ref := start + touchedOffs[0]
+		delta := outCoord[ref] - origCoord[ref]
+		for off := 0; off < n; off++ {
+			idx := start + off
+			if !touched[idx] {
+				outCoord[idx] = origCoord[idx] + delta
+			}
+		}
+		return
+	}
+
+	for ti := 0; ti < len(touchedOffs); ti++ {
+		off1 := touchedOffs[ti]
+		off2 := touchedOffs[(ti+1)%len(touchedOffs)]
+		p1 := start + off1
+		p2 := start + off2
+
+		org1, cur1 := origCoord[p1], outCoord[p1]
+		org2, cur2 := origCoord[p2], outCoord[p2]
+		if org1 > org2 {
+			org1, org2 = org2, org1
+			cur1, cur2 = cur2, cur1
+		}
+		delta1 := cur1 - org1
+		delta2 := cur2 - org2
+
+		curOff := (off1 + 1) % n
+		for curOff != off2 {
+			idx := start + curOff
+			if !touched[idx] {
+				c := origCoord[idx]
+				switch {
+				case c <= org1:
+					outCoord[idx] = c + delta1
+				case c >= org2:
+					outCoord[idx] = c + delta2
+				case org2 > org1:
+					outCoord[idx] = cur1 + mulDivRound26(c-org1, cur2-cur1, org2-org1)
+				default:
+					outCoord[idx] = cur1
 				}
 			}
 			curOff = (curOff + 1) % n

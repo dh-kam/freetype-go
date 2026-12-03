@@ -130,7 +130,8 @@ func SkAlphaMulQ(c, scale uint32) uint32 {
 }
 
 // SkiaSrcOverAlpha blends a source coverage alpha over a destination alpha
-// using Skia's Porter-Duff SrcOver rounding: srcA + SkMulDiv255Round(dstA, 255-srcA).
+// using Skia's exact SkPMSrcOver / SkARGB32_Blitter formula:
+// srcA + SkAlphaMul(dstA, SkAlpha255To256(255 - srcA)) = srcA + ((dstA * (256 - srcA)) >> 8).
 func SkiaSrcOverAlpha(srcA, dstA uint8) uint8 {
 	if dstA == 0 {
 		return srcA
@@ -141,8 +142,7 @@ func SkiaSrcOverAlpha(srcA, dstA uint8) uint8 {
 	if srcA == 255 || dstA == 255 {
 		return 255
 	}
-	invSrcA := 255 - srcA
-	sum := uint32(srcA) + uint32(SkMulDiv255Round(dstA, invSrcA))
+	sum := uint32(srcA) + SkAlphaMulQ(uint32(dstA), 256-uint32(srcA))
 	if sum > 255 {
 		return 255
 	}

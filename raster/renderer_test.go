@@ -175,3 +175,56 @@ func TestCanvas2DRendererFloatOutlineProviderPrecisionAndPlacement(t *testing.T)
 		t.Errorf("float sub-1/64 pixel coverage = %d, want 191", got)
 	}
 }
+
+func TestCloneOutlineWithF26Dot6MidpointsAndShift(t *testing.T) {
+	// Straight-line outline without shift hits zero-alloc fast path (returns nil).
+	rect := &core.Outline{
+		Points:   []api.Vector{{X: 0, Y: 0}, {X: 64, Y: 0}, {X: 64, Y: 64}, {X: 0, Y: 64}},
+		Tags:     []byte{1, 1, 1, 1},
+		Contours: []int{3},
+	}
+	if got := cloneOutlineWithF26Dot6MidpointsAndShift(rect, 4, 0, 0); got != nil {
+		t.Fatalf("expected nil fast-path for outline without consecutive off-curve points, got %+v", got)
+	}
+
+	// Consecutive off-curve quadratic points must truncate midpoints toward zero
+	// in Y-up F26Dot6 arithmetic (matching skrifa PointCoord::midpoint for F26Dot6)
+	// before applying subpixel shift:
+	//   positive odd sum: (780 + 261) / 2 = 520, (357 + 324) / 2 = 340
+	//   negative odd sum: (-11 + -4) / 2 = -7 (not floor -8!)
+	quad := &core.Outline{
+		Points: []api.Vector{
+			{X: 357, Y: 780},
+			{X: 324, Y: 261},
+			{X: -11, Y: -11},
+			{X: -4, Y: -4},
+		},
+		Tags:     []byte{0, 0, 0, 0},
+		Contours: []int{3},
+	}
+	expanded := cloneOutlineWithF26Dot6MidpointsAndShift(quad, 4, 16, 0)
+	if expanded == nil {
+		t.Fatal("expected expanded outline for consecutive off-curve points")
+	}
+	// Find inserted on-curve midpoints and verify exact truncation toward zero + subpixel shift (+16 in X).
+	wantMid01 := api.Vector{X: (357+324)/2 + 16, Y: (780 + 261) / 2}
+	wantMid23 := api.Vector{X: (-11-4)/2 + 16, Y: (-11 - 4) / 2}
+	found01, found23 := false, false
+	for i, p := range expanded.Points {
+		if expanded.Tags[i]&1 == 0 {
+			continue
+		}
+		if p == wantMid01 {
+			found01 = true
+		}
+		if p == wantMid23 {
+			found23 = true
+		}
+	}
+	if !found01 {
+		t.Errorf("missing positive F26Dot6 midpoint %+v in %+v", wantMid01, expanded.Points)
+	}
+	if !found23 {
+		t.Errorf("missing negative trunc-toward-zero F26Dot6 midpoint %+v in %+v", wantMid23, expanded.Points)
+	}
+}

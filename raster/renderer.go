@@ -236,12 +236,19 @@ func (r *Canvas2DRenderer) RenderOutline(outline api.Outline, req api.RenderRequ
 	}
 
 	target := outline
-	if req.SubpixelX26 != 0 || req.SubpixelY26 != 0 {
+	ptCount := req.PointCount
+	if _, isSkia := rast.(*SkiaSuperScanRasterizer); isSkia && !req.IsCFF && (req.Mode == api.RenderModeNormal || req.Mode == api.RenderModeLight) {
+		expanded := cloneOutlineWithF26Dot6MidpointsAndShift(outline, req.PointCount, req.SubpixelX26, req.SubpixelY26)
+		if expanded != nil {
+			target = expanded
+			ptCount = len(expanded.Points)
+		}
+	} else if req.SubpixelX26 != 0 || req.SubpixelY26 != 0 {
 		shifted := cloneOutlineWithShift(outline, req.SubpixelX26, req.SubpixelY26)
 		target = shifted
 	}
 
-	renderOutline, bitmap, _, ok := core.PrepareBitmapForOutline(target, req.PointCount, req.Mode)
+	renderOutline, bitmap, _, ok := core.PrepareBitmapForOutline(target, ptCount, req.Mode)
 	if !ok {
 		return nil, nil
 	}
@@ -375,6 +382,160 @@ func floorDiv16(v int32) int32 {
 		return v >> 4
 	}
 	return -((-v + 15) >> 4)
+}
+
+// cloneOutlineWithF26Dot6MidpointsAndShift materializes implied TrueType
+// on-curve quadratic midpoints in Y-up 26.6 integer arithmetic matching
+// Skia Fontations / skrifa's PointCoord::midpoint for F26Dot6 before applying
+// the subpixel phase shift.
+func cloneOutlineWithF26Dot6MidpointsAndShift(outline api.Outline, reqPointCount int, dx26, dy26 int32) *core.Outline {
+	pts := outline.GetPoints()
+	tags := outline.GetTags()
+	contours := outline.GetContours()
+	ptCount := len(pts)
+	if reqPointCount >= 0 && reqPointCount < ptCount {
+		ptCount = reqPointCount
+	}
+	if ptCount > len(tags) {
+		ptCount = len(tags)
+	}
+	if ptCount == 0 || len(contours) == 0 {
+		if dx26 == 0 && dy26 == 0 {
+			return nil
+		}
+		return cloneOutlineWithShift(outline, dx26, dy26)
+	}
+
+	const (
+		tagOnCurve = 0x01
+		tagCubic   = 0x02
+	)
+	isOn := func(idx int) bool { return tags[idx]&tagOnCurve != 0 }
+	isCubic := func(idx int) bool { return tags[idx]&tagCubic != 0 }
+	mid := func(a, b int32) int32 { return int32((int64(a) + int64(b)) / 2) }
+
+	// Fast path: skip expansion when no contour contains consecutive off-curve
+	// quadratic control points.
+	hasImpliedMidpoint := false
+	{
+		start := 0
+		for _, end := range contours {
+			if end < start || end >= ptCount {
+				start = end + 1
+				continue
+			}
+			n := end - start + 1
+			if n >= 2 {
+				for k := 0; k < n; k++ {
+					idx := start + k
+					if !isOn(idx) && !isCubic(idx) {
+						nextIdx := start + ((k + 1) % n)
+						if !isOn(nextIdx) && !isCubic(nextIdx) {
+							hasImpliedMidpoint = true
+							break
+						}
+					}
+				}
+			}
+			if hasImpliedMidpoint {
+				break
+			}
+			start = end + 1
+		}
+	}
+	if !hasImpliedMidpoint {
+		if dx26 == 0 && dy26 == 0 {
+			return nil
+		}
+		return cloneOutlineWithShift(outline, dx26, dy26)
+	}
+
+	newPts := make([]api.Vector, 0, ptCount+16)
+	newTags := make([]byte, 0, ptCount+16)
+	newContours := make([]int, 0, len(contours))
+
+	start := 0
+	for _, end := range contours {
+		if end < start || end >= ptCount {
+			start = end + 1
+			continue
+		}
+		n := end - start + 1
+		if n < 2 {
+			start = end + 1
+			continue
+		}
+		var first api.Vector
+		var iStart int
+		if isOn(start) {
+			first = pts[start]
+			iStart = 1
+		} else if isOn(end) {
+			first = pts[end]
+			iStart = 0
+		} else {
+			first = api.Vector{
+				X: mid(pts[start].X, pts[end].X),
+				Y: mid(pts[start].Y, pts[end].Y),
+			}
+			iStart = 0
+		}
+		newPts = append(newPts, api.Vector{X: first.X + dx26, Y: first.Y + dy26})
+		newTags = append(newTags, tagOnCurve)
+
+		for k := iStart; k < n; k++ {
+			idx := start + k
+			p := pts[idx]
+			if isOn(idx) {
+				newPts = append(newPts, api.Vector{X: p.X + dx26, Y: p.Y + dy26})
+				newTags = append(newTags, tags[idx])
+				continue
+			}
+			if isCubic(idx) {
+				idx2 := start + ((k + 1) % n)
+				idx3 := start + ((k + 2) % n)
+				p2 := pts[idx2]
+				p3 := pts[idx3]
+				newPts = append(newPts,
+					api.Vector{X: p.X + dx26, Y: p.Y + dy26},
+					api.Vector{X: p2.X + dx26, Y: p2.Y + dy26},
+					api.Vector{X: p3.X + dx26, Y: p3.Y + dy26},
+				)
+				newTags = append(newTags, tags[idx], tags[idx2], tags[idx3])
+				k += 2
+				continue
+			}
+			nextIdx := start + ((k + 1) % n)
+			np := pts[nextIdx]
+			if isOn(nextIdx) {
+				newPts = append(newPts,
+					api.Vector{X: p.X + dx26, Y: p.Y + dy26},
+					api.Vector{X: np.X + dx26, Y: np.Y + dy26},
+				)
+				newTags = append(newTags, tags[idx], tags[nextIdx])
+				k++
+			} else {
+				mp := api.Vector{
+					X: mid(p.X, np.X),
+					Y: mid(p.Y, np.Y),
+				}
+				newPts = append(newPts,
+					api.Vector{X: p.X + dx26, Y: p.Y + dy26},
+					api.Vector{X: mp.X + dx26, Y: mp.Y + dy26},
+				)
+				newTags = append(newTags, tags[idx], tagOnCurve)
+			}
+		}
+		newContours = append(newContours, len(newPts)-1)
+		start = end + 1
+	}
+
+	return &core.Outline{
+		Points:   newPts,
+		Tags:     newTags,
+		Contours: newContours,
+		Flags:    core.OutlineFlags(outline),
+	}
 }
 
 func cloneOutlineWithShift(outline api.Outline, dx26, dy26 int32) *core.Outline {

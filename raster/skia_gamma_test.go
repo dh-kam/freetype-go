@@ -81,6 +81,7 @@ func TestSkiaSrcOverAlpha(t *testing.T) {
 		{100, 255, 255},
 		{128, 128, 192},
 		{64, 64, 112},
+		{48, 187, 199}, // SkPMSrcOver: 48 + ((187 * 208) >> 8) = 48 + 151 = 199
 	}
 	for _, tc := range cases {
 		if got := SkiaSrcOverAlpha(tc[0], tc[1]); got != tc[2] {

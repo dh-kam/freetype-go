@@ -16,6 +16,7 @@ import (
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
 	"github.com/dh-kam/freetype-go/helper"
+	ftmath "github.com/dh-kam/freetype-go/math"
 	"github.com/dh-kam/freetype-go/raster"
 	"github.com/dh-kam/freetype-go/sfnt"
 )
@@ -820,6 +821,15 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		var penX266, penY266 int32
 		var penXPx float64
 		fuScale := float64(size) / upm
+		if entry.unitsPerEm > 0 && profile == api.RenderProfileCanvas2D {
+			// Match Chromium Blink/HarfBuzz + SkTypeface_Fontations (skrifa)
+			// horizontal advance scaling: xScale = FT_MulDiv(ppem<<6, 0x10000, upm),
+			// converted to pixels via xScale / (64 * 65536).
+			xScale266 := ftmath.DivFix(int32(size<<6), int32(entry.unitsPerEm))
+			if xScale266 != 0 {
+				fuScale = float64(xScale266) / (64.0 * 65536.0)
+			}
+		}
 		placeSegment := func(seg string) {
 			if seg == "" {
 				return

@@ -368,3 +368,168 @@ func TestLightHinterPreScaledYNoDoubleRounding(t *testing.T) {
 		t.Fatalf("pre-scaled outline Y = (%d, %d), want (0, 832)", outline.Points[0].Y, outline.Points[1].Y)
 	}
 }
+
+func TestAFComputeDirThreshold14(t *testing.T) {
+	// FreeType afhints.c af_direction_compute uses 14:1 (~4.1 deg) threshold.
+	cases := []struct {
+		dx, dy int32
+		want   afDir
+	}{
+		{577, 46, afDirNone},   // 577 < 14*46=644 (SourceCodePro 'a' slope)
+		{577, 41, afDirRight},  // 577 >= 14*41=574
+		{-24, -315, afDirNone}, // 315 < 14*24=336 (Roboto 'b'/'d' slope)
+		{-22, -315, afDirDown}, // 315 >= 14*22=308
+		{0, 0, afDirNone},
+	}
+	for _, tc := range cases {
+		if got := afComputeDir(tc.dx, tc.dy); got != tc.want {
+			t.Fatalf("afComputeDir(%d, %d) = %v, want %v", tc.dx, tc.dy, got, tc.want)
+		}
+	}
+}
+
+func TestFTCornerIsFlat(t *testing.T) {
+	// Nearly collinear diagonal vectors -> flat corner (weak).
+	if !ftCornerIsFlat(100, 100, 100, 105) {
+		t.Fatalf("expected nearly collinear diagonal corner to be flat")
+	}
+	// Sharp 90-degree diagonal apex (like 'A' or 'V' tip) -> NOT flat (strong).
+	if ftCornerIsFlat(100, 100, 100, -100) {
+		t.Fatalf("expected sharp 90-degree diagonal apex not to be flat")
+	}
+}
+
+func TestEdgeDistanceThresholdStrictLess(t *testing.T) {
+	// Flat leg top (816) and round arch top (832) are exactly 16 units apart.
+	// With edgeDistThresh=16 and FreeType's strict `<` comparison, they must
+	// remain distinct edges rather than merging.
+	segs := []afLightSeg{
+		{pos: 816, minX: 100, maxX: 250, dir: afDirRight, isTop: true, isRound: false, link: -1, serif: -1},
+		{pos: 832, minX: 300, maxX: 500, dir: afDirRight, isTop: true, isRound: true, link: -1, serif: -1},
+	}
+	edges := computeAFHorizontalEdges(segs, 16)
+	if len(edges) != 2 {
+		t.Fatalf("edges at exact distance 16 merged: got %d edges, want 2", len(edges))
+	}
+
+	// Distance 15 (< 16) must merge into a single edge.
+	segs[1].pos = 831
+	edgesMerged := computeAFHorizontalEdges(segs, 16)
+	if len(edgesMerged) != 1 {
+		t.Fatalf("edges at distance 15 (< 16) failed to merge: got %d edges, want 1", len(edgesMerged))
+	}
+}
+
+func TestPass4OutermostEdgeHalfPixelSnapRelativeToAnchor(t *testing.T) {
+	// Emulate 't' with a blue-aligned bottom/crossbar anchor and an unlinked
+	// outermost top ascender edge (Merriweather 34px 't' / NotoSans 't').
+	// anchor: fpos=0 -> pos=0; top outermost unlinked edge: fpos=1498
+	// roundHalf26Dot6(1498 - 0) = (1498 + 16) &^ 31 = 1504 (23.5px), not 1472 or 1536.
+	edges := []afLightEdge{
+		{fpos: 0, pos: 0, isTop: false, isBlue: true, isDone: true, link: 1, serif: -1, minX: 100, maxX: 400},
+		{fpos: 100, pos: 100, isTop: true, link: 0, serif: -1, minX: 100, maxX: 400},
+		{fpos: 1498, pos: 1498, isTop: true, link: -1, serif: -1, minX: 100, maxX: 300},
+	}
+	hintAFEdgesLight(edges, true, 100)
+	if edges[2].pos != 1504 {
+		t.Fatalf("outermost top edge pos = %d, want 1504 (half-pixel snap relative to anchor)", edges[2].pos)
+	}
+}
+
+func TestHintAFEdgesLightNoOverPushSmallDiacritic(t *testing.T) {
+	// Emulate LiberationSerif 9px 'Å' ring stacked above cap-height top:
+	// ring bottom stem [363..384], ring top stem [406..426] (neither blue-aligned).
+	// The ring top stem must stay near [406..426] rather than being pushed up to 384+64=448.
+	edges := []afLightEdge{
+		{fpos: 0, pos: 0, isTop: false, isBlue: true, isDone: true, link: -1, serif: -1, minX: 100, maxX: 300},
+		{fpos: 363, pos: 363, isTop: false, link: 2, serif: -1, minX: 146, maxX: 260},
+		{fpos: 384, pos: 384, isTop: true, link: 1, serif: -1, minX: 168, maxX: 238},
+		{fpos: 406, pos: 406, isTop: false, link: 4, serif: -1, minX: 168, maxX: 238},
+		{fpos: 426, pos: 426, isTop: true, link: 3, serif: -1, minX: 146, maxX: 260},
+	}
+	hintAFEdgesLight(edges, true, 20)
+	if edges[3].pos >= 440 {
+		t.Fatalf("ring top stem bottom = %d, over-pushed above prevTopPos+64 (want ~406)", edges[3].pos)
+	}
+	if edges[3].pos < edges[2].pos {
+		t.Fatalf("ring top stem bottom (%d) inverted below ring bottom top (%d)", edges[3].pos, edges[2].pos)
+	}
+}
+
+func TestAFCJKLightStemDeltaAndNoBlueFallback(t *testing.T) {
+	// 1. Direct verification of FreeType afcjk.c af_hint_normal_stem light mode
+	// across thin, full-pixel-preserving, flat, round, and clamped stems.
+	cases := []struct {
+		name           string
+		pos1, pos2     int32
+		round1, round2 bool
+		maxGap         int32
+		want           int32
+	}{
+		{"thin_inside_pixel", 77, 105, false, false, 15, 0},
+		{"thin_straddle_push", 56, 112, false, false, 15, +8},
+		{"thin_straddle_clamped", 109, 149, false, false, 15, +14},
+		{"horz_flat_pull_to_5", 71, 144, false, false, 15, -2},
+		{"horz_flat_push_to_59", 111, 224, false, false, 15, +12},
+		{"vert_flat_push_to_61", 311, 375, false, false, 9, +6},
+		{"vert_flat_full_px_keep", 427, 516, false, false, 9, 0},
+		{"vert_flat_pull_to_3", 543, 656, false, false, 9, -13},
+		{"vert_both_round_gap9", 816, 1904, true, true, 9, +7},
+		{"vert_mixed_flat_round_tight3", -272, 1904, false, true, 9, +13},
+	}
+	for _, tc := range cases {
+		if got := afCJKLightStemDelta(tc.pos1, tc.pos2, tc.round1, tc.round2, tc.maxGap); got != tc.want {
+			t.Fatalf("%s: afCJKLightStemDelta(%d,%d,%v,%v,%d) = %d, want %d",
+				tc.name, tc.pos1, tc.pos2, tc.round1, tc.round2, tc.maxGap, got, tc.want)
+		}
+	}
+
+	// 2. .notdef-style hollow box with metrics=nil (no Latin blue zones):
+	// Matches LiberationMono 20px gid=0: X stems [79..160] (-10) and [480..561] (-24 anchored),
+	// Y stems [0..81] (0) and [388..469] (-1).
+	notdef := &core.Outline{
+		Points: []api.Vector{
+			// Outer CW box
+			{X: 79, Y: 0}, {X: 79, Y: 469}, {X: 561, Y: 469}, {X: 561, Y: 0},
+			// Inner CCW hole
+			{X: 480, Y: 388}, {X: 160, Y: 388}, {X: 160, Y: 81}, {X: 480, Y: 81},
+		},
+		Tags:     []byte{1, 1, 1, 1, 1, 1, 1, 1},
+		Contours: []int{3, 7},
+	}
+	if err := NewLightHinter().HintWithMetrics(notdef, 20, nil); err != nil {
+		t.Fatalf("HintWithMetrics(.notdef) failed: %v", err)
+	}
+	if notdef.Points[0].X != 69 || notdef.Points[5].X != 150 {
+		t.Fatalf("left X stem = [%d..%d], want [69..150] (dx=-10)", notdef.Points[0].X, notdef.Points[5].X)
+	}
+	if notdef.Points[4].X != 456 || notdef.Points[2].X != 537 {
+		t.Fatalf("right X stem = [%d..%d], want [456..537] (dx=-24 anchored)", notdef.Points[4].X, notdef.Points[2].X)
+	}
+	if notdef.Points[0].Y != 0 || notdef.Points[6].Y != 81 {
+		t.Fatalf("bottom Y stem = [%d..%d], want [0..81] (dy=0)", notdef.Points[0].Y, notdef.Points[6].Y)
+	}
+	if notdef.Points[4].Y != 387 || notdef.Points[1].Y != 468 {
+		t.Fatalf("top Y stem = [%d..%d], want [387..468] (dy=-1)", notdef.Points[4].Y, notdef.Points[1].Y)
+	}
+
+	// 3. Pixel-aligned icon (like FA6 48px) with empty BlueZones must remain untouched (dx=0, dy=0),
+	// including curved/sloped points along segment runs (non-flattening shift-by-delta).
+	aligned := &core.Outline{
+		Points: []api.Vector{
+			{X: 0, Y: 0}, {X: 0, Y: 640}, {X: 640, Y: 640}, {X: 640, Y: 0},
+			{X: 512, Y: 512}, {X: 128, Y: 512}, {X: 128, Y: 128}, {X: 512, Y: 128},
+		},
+		Tags:     []byte{1, 1, 1, 1, 1, 1, 1, 1},
+		Contours: []int{3, 7},
+	}
+	origPts := append([]api.Vector(nil), aligned.Points...)
+	if err := NewLightHinter().HintWithMetrics(aligned, 48, &LightFontMetrics{}); err != nil {
+		t.Fatalf("HintWithMetrics(aligned icon) failed: %v", err)
+	}
+	for i := range origPts {
+		if aligned.Points[i] != origPts[i] {
+			t.Fatalf("aligned icon point %d moved: got %+v, want %+v", i, aligned.Points[i], origPts[i])
+		}
+	}
+}
