@@ -23,8 +23,11 @@ type gsubCache struct {
 }
 
 type gsubSession struct {
-	maxGlyphs int
-	opsLeft   int
+	maxGlyphs  int
+	opsLeft    int
+	masks      []uint32
+	activeMask uint32
+	ligComp    []int
 }
 
 func newGSUBSession(inputLen int) *gsubSession {
@@ -32,6 +35,102 @@ func newGSUBSession(inputLen int) *gsubSession {
 		maxGlyphs: gsubGlyphLimit(inputLen),
 		opsLeft:   layoutOpBudget(inputLen),
 	}
+}
+
+func (s *gsubSession) initLigComp(n int) {
+	s.ligComp = make([]int, n)
+	for i := range s.ligComp {
+		s.ligComp[i] = -1
+	}
+}
+
+func (s *gsubSession) replaceLigCompRange(index int, consumedEnd int, replacementLen int, componentIndexes []int) {
+	if s == nil || len(s.ligComp) == 0 {
+		return
+	}
+	if index < 0 || consumedEnd < index || consumedEnd > len(s.ligComp) {
+		return
+	}
+	baseComp := -1
+	if index < len(s.ligComp) {
+		baseComp = s.ligComp[index]
+	}
+
+	var skippedComps []int
+	if len(componentIndexes) > 0 {
+		compMap := make(map[int]bool, len(componentIndexes))
+		for _, ci := range componentIndexes {
+			compMap[ci] = true
+		}
+		compIdx := 0
+		for k := componentIndexes[0] + 1; k < componentIndexes[len(componentIndexes)-1]; k++ {
+			if compMap[k] {
+				compIdx++
+				continue
+			}
+			skippedComps = append(skippedComps, compIdx)
+		}
+	}
+
+	next := make([]int, 0, len(s.ligComp)-(consumedEnd-index)+replacementLen+len(skippedComps))
+	next = append(next, s.ligComp[:index]...)
+	for i := 0; i < replacementLen; i++ {
+		next = append(next, baseComp)
+	}
+	next = append(next, skippedComps...)
+	next = append(next, s.ligComp[consumedEnd:]...)
+	s.ligComp = next
+}
+
+func (s *gsubSession) glyphMatchesMask(index int) bool {
+	if s == nil || s.activeMask == 0 || len(s.masks) == 0 {
+		return true
+	}
+	if index < 0 || index >= len(s.masks) {
+		return false
+	}
+	return (s.masks[index] & s.activeMask) != 0
+}
+
+func (s *gsubSession) replaceMaskRange(index int, consumedEnd int, replacementLen int, componentIndexes []int) {
+	if s == nil || len(s.masks) == 0 {
+		return
+	}
+	if index < 0 || consumedEnd < index || consumedEnd > len(s.masks) {
+		return
+	}
+	var merged uint32 = FeatureMaskGlobal
+	if len(componentIndexes) > 0 {
+		for _, ci := range componentIndexes {
+			if ci >= 0 && ci < len(s.masks) {
+				merged |= s.masks[ci]
+			}
+		}
+	} else if index < len(s.masks) {
+		merged = s.masks[index]
+	}
+
+	var skippedMasks []uint32
+	if len(componentIndexes) > 0 {
+		compSet := make(map[int]bool, len(componentIndexes))
+		for _, ci := range componentIndexes {
+			compSet[ci] = true
+		}
+		for k := componentIndexes[0] + 1; k < componentIndexes[len(componentIndexes)-1]; k++ {
+			if !compSet[k] && k >= 0 && k < len(s.masks) {
+				skippedMasks = append(skippedMasks, s.masks[k])
+			}
+		}
+	}
+
+	next := make([]uint32, 0, len(s.masks)-(consumedEnd-index)+replacementLen+len(skippedMasks))
+	next = append(next, s.masks[:index]...)
+	for i := 0; i < replacementLen; i++ {
+		next = append(next, merged)
+	}
+	next = append(next, skippedMasks...)
+	next = append(next, s.masks[consumedEnd:]...)
+	s.masks = next
 }
 
 func (s *gsubSession) consumeOp() bool {
@@ -187,6 +286,172 @@ func (g *GSUB) SubstituteFeatures(glyphs []int, featureIndices []int) []int {
 	return out
 }
 
+// SubstituteRun applies OpenType GSUB features for a single directional/script
+// run. When scriptTag is "arab" or glyphFeatureMasks is non-empty, Arabic
+// joining features (isol, fina, medi, init) are applied with per-glyph feature
+// masking in HarfBuzz stage order (ccmp/locl -> isol/fina/medi/init -> rlig ->
+// rclt/calt/liga/clig/mset).
+func (g *GSUB) SubstituteRun(glyphs []uint16, scriptTag uint32, dir Direction, glyphFeatureMasks []uint32) []uint16 {
+	if len(glyphs) == 0 {
+		return nil
+	}
+	in := make([]int, len(glyphs))
+	for i, gid := range glyphs {
+		in[i] = int(gid)
+	}
+	out := g.SubstituteRunInts(in, scriptTag, dir, glyphFeatureMasks)
+	res := make([]uint16, len(out))
+	for i, gid := range out {
+		res[i] = uint16(gid)
+	}
+	return res
+}
+
+// SubstituteRunInts is the []int counterpart of SubstituteRun.
+func (g *GSUB) SubstituteRunInts(glyphs []int, scriptTag uint32, dir Direction, glyphFeatureMasks []uint32) []int {
+	out, _ := g.SubstituteRunDetailed(glyphs, scriptTag, dir, glyphFeatureMasks)
+	return out
+}
+
+// SubstituteRunDetailed applies OpenType GSUB features for a directional/script
+// run and also returns per-glyph ligature component indices (-1 when unassigned)
+// for accurate Mark-to-Ligature GPOS attachment.
+func (g *GSUB) SubstituteRunDetailed(glyphs []int, scriptTag uint32, dir Direction, glyphFeatureMasks []uint32) ([]int, []int) {
+	if g == nil || g.LookupList == nil || len(glyphs) == 0 {
+		out := make([]int, len(glyphs))
+		copy(out, glyphs)
+		return out, nil
+	}
+	if g.FeatureList == nil || len(g.FeatureList.Features) == 0 {
+		out := make([]int, len(glyphs))
+		copy(out, glyphs)
+		return out, nil
+	}
+
+	if scriptTag != TagScriptArab && len(glyphFeatureMasks) == 0 {
+		out := make([]int, len(glyphs))
+		copy(out, glyphs)
+		featureIndices := defaultShapingFeatureIndicesForScript(g.ScriptList, g.FeatureList, g.Data, scriptTag, isDefaultGSUBFeatureTag)
+		activeLookups := make([]bool, len(g.LookupList.Lookups))
+		for _, fIdx := range featureIndices {
+			for _, lIdx := range g.FeatureList.GetFeatureLookups(g.Data, fIdx) {
+				if int(lIdx) < len(activeLookups) {
+					activeLookups[int(lIdx)] = true
+				}
+			}
+		}
+		session := newGSUBSession(len(glyphs))
+		session.initLigComp(len(glyphs))
+		for i, lookup := range g.LookupList.Lookups {
+			if activeLookups[i] {
+				if !session.consumeOp() {
+					break
+				}
+				out = g.applyLookupSession(lookup, out, session)
+			}
+		}
+		return out, session.ligComp
+	}
+
+	reqIdx, langSysFeatures, hasLangSys := g.ScriptList.selectFeatureIndicesWithRequired(g.Data, scriptTag, 0, len(g.FeatureList.Features))
+	var candidateFeatures []int
+	if hasLangSys {
+		candidateFeatures = langSysFeatures
+	} else {
+		candidateFeatures = make([]int, len(g.FeatureList.Features))
+		for i := range candidateFeatures {
+			candidateFeatures[i] = i
+		}
+	}
+
+	// Build per-glyph feature masks (every glyph carries FeatureMaskGlobal).
+	masks := make([]uint32, len(glyphs))
+	for i := range masks {
+		if i < len(glyphFeatureMasks) && glyphFeatureMasks[i] != 0 {
+			masks[i] = glyphFeatureMasks[i] | FeatureMaskGlobal
+		} else {
+			masks[i] = FeatureMaskGlobal
+		}
+	}
+
+	out := make([]int, len(glyphs))
+	copy(out, glyphs)
+	session := newGSUBSession(len(glyphs))
+	session.masks = masks
+	session.initLigComp(len(glyphs))
+
+	numLookups := len(g.LookupList.Lookups)
+	runStage := func(includeReq bool, tagMasks map[uint32]uint32) {
+		lookupMasks := make([]uint32, numLookups)
+		anyActive := false
+		if includeReq && reqIdx >= 0 && reqIdx < len(g.FeatureList.Features) {
+			for _, lIdx := range g.FeatureList.GetFeatureLookups(g.Data, reqIdx) {
+				if int(lIdx) < numLookups {
+					lookupMasks[int(lIdx)] |= FeatureMaskGlobal
+					anyActive = true
+				}
+			}
+		}
+		for _, fIdx := range candidateFeatures {
+			if fIdx < 0 || fIdx >= len(g.FeatureList.Features) {
+				continue
+			}
+			mask, ok := tagMasks[g.FeatureList.Features[fIdx].Tag]
+			if !ok {
+				continue
+			}
+			for _, lIdx := range g.FeatureList.GetFeatureLookups(g.Data, fIdx) {
+				if int(lIdx) < numLookups {
+					lookupMasks[int(lIdx)] |= mask
+					anyActive = true
+				}
+			}
+		}
+		if !anyActive {
+			return
+		}
+		for i, lookup := range g.LookupList.Lookups {
+			if lookupMasks[i] == 0 {
+				continue
+			}
+			if !session.consumeOp() {
+				break
+			}
+			session.activeMask = lookupMasks[i]
+			out = g.applyLookupSession(lookup, out, session)
+		}
+		session.activeMask = 0
+	}
+
+	// HarfBuzz Arabic GSUB stage pipeline:
+	// Stage 1: ccmp, locl (+ RequiredFeatureIndex)
+	runStage(true, map[uint32]uint32{
+		TagFeatCcmp: FeatureMaskGlobal,
+		TagFeatLocl: FeatureMaskGlobal,
+	})
+	// Stage 2: per-glyph positional joining forms (isol, fina, medi, init)
+	runStage(false, map[uint32]uint32{
+		TagFeatIsol: FeatureMaskIsol,
+		TagFeatFina: FeatureMaskFina,
+		TagFeatMedi: FeatureMaskMedi,
+		TagFeatInit: FeatureMaskInit,
+	})
+	// Stage 3: required ligatures (rlig, e.g. Lam-Alef)
+	runStage(false, map[uint32]uint32{
+		TagFeatRlig: FeatureMaskGlobal,
+	})
+	// Stage 4: contextual alternates & standard ligatures (rclt, calt, liga, clig, mset)
+	runStage(false, map[uint32]uint32{
+		TagFeatRclt: FeatureMaskGlobal,
+		TagFeatCalt: FeatureMaskGlobal,
+		TagFeatLiga: FeatureMaskGlobal,
+		TagFeatClig: FeatureMaskGlobal,
+		TagFeatMset: FeatureMaskGlobal,
+	})
+
+	return out, session.ligComp
+}
+
 func gsubGlyphLimit(inputLen int) int {
 	if inputLen < 0 {
 		inputLen = 0
@@ -333,12 +598,15 @@ func (g *GSUB) applyContextualSubstSession(lookup *LookupTable, glyphs []int, ch
 		if !session.consumeOp() {
 			break
 		}
-		if lookupIgnoresGlyph(g.GDEF, lookup, out[i]) {
+		if lookupIgnoresGlyph(g.GDEF, lookup, out[i]) || !session.glyphMatchesMask(i) {
 			i++
 			continue
 		}
 		origLen := len(out)
+		savedMask := session.activeMask
+		session.activeMask = 0
 		res := g.applyContextSubtablesAt(lookup, subtables, out, i, len(out), 0, session)
+		session.activeMask = savedMask
 		if !res.matched {
 			i++
 			continue
@@ -500,6 +768,8 @@ func (g *GSUB) applyContextLookupAt(lookup *LookupTable, glyphs []int, index int
 		next = append(next, glyphs[:index]...)
 		next = append(next, replacement...)
 		next = append(next, glyphs[index+1:]...)
+		session.replaceMaskRange(index, index+1, len(replacement), nil)
+		session.replaceLigCompRange(index, index+1, len(replacement), nil)
 		return lookupApplyResult{
 			glyphs:      next,
 			consumedEnd: index + 1,
@@ -535,6 +805,8 @@ func (g *GSUB) applyContextLookupAt(lookup *LookupTable, glyphs []int, index int
 		next = appendSkippedLigatureGlyphs(next, glyphs, match.componentIndexes)
 		producedLen := len(next) - beforeProd
 		next = append(next, glyphs[consumedEnd:]...)
+		session.replaceMaskRange(index, consumedEnd, len(match.replacement), match.componentIndexes)
+		session.replaceLigCompRange(index, consumedEnd, len(match.replacement), match.componentIndexes)
 		return lookupApplyResult{
 			glyphs:      next,
 			consumedEnd: consumedEnd,
@@ -636,22 +908,68 @@ func (g *GSUB) applyMultipleSubstSession(lookup *LookupTable, glyphs []int, sess
 	}
 
 	out := make([]int, 0, len(glyphs))
+	trackMasks := session != nil && len(session.masks) == len(glyphs)
+	trackLigComp := session != nil && len(session.ligComp) == len(glyphs)
+	var outMasks []uint32
+	if trackMasks {
+		outMasks = make([]uint32, 0, len(glyphs))
+	}
+	var outLigComp []int
+	if trackLigComp {
+		outLigComp = make([]int, 0, len(glyphs))
+	}
 	for idx, gid := range glyphs {
 		if !session.consumeOp() {
 			out = append(out, glyphs[idx:]...)
+			if trackMasks {
+				outMasks = append(outMasks, session.masks[idx:]...)
+			}
+			if trackLigComp {
+				outLigComp = append(outLigComp, session.ligComp[idx:]...)
+			}
 			break
 		}
-		if lookupIgnoresGlyph(g.GDEF, lookup, gid) {
+		if lookupIgnoresGlyph(g.GDEF, lookup, gid) || !session.glyphMatchesMask(idx) {
 			out = append(out, gid)
+			if trackMasks {
+				outMasks = append(outMasks, session.masks[idx])
+			}
+			if trackLigComp {
+				outLigComp = append(outLigComp, session.ligComp[idx])
+			}
 			continue
 		}
 		replacement, ok := g.firstMultipleSubstitutionFrom(subtables, gid)
 		remaining := len(glyphs) - 1 - idx
 		if ok && len(out)+len(replacement)+remaining <= session.maxGlyphs {
 			out = append(out, replacement...)
+			if trackMasks {
+				m := session.masks[idx]
+				for range replacement {
+					outMasks = append(outMasks, m)
+				}
+			}
+			if trackLigComp {
+				c := session.ligComp[idx]
+				for range replacement {
+					outLigComp = append(outLigComp, c)
+				}
+			}
 			continue
 		}
 		out = append(out, gid)
+		if trackMasks {
+			outMasks = append(outMasks, session.masks[idx])
+		}
+		if trackLigComp {
+			outLigComp = append(outLigComp, session.ligComp[idx])
+		}
+	}
+	if trackMasks {
+		session.masks = outMasks
+	}
+	if trackLigComp {
+		session.ligComp = outLigComp
 	}
 	return out
 }
@@ -753,7 +1071,7 @@ func (g *GSUB) applyAlternateSubstSession(lookup *LookupTable, glyphs []int, ses
 		if !session.consumeOp() {
 			break
 		}
-		if lookupIgnoresGlyph(g.GDEF, lookup, gid) {
+		if lookupIgnoresGlyph(g.GDEF, lookup, gid) || !session.glyphMatchesMask(i) {
 			continue
 		}
 		if replacement, ok := g.firstAlternateSubstitutionFrom(subtables, gid); ok {
@@ -890,7 +1208,7 @@ func (g *GSUB) applySingleSubstSession(lookup *LookupTable, glyphs []int, sessio
 		if !session.consumeOp() {
 			break
 		}
-		if lookupIgnoresGlyph(g.GDEF, lookup, gid) {
+		if lookupIgnoresGlyph(g.GDEF, lookup, gid) || !session.glyphMatchesMask(i) {
 			continue
 		}
 		if subst, ok := applySingleSubtablesAt(subtables, gid); ok {
@@ -974,20 +1292,84 @@ func (g *GSUB) applyLigatureSubstSession(lookup *LookupTable, glyphs []int, sess
 	}
 
 	newGlyphs := make([]int, 0, len(glyphs))
+	trackMasks := session != nil && len(session.masks) == len(glyphs)
+	trackLigComp := session != nil && len(session.ligComp) == len(glyphs)
+	var newMasks []uint32
+	if trackMasks {
+		newMasks = make([]uint32, 0, len(glyphs))
+	}
+	var newLigComp []int
+	if trackLigComp {
+		newLigComp = make([]int, 0, len(glyphs))
+	}
 	for i := 0; i < len(glyphs); {
 		if !session.consumeOp() {
 			newGlyphs = append(newGlyphs, glyphs[i:]...)
+			if trackMasks {
+				newMasks = append(newMasks, session.masks[i:]...)
+			}
+			if trackLigComp {
+				newLigComp = append(newLigComp, session.ligComp[i:]...)
+			}
 			break
 		}
-		match, ok := g.firstLigatureSubstitutionFrom(lookup, subtables, glyphs, i, len(glyphs))
-		if ok {
-			newGlyphs = append(newGlyphs, match.replacement...)
-			newGlyphs = appendSkippedLigatureGlyphs(newGlyphs, glyphs, match.componentIndexes)
-			i = match.componentIndexes[len(match.componentIndexes)-1] + 1
-			continue
+		if session.glyphMatchesMask(i) {
+			match, ok := g.firstLigatureSubstitutionFrom(lookup, subtables, glyphs, i, len(glyphs))
+			if ok {
+				newGlyphs = append(newGlyphs, match.replacement...)
+				newGlyphs = appendSkippedLigatureGlyphs(newGlyphs, glyphs, match.componentIndexes)
+				if trackMasks || trackLigComp {
+					var merged uint32 = FeatureMaskGlobal
+					compSet := make(map[int]bool, len(match.componentIndexes))
+					for _, ci := range match.componentIndexes {
+						compSet[ci] = true
+						if trackMasks {
+							merged |= session.masks[ci]
+						}
+					}
+					if trackMasks {
+						for range match.replacement {
+							newMasks = append(newMasks, merged)
+						}
+					}
+					if trackLigComp {
+						baseComp := session.ligComp[i]
+						for range match.replacement {
+							newLigComp = append(newLigComp, baseComp)
+						}
+					}
+					compIdx := 0
+					for k := match.componentIndexes[0] + 1; k < match.componentIndexes[len(match.componentIndexes)-1]; k++ {
+						if compSet[k] {
+							compIdx++
+							continue
+						}
+						if trackMasks {
+							newMasks = append(newMasks, session.masks[k])
+						}
+						if trackLigComp {
+							newLigComp = append(newLigComp, compIdx)
+						}
+					}
+				}
+				i = match.componentIndexes[len(match.componentIndexes)-1] + 1
+				continue
+			}
 		}
 		newGlyphs = append(newGlyphs, glyphs[i])
+		if trackMasks {
+			newMasks = append(newMasks, session.masks[i])
+		}
+		if trackLigComp {
+			newLigComp = append(newLigComp, session.ligComp[i])
+		}
 		i++
+	}
+	if trackMasks {
+		session.masks = newMasks
+	}
+	if trackLigComp {
+		session.ligComp = newLigComp
 	}
 	return newGlyphs
 }
@@ -1194,6 +1576,9 @@ func (g *GSUB) applyReverseChainingContextSingleSubstSession(lookup *LookupTable
 	for i := len(out) - 1; i >= 0; i-- {
 		if !session.consumeOp() {
 			break
+		}
+		if !session.glyphMatchesMask(i) {
+			continue
 		}
 		if subst, ok := applyReverseChainSubtablesAt(g.GDEF, lookup, subtables, out, i); ok {
 			out[i] = subst

@@ -1715,70 +1715,12 @@ func (f *Face) Shape(text string) ([]int, []api.Vector) {
 	return glyphs, positions
 }
 
-// ShapeDetailed shapes horizontal text using default-on OpenType GSUB/GPOS features
-// and returns separate glyph advances and placement offsets in 26.6 fixed-point pixels.
+// ShapeDetailed shapes horizontal text (including UAX #9 BiDi/RTL, Arabic
+// joining, and Hebrew mark reordering via DirAuto) using default-on OpenType
+// GSUB/GPOS features and returns separate glyph advances and placement offsets
+// in 26.6 fixed-point pixels in visual left-to-right order.
 func (f *Face) ShapeDetailed(text string) ([]int, []ShapedPosition) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	glyphs := make([]int, 0, len(text))
-	for _, r := range text {
-		gid, _ := f.GetGlyphIndex(r)
-		glyphs = append(glyphs, gid)
-	}
-
-	scriptTag := layout.DetectOpenTypeScriptTag(text)
-
-	if f.gsub != nil {
-		glyphs = f.gsub.SubstituteDefaultForScript(glyphs, scriptTag)
-	}
-
-	positions := make([]ShapedPosition, len(glyphs))
-	// Basic positioning using hmtx
-	for i, gid := range glyphs {
-		advance, _, _ := f.getGlyphMetricsLocked(gid)
-		positions[i].XAdvance = advance
-		if advFU, _, err := f.getGlyphMetricsFUnits(gid); err == nil {
-			positions[i].XAdvanceFU = advFU
-		}
-	}
-
-	if f.gpos != nil {
-		adjustments := f.gpos.PositionDefaultDetailedForScript(glyphs, scriptTag)
-		for i := range positions {
-			if i >= len(adjustments) {
-				break
-			}
-			gposXAdv := f.scaleFUnitsX(adjustments[i].XAdvance)
-			gposYAdv := f.scaleFUnitsY(adjustments[i].YAdvance)
-			positions[i].GPOSXAdvance = gposXAdv
-			positions[i].GPOSYAdvance = gposYAdv
-			positions[i].XAdvance += gposXAdv
-			positions[i].YAdvance += gposYAdv
-			positions[i].XPlacement += f.scaleFUnitsX(adjustments[i].XPlacement)
-			positions[i].YPlacement += f.scaleFUnitsY(adjustments[i].YPlacement)
-			positions[i].XAdvanceFU += adjustments[i].XAdvance
-			positions[i].YAdvanceFU += adjustments[i].YAdvance
-			positions[i].XPlacementFU += adjustments[i].XPlacement
-			positions[i].YPlacementFU += adjustments[i].YPlacement
-		}
-	}
-
-	// Fall back to legacy TrueType 'kern' table only when GPOS does not provide
-	// an active horizontal 'kern' feature for the detected script.
-	if f.kern != nil && (f.gpos == nil || !f.gpos.HasKernFeatureForScript(scriptTag)) {
-		for i := 0; i+1 < len(glyphs); i++ {
-			kernFU := f.kern.Pair(glyphs[i], glyphs[i+1])
-			if kernFU != 0 {
-				kern26 := f.scaleFUnitsX(kernFU)
-				positions[i].GPOSXAdvance += kern26
-				positions[i].XAdvance += kern26
-				positions[i].XAdvanceFU += kernFU
-			}
-		}
-	}
-
-	return glyphs, positions
+	return f.ShapeWithOptions(text, ShapeOptions{Direction: layout.DirAuto})
 }
 
 const (
@@ -2192,28 +2134,94 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 	var precomputedLightMetrics *autofit.LightFontMetrics
 	var precomputedAdjYScale int32
 	origYScale266 := f.yScale266
-	if bypassNativeTTHints && loadFlags&api.LoadNoScale == 0 {
+	useUnscaledLightLoad := bypassNativeTTHints && loadFlags&api.LoadNoScale == 0
+	if useUnscaledLightLoad {
 		precomputedLightMetrics, precomputedAdjYScale = f.lightFontMetricsLocked(glyphIndex)
 		if precomputedLightMetrics != nil {
 			precomputedLightMetrics.PreScaledY = true
-			if precomputedAdjYScale != 0 {
-				// Scale glyph Y coordinates once directly from FUnits using
-				// FreeType's adjusted x-height y_scale so light hinting avoids
-				// double-rounding Y stem widths and blue zones.
-				f.yScale266 = precomputedAdjYScale
-			}
 		}
+		// Match FreeType afloader.c af_loader_load_g: load the glyph unscaled
+		// (FT_LOAD_NO_SCALE) so composite offsets are combined in FUnits before
+		// a single final scaling pass, and unscaled FUnits are preserved for
+		// autohinter segment/edge/strong-point geometry.
+		internalLoadFlags |= api.LoadNoScale
 	}
 
 	result, err := f.loadGlyphInternal(glyphIndex, internalLoadFlags)
-	f.yScale266 = origYScale266
 	if err != nil {
+		f.yScale266 = origYScale266
 		if decodedImage != nil {
 			slot := &GlyphSlot{image: decodedImage}
 			return f.finishLoadGlyphLocked(cacheKey, useCache, glyphIndex, loadFlags, slot), nil
 		}
 		return nil, err
 	}
+
+	// Capture unscaled FUnits and FreeType afloader.c vvector before scaling.
+	var lightOrigFU []api.Vector
+	var hasLightVVector bool
+	var lightVVectorX, lightVVectorY, lightVertAdv26 int32
+	if useUnscaledLightLoad {
+		unscaledMetrics := result.metrics
+		hasUnscaledMetrics := result.hasMetrics
+		if !hasUnscaledMetrics {
+			if m, ok := f.glyphMetricsForLoadFlags(glyphIndex, internalLoadFlags); ok {
+				unscaledMetrics = m
+				hasUnscaledMetrics = true
+			}
+		}
+		unscaledSlotMetrics, hasUnscaledSlot := glyphSlotMetricsFromOutline(result.outline, result.realPointCount, unscaledMetrics, hasUnscaledMetrics, 0)
+		if hasUnscaledSlot {
+			unscaledHBX := unscaledSlotMetrics.HoriBearingX >> 6
+			unscaledHBY := unscaledSlotMetrics.HoriBearingY >> 6
+			unscaledVBX := unscaledSlotMetrics.VertBearingX >> 6
+			unscaledVBY := unscaledSlotMetrics.VertBearingY >> 6
+			unscaledVAdv := unscaledSlotMetrics.VertAdvance >> 6
+			if !f.hasExplicitVerticalMetrics() {
+				unscaledVAdv = f.syntheticVerticalAdvanceFUnits()
+				unscaledHeight := unscaledSlotMetrics.Height >> 6
+				unscaledHAdv := unscaledSlotMetrics.HoriAdvance >> 6
+				unscaledVBX = unscaledHBX - unscaledHAdv/2
+				unscaledVBY = (unscaledVAdv - unscaledHeight) / 2
+			}
+			yScaleForVert := precomputedAdjYScale
+			if yScaleForVert == 0 {
+				yScaleForVert = origYScale266
+			}
+			lightVVectorX = ftmath.MulFix(unscaledVBX-unscaledHBX, f.xScale266)
+			lightVVectorY = ftmath.MulFix(unscaledVBY-unscaledHBY, yScaleForVert)
+			lightVertAdv26 = ftmath.MulFix(unscaledVAdv, yScaleForVert)
+			hasLightVVector = true
+		}
+
+		// Strip phantoms and apply -pp1.x origin shift in unscaled FUnits,
+		// record integer FUnit coordinates, then scale once with (xScale266, adjYScale).
+		unscaledOutline := stripGlyphPhantomsAndApplyOrigin(result.outline, result.realPointCount)
+		if unscaledOutline != nil && len(unscaledOutline.Points) > 0 {
+			lightOrigFU = make([]api.Vector, len(unscaledOutline.Points))
+			for i, p := range unscaledOutline.Points {
+				lightOrigFU[i] = api.Vector{
+					X: p.X >> 6,
+					Y: p.Y >> 6,
+				}
+			}
+			if precomputedAdjYScale != 0 {
+				f.yScale266 = precomputedAdjYScale
+			}
+			f.scaleOutline(unscaledOutline)
+			f.yScale266 = origYScale266
+		}
+		result.outline = unscaledOutline
+		result.realPointCount = realPointCount(unscaledOutline)
+		if metrics, ok := f.glyphMetricsForLoadFlags(glyphIndex, loadFlags); ok {
+			result.metrics = metrics
+			result.hasMetrics = true
+		} else {
+			result.hasMetrics = false
+		}
+	}
+	f.yScale266 = origYScale266
+
 	if !result.hasMetrics {
 		if metrics, ok := f.glyphMetricsForLoadFlags(glyphIndex, loadFlags); ok {
 			result.metrics = metrics
@@ -2241,20 +2249,53 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 			result.metrics.lsb = slotMetrics.HoriBearingX
 		}
 	}
-	outline := stripGlyphPhantomsAndApplyOrigin(result.outline, result.realPointCount)
+	outline := result.outline
+	if !useUnscaledLightLoad {
+		outline = stripGlyphPhantomsAndApplyOrigin(result.outline, result.realPointCount)
+	}
+	attachLightFUnits := func(m *autofit.LightFontMetrics, adjYScale int32) *autofit.LightFontMetrics {
+		if len(lightOrigFU) == 0 {
+			return m
+		}
+		if m == nil {
+			m = &autofit.LightFontMetrics{
+				PreScaledY: true,
+			}
+		}
+		m.OrigFU = lightOrigFU
+		m.UnitsPerEm = int32(f.GetUnitsPerEm())
+		m.XScaleFix = f.xScale266
+		if m.YScaleFix == 0 {
+			if adjYScale != 0 {
+				m.YScaleFix = adjYScale
+			} else {
+				m.YScaleFix = origYScale266
+			}
+		}
+		return m
+	}
 	if forceDefaultLight {
 		lightMetrics, adjYScale := precomputedLightMetrics, precomputedAdjYScale
 		if lightMetrics == nil && adjYScale == 0 {
 			lightMetrics, adjYScale = f.lightFontMetricsLocked(glyphIndex)
 		}
+		lightMetrics = attachLightFUnits(lightMetrics, adjYScale)
 		if err := autofit.NewLightHinter().HintWithMetrics(outline, int32(f.yPPEM), lightMetrics); err != nil {
 			return nil, err
 		}
 		slotMetrics, hasSlotMetrics = glyphSlotMetricsFromOutline(outline, realPointCount(outline), result.metrics, result.hasMetrics, 0)
-		if !f.hasExplicitVerticalMetrics() {
+		if !hasLightVVector && !f.hasExplicitVerticalMetrics() {
 			f.applySyntheticVerticalSlotMetricsWithYScale(loadFlags, &slotMetrics, adjYScale)
 		}
 		gridFitSlotMetricsFromOutline(outline, realPointCount(outline), &slotMetrics)
+		if hasLightVVector {
+			// Match FreeType afloader.c af_loader_load_glyph:
+			// vertBearingX = FT_PIX_FLOOR( bbox.xMin + vvector.x )
+			// vertBearingY = FT_PIX_FLOOR( bbox.yMax + vvector.y )
+			slotMetrics.VertBearingX = floorToPixel26Dot6(slotMetrics.HoriBearingX + lightVVectorX)
+			slotMetrics.VertBearingY = floorToPixel26Dot6(slotMetrics.HoriBearingY + lightVVectorY)
+			slotMetrics.VertAdvance = roundToPixel26Dot6(lightVertAdv26)
+		}
 		slotMetrics.HoriAdvance = roundToPixel26Dot6(slotMetrics.HoriAdvance)
 		if result.hasMetrics {
 			result.metrics.advance = slotMetrics.HoriAdvance
@@ -2279,11 +2320,14 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 				lightMetrics, adjYScale = f.lightFontMetricsLocked(glyphIndex)
 			}
 			canvas2DAdjYScale = adjYScale
-			if lightMetrics == nil && f.GetNumGlyphs() > 4 {
-				// Non-Latin / icon font: pass an explicit empty LightFontMetrics
-				// so HintOutlineWithMetrics runs FreeType's AF_STYLE_NONE_DFLT
-				// stem-only light hinting without bogus Latin blue zones.
-				lightMetrics = &autofit.LightFontMetrics{}
+			if lightMetrics != nil || f.GetNumGlyphs() > 4 {
+				// Non-Latin / icon font: pass an explicit LightFontMetrics
+				// (with empty BlueZones + OrigFU) so HintOutlineWithMetrics runs
+				// FreeType's AF_STYLE_NONE_DFLT stem-only light hinting.
+				lightMetrics = attachLightFUnits(lightMetrics, adjYScale)
+				if lightMetrics == nil {
+					lightMetrics = &autofit.LightFontMetrics{}
+				}
 			}
 			if c2d, ok := renderer.(*raster.Canvas2DRenderer); ok {
 				if err := c2d.HintOutlineWithMetrics(outline, req, lightMetrics); err != nil {
@@ -2977,11 +3021,14 @@ func (f *Face) lightFontMetricsLocked(glyphIndex int) (*autofit.LightFontMetrics
 	}
 
 	return &autofit.LightFontMetrics{
-		BlueZones: zones,
-		StdHW26:   stdHW26,
-		YScaleNum: scaleNum,
-		YScaleDen: scaleDen,
-		YScaleFix: adjYScale,
+		BlueZones:  zones,
+		StdHW26:    stdHW26,
+		StdHWFU:    f.latinStdHWFU,
+		UnitsPerEm: int32(f.GetUnitsPerEm()),
+		XScaleFix:  f.xScale266,
+		YScaleNum:  scaleNum,
+		YScaleDen:  scaleDen,
+		YScaleFix:  adjYScale,
 	}, adjYScale
 }
 

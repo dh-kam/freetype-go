@@ -272,3 +272,46 @@ func TestSkiaSuperScanRasterizerClippedAndConcurrentSafety(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSkPathPointCountSkipsDuplicatesAndCountsImpliedMidpoints(t *testing.T) {
+	// Contour with duplicate consecutive on-curve point ([1]==[2]) and
+	// two consecutive off-curve points ([3], [4]) producing an implied midpoint.
+	pts := [][2]float32{
+		{0, 0},
+		{10, 0},
+		{10, 0}, // degenerate duplicate lineTo -> skipped
+		{10, 5}, // off-curve 1
+		{5, 10}, // off-curve 2
+		{0, 10}, // on-curve
+	}
+	tags := []byte{1, 1, 1, 0, 0, 1}
+	// Expected SkPath points: moveTo(1) + lineTo(1) + quadTo(2) + quadTo(2) = 6 (close adds 0).
+	if got := skPathPointCount(pts, tags, []int{5}); got != 6 {
+		t.Fatalf("skPathPointCount = %d, want 6", got)
+	}
+}
+
+func TestSkiaSuperScanOverlappingOppositeEdgesStableOrder(t *testing.T) {
+	// Emulate FA6 U+F000 inner cutout with coincident opposite-winding diagonal edges
+	// followed by a nearby inner edge; stable edge sort preserves contour order so the
+	// main solid diagonal uses realBlitAntiH without RLE snapAlpha distortion.
+	pts := [][2]float32{
+		// Outer CCW (Y-down, winding +1) box [0..36] x [0..35] (forces RLE path since width > 32)
+		{0, 0}, {0, 35}, {36, 35}, {36, 0},
+		// Inner CW (Y-down, winding -1) triangle with coincident opposite diagonal [5]->[6] (+1) and [6]->[7] (-1)
+		{17.78125, 14.046875}, // [4]
+		{8.015625, 4.28125},   // [5]
+		{17.78125, 14.125},    // [6]
+		{8.015625, 4.28125},   // [7]
+		{27.546875, 4.28125},  // [8]
+	}
+	tags := []byte{1, 1, 1, 1, 1, 1, 1, 1, 1}
+	bmp := core.NewBitmap(36, 35)
+	if err := NewSkiaSuperScanRasterizer().RenderFloat(pts, tags, []int{3, 8}, bmp); err != nil {
+		t.Fatalf("RenderFloat failed: %v", err)
+	}
+	// Row y=5, x=8 lies on the inner diagonal with ~98% coverage (raw 250, unsnapped).
+	if got := bmp.GetBuffer()[5*36+8]; got != 250 {
+		t.Fatalf("diagonal pixel (8,5) = %d, want 250 (unsnapped via stable edge ordering)", got)
+	}
+}

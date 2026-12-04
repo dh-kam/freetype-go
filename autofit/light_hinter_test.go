@@ -287,7 +287,7 @@ func TestLightHinterBlueZoneOvershootCutoffAndRoundProximity(t *testing.T) {
 	inactiveZones := []LightBlueZone{
 		{Ref: 950, Shoot: 1000, Fitted: 960, IsTop: true}, // overshoot = 50 > 48
 	}
-	matchAFBlueZones(edges, inactiveZones, 34, 0)
+	matchAFBlueZones(edges, inactiveZones, 34, 0, false)
 	if edges[0].isBlue {
 		t.Fatalf("expected inactive blue zone (overshoot=50 > 48) not to snap edge")
 	}
@@ -300,7 +300,7 @@ func TestLightHinterBlueZoneOvershootCutoffAndRoundProximity(t *testing.T) {
 	activeZones := []LightBlueZone{
 		{Ref: 2010, Shoot: 2046, Fitted: 2048, ShootFitted: 2080, HasShootFitted: true, IsTop: true},
 	}
-	matchAFBlueZones(edges2, activeZones, 48, 0)
+	matchAFBlueZones(edges2, activeZones, 48, 0, false)
 	if !edges2[0].isBlue || edges2[0].pos != 2048 {
 		t.Fatalf("round edge below ref: isBlue=%v pos=%d, want isBlue=true pos=2048", edges2[0].isBlue, edges2[0].pos)
 	}
@@ -312,7 +312,7 @@ func TestLightHinterBlueZoneOvershootCutoffAndRoundProximity(t *testing.T) {
 	strictZones := []LightBlueZone{
 		{Ref: 1194, Shoot: 1216, Fitted: 1216, IsTop: true},
 	}
-	matchAFBlueZones(edges3, strictZones, 34, 0)
+	matchAFBlueZones(edges3, strictZones, 34, 0, false)
 	if edges3[0].isBlue {
 		t.Fatalf("edge at exact distance 32 must not snap under strict < blueThresh")
 	}
@@ -333,7 +333,7 @@ func TestLightHinterDoubleStoryAnchorPreservation(t *testing.T) {
 		{fpos: 900, pos: 900, isTop: false, link: 5, serif: -1, minX: 100, maxX: 600},
 		{fpos: 1020, pos: 1024, isTop: true, isBlue: true, isDone: true, link: 4, serif: -1, minX: 100, maxX: 600},
 	}
-	hintAFEdgesLight(edges, true, 0)
+	hintAFEdgesLight(edges, true, 0, false)
 	if edges[2].pos != 328 || edges[3].pos != 448 {
 		t.Fatalf("middle stem = [%d..%d], want [328..448] anchored on first blue edge", edges[2].pos, edges[3].pos)
 	}
@@ -407,14 +407,14 @@ func TestEdgeDistanceThresholdStrictLess(t *testing.T) {
 		{pos: 816, minX: 100, maxX: 250, dir: afDirRight, isTop: true, isRound: false, link: -1, serif: -1},
 		{pos: 832, minX: 300, maxX: 500, dir: afDirRight, isTop: true, isRound: true, link: -1, serif: -1},
 	}
-	edges := computeAFHorizontalEdges(segs, 16)
+	edges := computeAFHorizontalEdges(segs, 16, false, 0)
 	if len(edges) != 2 {
 		t.Fatalf("edges at exact distance 16 merged: got %d edges, want 2", len(edges))
 	}
 
 	// Distance 15 (< 16) must merge into a single edge.
 	segs[1].pos = 831
-	edgesMerged := computeAFHorizontalEdges(segs, 16)
+	edgesMerged := computeAFHorizontalEdges(segs, 16, false, 0)
 	if len(edgesMerged) != 1 {
 		t.Fatalf("edges at distance 15 (< 16) failed to merge: got %d edges, want 1", len(edgesMerged))
 	}
@@ -430,7 +430,7 @@ func TestPass4OutermostEdgeHalfPixelSnapRelativeToAnchor(t *testing.T) {
 		{fpos: 100, pos: 100, isTop: true, link: 0, serif: -1, minX: 100, maxX: 400},
 		{fpos: 1498, pos: 1498, isTop: true, link: -1, serif: -1, minX: 100, maxX: 300},
 	}
-	hintAFEdgesLight(edges, true, 100)
+	hintAFEdgesLight(edges, true, 100, false)
 	if edges[2].pos != 1504 {
 		t.Fatalf("outermost top edge pos = %d, want 1504 (half-pixel snap relative to anchor)", edges[2].pos)
 	}
@@ -447,7 +447,7 @@ func TestHintAFEdgesLightNoOverPushSmallDiacritic(t *testing.T) {
 		{fpos: 406, pos: 406, isTop: false, link: 4, serif: -1, minX: 168, maxX: 238},
 		{fpos: 426, pos: 426, isTop: true, link: 3, serif: -1, minX: 146, maxX: 260},
 	}
-	hintAFEdgesLight(edges, true, 20)
+	hintAFEdgesLight(edges, true, 20, false)
 	if edges[3].pos >= 440 {
 		t.Fatalf("ring top stem bottom = %d, over-pushed above prevTopPos+64 (want ~406)", edges[3].pos)
 	}
@@ -671,11 +671,11 @@ func TestComputeAFHorizontalEdgesOutlineOrderAndFposPreservation(t *testing.T) {
 		inDir[i] = afComputeDir(pts[i].X-pts[prev].X, pts[i].Y-pts[prev].Y)
 		outDir[i] = afComputeDir(pts[next].X-pts[i].X, pts[next].Y-pts[i].Y)
 	}
-	segs := detectAFHorizontalSegments(pts, tags, contours, inDir, outDir, true)
+	segs := detectAFHorizontalSegments(pts, tags, contours, inDir, outDir, true, false, 0, 0)
 	if len(segs) == 0 || segs[0].pos != 837 {
 		t.Fatalf("expected wrapping round segment (pos=837) first in outline order, got segs=%+v", segs)
 	}
-	edges := computeAFHorizontalEdges(segs, 16)
+	edges := computeAFHorizontalEdges(segs, 16, false, 0)
 	var topEdge *afLightEdge
 	for i := range edges {
 		if edges[i].isTop {
@@ -732,7 +732,7 @@ func TestHintAFEdgesLightLowerAnchorOnBlueTopStem(t *testing.T) {
 		{fpos: 656, pos: 656, isTop: false, link: 3, serif: -1, minX: 395, maxX: 527},
 		{fpos: 896, pos: 896, isTop: true, isBlue: true, isDone: true, link: 2, serif: -1, minX: 396, maxX: 525},
 	}
-	hintAFEdgesLight(edges, true, 160)
+	hintAFEdgesLight(edges, true, 160, false)
 	if edges[0].pos != -240 {
 		t.Fatalf("semicolon comma bottom pos = %d, want -240 (anchored on dot bottom 656)", edges[0].pos)
 	}
@@ -764,5 +764,42 @@ func TestAFCJKDuplicatePointWeakAndMidpointFloor(t *testing.T) {
 	}
 	if outline.Points[4].Y != outline.Points[7].Y {
 		t.Fatalf("duplicate apex points diverged: pt4=%d pt7=%d", outline.Points[4].Y, outline.Points[7].Y)
+	}
+}
+
+func TestLightHinterExactFreeTypeBoundaryRules(t *testing.T) {
+	// 1. afComputeDir strict `>` at exact 14:1 boundary (e.g. Roboto 'g' pt[19]->pt[0]: dx=17, dy=238).
+	if got := afComputeDir(17, 238); got != afDirNone {
+		t.Fatalf("afComputeDir(17, 238) = %v, want afDirNone (strict > 14*adx)", got)
+	}
+	if got := afComputeDir(17, 239); got != afDirUp {
+		t.Fatalf("afComputeDir(17, 239) = %v, want afDirUp", got)
+	}
+
+	// 2. ftCornerIsFlat `<=` boundary (e.g. OpenSans 'g' pt[34]: dIn+dOut-dHypot == dHypot>>4 == 6).
+	if !ftCornerIsFlat(-48, 8, -49, -27) {
+		t.Fatalf("expected ftCornerIsFlat(-48, 8, -49, -27) to be true at <= boundary")
+	}
+
+	// 3. Zero-touched contour left untouched in alignAFContourWeakPoints / alignAFContourWeakCoord
+	// (matching FreeType af_glyph_hints_align_weak_points, e.g. FA6 U+F013 inner circle).
+	origPts := []api.Vector{{X: 100, Y: 200}, {X: 150, Y: 250}, {X: 100, Y: 300}}
+	pts := append([]api.Vector(nil), origPts...)
+	origY := []int32{200, 250, 300}
+	touched := []bool{false, false, false}
+	shiftedEdges := []afLightEdge{{fpos: 0, pos: 64}, {fpos: 500, pos: 564}}
+	alignAFContourWeakPoints(pts, origY, nil, touched, 0, 3, shiftedEdges, false)
+	for i := range pts {
+		if pts[i].Y != origPts[i].Y {
+			t.Fatalf("untouched contour pt[%d].Y moved to %d, want %d", i, pts[i].Y, origPts[i].Y)
+		}
+	}
+
+	outCoord := []int32{200, 250, 300}
+	alignAFContourWeakCoord(outCoord, origY, nil, touched, 0, 3, shiftedEdges, false)
+	for i := range outCoord {
+		if outCoord[i] != origY[i] {
+			t.Fatalf("untouched contour coord[%d] moved to %d, want %d", i, outCoord[i], origY[i])
+		}
 	}
 }

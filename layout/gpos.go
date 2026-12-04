@@ -23,18 +23,29 @@ type gposCache struct {
 }
 
 type gposSession struct {
-	attachParent []int
-	opsLeft      int
+	attachParent  []int
+	cursiveParent []int
+	ligComp       []int
+	dir           Direction
+	opsLeft       int
 }
 
 func newGPOSSession(glyphCount int) *gposSession {
+	return newGPOSSessionForDir(glyphCount, DirLTR)
+}
+
+func newGPOSSessionForDir(glyphCount int, dir Direction) *gposSession {
 	parents := make([]int, glyphCount)
+	cursive := make([]int, glyphCount)
 	for i := range parents {
 		parents[i] = -1
+		cursive[i] = -1
 	}
 	return &gposSession{
-		attachParent: parents,
-		opsLeft:      layoutOpBudget(glyphCount),
+		attachParent:  parents,
+		cursiveParent: cursive,
+		dir:           dir,
+		opsLeft:       layoutOpBudget(glyphCount),
 	}
 }
 
@@ -47,6 +58,47 @@ func (s *gposSession) consumeOp() bool {
 	}
 	s.opsLeft--
 	return true
+}
+
+func finishCursiveAttachments(positions []GlyphPosition, cursiveParent []int) {
+	n := len(positions)
+	if n == 0 || len(cursiveParent) < n {
+		return
+	}
+	hasAny := false
+	for i := 0; i < n; i++ {
+		if cursiveParent[i] >= 0 {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return
+	}
+	resolved := make([]bool, n)
+	visiting := make([]bool, n)
+	var resolve func(i int)
+	resolve = func(i int) {
+		if resolved[i] {
+			return
+		}
+		p := cursiveParent[i]
+		if p < 0 || p >= n || p == i {
+			resolved[i] = true
+			return
+		}
+		if visiting[i] {
+			return
+		}
+		visiting[i] = true
+		resolve(p)
+		visiting[i] = false
+		positions[i].YPlacement += positions[p].YPlacement
+		resolved[i] = true
+	}
+	for i := 0; i < n; i++ {
+		resolve(i)
+	}
 }
 
 func finishAttachments(positions []GlyphPosition, attachParent []int) {
@@ -236,6 +288,7 @@ func (g *GPOS) PositionDetailedInto(glyphs []int, positions []GlyphPosition) {
 		}
 		g.applyLookupSession(lookup, glyphs, positions, session)
 	}
+	finishCursiveAttachments(positions, session.cursiveParent)
 	finishAttachments(positions, session.attachParent)
 }
 
@@ -266,6 +319,86 @@ func (g *GPOS) PositionDefaultDetailedForScriptInto(glyphs []int, scriptTag uint
 	}
 	if g.FeatureList != nil && len(g.FeatureList.Features) > 0 {
 		g.PositionFeaturesDetailedInto(glyphs, defaultShapingFeatureIndicesForScript(g.ScriptList, g.FeatureList, g.Data, scriptTag, isDefaultGPOSFeatureTag), positions)
+	}
+}
+
+// PositionDefaultDetailedForRunInto applies default-on horizontal GPOS features
+// for a single directional/script run in logical order into pre-populated
+// positions (initialized with hmtx advances). When dir == DirRTL, it reverses
+// glyphs and positions into visual left-to-right drawing order before resolving
+// mark attachment offsets, matching HarfBuzz hb_shape output.
+func (g *GPOS) PositionDefaultDetailedForRunInto(glyphs []int, scriptTag uint32, dir Direction, positions []GlyphPosition) {
+	g.PositionDefaultDetailedForRunWithLigCompsInto(glyphs, nil, scriptTag, dir, positions)
+}
+
+// PositionDefaultDetailedForRunWithLigCompsInto is like
+// PositionDefaultDetailedForRunInto, accepting per-glyph ligature component
+// indices from GSUB.SubstituteRunDetailed for exact Mark-to-Ligature attachment.
+func (g *GPOS) PositionDefaultDetailedForRunWithLigCompsInto(glyphs []int, ligComps []int, scriptTag uint32, dir Direction, positions []GlyphPosition) {
+	if len(glyphs) == 0 {
+		return
+	}
+	if len(positions) < len(glyphs) {
+		glyphs = glyphs[:len(positions)]
+	}
+	if g == nil || g.LookupList == nil {
+		if dir == DirRTL {
+			reverseRunInPlace(glyphs, positions, nil)
+		}
+		return
+	}
+	if g.FeatureList == nil || len(g.FeatureList.Features) == 0 {
+		if dir == DirRTL {
+			reverseRunInPlace(glyphs, positions, nil)
+		}
+		return
+	}
+
+	featureIndices := defaultShapingFeatureIndicesForScript(g.ScriptList, g.FeatureList, g.Data, scriptTag, isDefaultGPOSFeatureTag)
+	activeLookups := make([]bool, len(g.LookupList.Lookups))
+	for _, fIdx := range featureIndices {
+		lIndices := g.FeatureList.GetFeatureLookups(g.Data, fIdx)
+		for _, lIdx := range lIndices {
+			if int(lIdx) < len(activeLookups) {
+				activeLookups[int(lIdx)] = true
+			}
+		}
+	}
+
+	session := newGPOSSessionForDir(len(glyphs), dir)
+	session.ligComp = ligComps
+	for i, lookup := range g.LookupList.Lookups {
+		if activeLookups[i] {
+			if !session.consumeOp() {
+				break
+			}
+			g.applyLookupSession(lookup, glyphs, positions, session)
+		}
+	}
+	finishCursiveAttachments(positions, session.cursiveParent)
+	if dir == DirRTL {
+		reverseRunInPlace(glyphs, positions, session.attachParent)
+	}
+	finishAttachments(positions, session.attachParent)
+}
+
+func reverseRunInPlace(glyphs []int, positions []GlyphPosition, attachParent []int) {
+	n := len(glyphs)
+	for i, j := 0, n-1; i < j; i, j = i+1, j-1 {
+		glyphs[i], glyphs[j] = glyphs[j], glyphs[i]
+		positions[i], positions[j] = positions[j], positions[i]
+	}
+	if len(attachParent) >= n {
+		remapped := make([]int, n)
+		for i := 0; i < n; i++ {
+			p := attachParent[i]
+			if p >= 0 && p < n {
+				remapped[n-1-i] = n - 1 - p
+			} else {
+				remapped[n-1-i] = -1
+			}
+		}
+		copy(attachParent[:n], remapped)
 	}
 }
 
@@ -331,6 +464,7 @@ func (g *GPOS) PositionFeaturesDetailedInto(glyphs []int, featureIndices []int, 
 			g.applyLookupSession(lookup, glyphs, positions, session)
 		}
 	}
+	finishCursiveAttachments(positions, session.cursiveParent)
 	finishAttachments(positions, session.attachParent)
 }
 
@@ -349,6 +483,7 @@ func (g *GPOS) applyLookupDetailed(lookup *LookupTable, glyphs []int, positions 
 	}
 	session := newGPOSSession(len(glyphs))
 	g.applyLookupSession(lookup, glyphs, positions, session)
+	finishCursiveAttachments(positions, session.cursiveParent)
 	finishAttachments(positions, session.attachParent)
 }
 
@@ -461,7 +596,11 @@ func (g *GPOS) applyCursivePos(lookup *LookupTable, glyphs []int, adjustments []
 
 func (g *GPOS) applyCursivePosDetailed(lookup *LookupTable, glyphs []int, positions []GlyphPosition) {
 	session := newGPOSSession(len(glyphs))
+	if lookup != nil && lookup.Flag&LookupFlagRightToLeft != 0 {
+		session.dir = DirRTL
+	}
 	g.applyCursivePosSession(lookup, glyphs, positions, session)
+	finishCursiveAttachments(positions, session.cursiveParent)
 }
 
 func (g *GPOS) applyCursivePosSession(lookup *LookupTable, glyphs []int, positions []GlyphPosition, session *gposSession) {
@@ -476,15 +615,18 @@ func (g *GPOS) applyCursivePosSession(lookup *LookupTable, glyphs []int, positio
 		if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[i]) {
 			continue
 		}
-		g.applyCursivePosAt(lookup, subtables, glyphs, positions, i)
+		g.applyCursivePosAt(lookup, subtables, glyphs, positions, i, session)
 	}
 }
 
-func (g *GPOS) applyCursivePosAt(lookup *LookupTable, subtables []parsedCursivePosSubtable, glyphs []int, positions []GlyphPosition, i int) bool {
+func (g *GPOS) applyCursivePosAt(lookup *LookupTable, subtables []parsedCursivePosSubtable, glyphs []int, positions []GlyphPosition, i int, session *gposSession) bool {
 	prevGlyphIndex := prevLookupGlyphIndex(g.GDEF, lookup, glyphs, i-1)
 	if prevGlyphIndex < 0 {
 		return false
 	}
+	isRTLDir := session != nil && session.dir == DirRTL
+	isRTLLookup := lookup != nil && lookup.Flag&LookupFlagRightToLeft != 0
+
 	for si := range subtables {
 		st := &subtables[si]
 		prevIndex := st.coverage.GetIndex(glyphs[prevGlyphIndex])
@@ -500,6 +642,46 @@ func (g *GPOS) applyCursivePosAt(lookup *LookupTable, subtables []parsedCursiveP
 		if !ok || entryAnchor == nil {
 			continue
 		}
+
+		if isRTLDir {
+			// HarfBuzz HB_DIRECTION_RTL horizontal cursive advance/placement adjustment:
+			//   d = exit.x + pos[prev].x_offset
+			//   pos[prev].x_advance -= d; pos[prev].x_offset -= d
+			//   pos[curr].x_advance  = entry.x + pos[curr].x_offset
+			d := int32(exitAnchor.X) + positions[prevGlyphIndex].XPlacement
+			positions[prevGlyphIndex].XAdvance -= d
+			positions[prevGlyphIndex].XPlacement -= d
+			positions[i].XAdvance = int32(entryAnchor.X) + positions[i].XPlacement
+
+			if isRTLLookup {
+				// Last glyph anchored to baseline; earlier glyph chains to next glyph.
+				positions[prevGlyphIndex].YPlacement = int32(entryAnchor.Y - exitAnchor.Y)
+				if session != nil && prevGlyphIndex < len(session.cursiveParent) {
+					session.cursiveParent[prevGlyphIndex] = i
+				}
+			} else {
+				positions[i].YPlacement = int32(exitAnchor.Y - entryAnchor.Y)
+				if session != nil && i < len(session.cursiveParent) {
+					session.cursiveParent[i] = prevGlyphIndex
+				}
+			}
+			return true
+		}
+
+		if isRTLLookup {
+			// LTR direction with LookupFlagRightToLeft set: chain prev vertically to curr.
+			positions[prevGlyphIndex].XAdvance = int32(exitAnchor.X) + positions[prevGlyphIndex].XPlacement
+			d := int32(entryAnchor.X) + positions[i].XPlacement
+			positions[i].XAdvance -= d
+			positions[i].XPlacement -= d
+			positions[prevGlyphIndex].YPlacement = int32(entryAnchor.Y - exitAnchor.Y)
+			if session != nil && prevGlyphIndex < len(session.cursiveParent) {
+				session.cursiveParent[prevGlyphIndex] = i
+			}
+			return true
+		}
+
+		// Standard LTR cursive placement (preserves legacy LTR CursivePos behavior).
 		positions[i].XPlacement += positions[prevGlyphIndex].XPlacement + int32(exitAnchor.X-entryAnchor.X)
 		positions[i].YPlacement += positions[prevGlyphIndex].YPlacement + int32(exitAnchor.Y-entryAnchor.Y)
 		return true
@@ -1017,7 +1199,15 @@ func (g *GPOS) applyMarkToLigatureAt(lookup *LookupTable, subtables []parsedMark
 			continue
 		}
 		componentIndex := i - ligatureGlyphIndex - 1
-		if g.GDEF != nil {
+		if session != nil && len(session.ligComp) > 0 && i < len(session.ligComp) {
+			if session.ligComp[i] >= 0 {
+				componentIndex = session.ligComp[i]
+			} else {
+				// Per OpenType / HarfBuzz: marks that followed the entire ligature
+				// (not skipped between internal components) attach to the last component.
+				componentIndex = 0x7fffffff
+			}
+		} else if g.GDEF != nil {
 			componentIndex = countNonMarkGlyphs(g.GDEF, lookup, glyphs, ligatureGlyphIndex+1, i)
 		}
 		ligatureAnchor, ok := g.readLigatureArrayAnchor(st.ligatureArrayOffset, ligatureCoverageIndex, componentIndex, int(class), st.markClassCount)
@@ -1766,7 +1956,7 @@ func (g *GPOS) applyContextPosLookupAt(
 		g.applyPairPosSubtablesAt(subtables, glyphs, positions, index, secondIndex)
 	case 3: // Cursive Attachment
 		subtables := g.getCursivePosSubtables(lookup)
-		g.applyCursivePosAt(lookup, subtables, glyphs, positions, index)
+		g.applyCursivePosAt(lookup, subtables, glyphs, positions, index, session)
 	case 4: // Mark-to-Base
 		if index > 0 {
 			subtables := g.getMarkBaseSubtables(lookup)

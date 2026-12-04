@@ -345,7 +345,7 @@ func (r *SkiaSuperScanRasterizer) RenderFloat(pts [][2]float32, tags []byte, con
 	for i := range edges {
 		list[i] = &edges[i]
 	}
-	sort.Slice(list, func(i, j int) bool {
+	sort.SliceStable(list, func(i, j int) bool {
 		return skCompareAnalyticEdges(list[i], list[j])
 	})
 	for i := 1; i < len(list); i++ {
@@ -431,7 +431,7 @@ func (r *SkiaSuperScanRasterizer) RenderFloat(pts [][2]float32, tags []byte, con
 	if isConvex && len(list) >= 2 && irTop >= 0 {
 		skAAAWalkConvexEdges(&headEdge, &blitter, startY, stopY, leftBound, rightBound, isUsingMask)
 	} else {
-		skipIntersect := len(pts) > (stopY-startY)*2
+		skipIntersect := skPathPointCount(pts, tags, contours) > (stopY-startY)*2
 		skAAAWalkEdges(&headEdge, &tailEdge, &blitter, startY, stopY, leftBound, rightBound, isUsingMask, skipIntersect)
 	}
 	blitter.flush()
@@ -454,6 +454,81 @@ const (
 	skMaskMaxWidth   = 32
 	skMaskMaxStorage = 1024
 )
+
+func skPathPointCount(pts [][2]float32, tags []byte, contours []int) int {
+	const (
+		tagOnCurve = 0x01
+		tagCubic   = 0x02
+	)
+	isOn := func(idx int) bool {
+		if idx >= len(tags) {
+			return true
+		}
+		return tags[idx]&tagOnCurve != 0
+	}
+	isCubic := func(idx int) bool {
+		if idx >= len(tags) {
+			return false
+		}
+		return tags[idx]&tagCubic != 0
+	}
+	count := 0
+	start := 0
+	for _, end := range contours {
+		if end < start || end >= len(pts) {
+			start = end + 1
+			continue
+		}
+		n := end - start + 1
+		if n < 2 {
+			start = end + 1
+			continue
+		}
+		var cur [2]float32
+		var iStart int
+		if isOn(start) {
+			cur = pts[start]
+			iStart = 1
+		} else if isOn(end) {
+			cur = pts[end]
+			iStart = 0
+		} else {
+			cur = [2]float32{(pts[start][0] + pts[end][0]) * 0.5, (pts[start][1] + pts[end][1]) * 0.5}
+			iStart = 0
+		}
+		count++ // moveTo
+		for k := iStart; k < n; k++ {
+			idx := start + k
+			p := pts[idx]
+			if isOn(idx) {
+				if p[0] != cur[0] || p[1] != cur[1] {
+					count++ // non-degenerate lineTo
+				}
+				cur = p
+				continue
+			}
+			if isCubic(idx) {
+				idx3 := start + ((k + 2) % n)
+				count += 3 // cubicTo
+				cur = pts[idx3]
+				k += 2
+				continue
+			}
+			nextIdx := start + ((k + 1) % n)
+			np := pts[nextIdx]
+			if isOn(nextIdx) {
+				count += 2 // quadTo
+				cur = np
+				k++
+			} else {
+				count += 2 // quadTo implied midpoint
+				cur = [2]float32{(p[0] + np[0]) * 0.5, (p[1] + np[1]) * 0.5}
+			}
+		}
+		start = end + 1
+	}
+	return count
+}
 
 func skCanHandleMaskRect(width, height int) bool {
 	if width <= 0 || height <= 0 || width > skMaskMaxWidth {

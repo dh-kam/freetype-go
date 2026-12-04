@@ -16,6 +16,7 @@ import (
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
 	"github.com/dh-kam/freetype-go/helper"
+	"github.com/dh-kam/freetype-go/layout"
 	ftmath "github.com/dh-kam/freetype-go/math"
 	"github.com/dh-kam/freetype-go/raster"
 	"github.com/dh-kam/freetype-go/sfnt"
@@ -810,7 +811,7 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 
 		// Track missing visible glyphs before shaping.
 		for _, r := range line {
-			if r == ' ' || r == '\u00a0' {
+			if r == ' ' || r == '\u00a0' || layout.IsDefaultIgnorableBidiControl(r) {
 				continue
 			}
 			if gid, err := face.GetGlyphIndex(r); err != nil || gid == 0 {
@@ -834,7 +835,7 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 			if seg == "" {
 				return
 			}
-			gids, positions := face.ShapeDetailed(seg)
+			gids, positions := face.ShapeWithOptions(seg, sfnt.ShapeOptions{Direction: layout.DirAuto})
 			for i, gid := range gids {
 				var pos sfnt.ShapedPosition
 				if i < len(positions) {
@@ -861,7 +862,7 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 
 				var advX266 int32
 				if useSubpixelAdvances {
-					if pos.XAdvanceFU != 0 {
+					if pos.XAdvanceFU != 0 || pos.GPOSXAdvance != 0 {
 						penXPx += float64(pos.XAdvanceFU) * fuScale
 					} else if gb.advance != 0 {
 						penXPx += float64(gb.advance+pos.GPOSXAdvance) / 64.0

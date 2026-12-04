@@ -120,6 +120,13 @@ export const SAMPLE_PRESETS = {
     wrapWidth: 480,
     text: 'func xorDiff(a, b uint8) (uint8, int) {\n    x := a ^ b // 0x00..0xFF\n    return x, bits.OnesCount8(x)\n}',
   },
+  rtl: {
+    label: 'RTL',
+    size: 36,
+    lineHeight: 1.55,
+    wrapWidth: 480,
+    text: 'مرحبا بالعالم — العربية 2026\nمَرْحَباً (Hello 123) شָׁלוֹם עוֹלָם',
+  },
 };
 
 export const FONT_CATEGORIES = [

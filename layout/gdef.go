@@ -6,6 +6,11 @@ import (
 )
 
 const (
+	// LookupFlagRightToLeft (0x0001) indicates that cursive attachment chains
+	// anchor the last glyph to the baseline and align earlier glyphs relative
+	// to following glyphs.
+	LookupFlagRightToLeft uint16 = 0x0001
+
 	lookupFlagIgnoreBaseGlyphs       uint16 = 0x0002
 	lookupFlagIgnoreLigatures        uint16 = 0x0004
 	lookupFlagIgnoreMarks            uint16 = 0x0008
