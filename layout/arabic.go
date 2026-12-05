@@ -42,6 +42,9 @@ const (
 
 	TagFeatCcmp uint32 = 0x63636d70 // "ccmp"
 	TagFeatLocl uint32 = 0x6c6f636c // "locl"
+	TagFeatLtra uint32 = 0x6c747261 // "ltra"
+	TagFeatLtrm uint32 = 0x6c74726d // "ltrm"
+	TagFeatRtla uint32 = 0x72746c61 // "rtla"
 	TagFeatIsol uint32 = 0x69736f6c // "isol"
 	TagFeatFina uint32 = 0x66696e61 // "fina"
 	TagFeatMedi uint32 = 0x6d656469 // "medi"

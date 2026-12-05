@@ -289,6 +289,19 @@ func TestSkPathPointCountSkipsDuplicatesAndCountsImpliedMidpoints(t *testing.T) 
 	if got := skPathPointCount(pts, tags, []int{5}); got != 6 {
 		t.Fatalf("skPathPointCount = %d, want 6", got)
 	}
+
+	// Contour ending with an explicit point equal to contour start: closing lineTo(start)
+	// is omitted because SkPath::close() already closes back to startPt.
+	closedPts := [][2]float32{
+		{0, 0},
+		{10, 0},
+		{10, 10},
+		{0, 0},
+	}
+	closedTags := []byte{1, 1, 1, 1}
+	if got := skPathPointCount(closedPts, closedTags, []int{3}); got != 3 {
+		t.Fatalf("skPathPointCount(explicit closing point) = %d, want 3", got)
+	}
 }
 
 func TestSkiaSuperScanOverlappingOppositeEdgesStableOrder(t *testing.T) {

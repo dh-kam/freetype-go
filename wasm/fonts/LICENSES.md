@@ -38,6 +38,15 @@ Total bundle size: **3.79 MB** across **30 fonts**.
 | 29 | Font Awesome 6 Free Solid | `FontAwesome6Free-Solid.woff2` | nerd-icons | WOFF2 | 154.5 KB | [SIL OFL 1.1](https://fontawesome.com/license/free) | [Source](https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@6.7.2/webfonts/fa-solid-900.woff2) |
 | 30 | Font Awesome 6 Free Regular | `FontAwesome6Free-Regular.woff2` | nerd-icons | WOFF2 | 24.9 KB | [SIL OFL 1.1](https://fontawesome.com/license/free) | [Source](https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@6.7.2/webfonts/fa-regular-400.woff2) |
 
+### Bundled RTL Fallback Fonts (`wasm/fonts/fallback/`)
+
+Used automatically by both FreeType-Go WASM and Browser Canvas2D when the active font does not contain Arabic or Hebrew glyphs:
+
+| Font | File | Script | Format | Size | License |
+|---|---|---|---|---:|---|
+| Noto Sans Arabic | `fallback/NotoSansArabic-Regular.ttf` | Arabic | TTF | 239 KB | [SIL OFL 1.1](https://openfontlicense.org/) |
+| Noto Sans Hebrew | `fallback/NotoSansHebrew-Regular.ttf` | Hebrew | TTF | 27 KB | [SIL OFL 1.1](https://openfontlicense.org/) |
+
 ## License Summaries
 
 - **SIL Open Font License 1.1 (SIL OFL 1.1)**: Free to use, study, modify, and redistribute (including embedding in web/WASM applications), provided the fonts themselves are not sold standalone and modified versions do not use Reserved Font Names. Full text: <https://openfontlicense.org/>.

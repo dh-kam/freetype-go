@@ -72,6 +72,61 @@ export function normalizeRenderProfile(profile) {
   return 'freetype';
 }
 
+export const HINTING_MODES = {
+  auto: {
+    id: 'auto',
+    label: 'Auto',
+    description: 'Match browser Canvas2D hinting automatically (Light at 1x, None on HiDPI/fractional DPR); native hinting in FreeType mode',
+  },
+  on: {
+    id: 'on',
+    label: 'On',
+    description: 'Enable hinting (Light hinting in Canvas2D mode, native hinting in FreeType mode)',
+  },
+  off: {
+    id: 'off',
+    label: 'Off',
+    description: 'Disable outline hinting (FT_LOAD_NO_HINTING / SkFontHinting::kNone)',
+  },
+};
+
+export function normalizeHintingMode(mode) {
+  if (typeof mode === 'string') {
+    const lower = mode.trim().toLowerCase();
+    if (lower === 'on' || lower === 'light' || lower === 'native' || lower === 'true') {
+      return 'on';
+    }
+    if (lower === 'off' || lower === 'none' || lower === 'false') {
+      return 'off';
+    }
+  }
+  return 'auto';
+}
+
+/**
+ * Selects a short 1-3 character probe string for detecting whether the browser's
+ * native Canvas2D engine applies vertical hinting on the active font.
+ *
+ * @param {string} text
+ * @param {boolean} hasBasicLatin
+ * @param {boolean} isIconFont
+ * @returns {string}
+ */
+export function pickHintingProbeText(text, hasBasicLatin = true, isIconFont = false) {
+  if (hasBasicLatin && !isIconFont) {
+    return 'Hea';
+  }
+  const picked = [];
+  const seen = new Set();
+  for (const ch of text || '') {
+    if (ch <= ' ' || ch === '\u00a0' || seen.has(ch)) continue;
+    seen.add(ch);
+    picked.push(ch);
+    if (picked.length >= 3) break;
+  }
+  return picked.length > 0 ? picked.join('') : 'H';
+}
+
 /**
  * Reports whether any measured glyph advance width from a Canvas2D engine is
  * non-integer (indicating subpixel fractional linear advances such as macOS/Windows).

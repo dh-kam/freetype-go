@@ -3560,3 +3560,66 @@ func TestLoadedMetricsBounded(t *testing.T) {
 		}
 	}
 }
+
+type mapCMap map[rune]uint16
+
+func (m mapCMap) Lookup(r rune) uint16 { return m[r] }
+
+func TestAFStyleCoverageFallbackAndEmptyBluesDisableHinting(t *testing.T) {
+	// Synthetic face with 10 glyphs:
+	//   gid 1 = 'A' (Latin cmap)
+	//   gid 2 = '_' (Latin non-base cmap per afranges.c 0x005E..0x0060)
+	//   gid 3 = U+0410 Cyrillic 'А' (Cyrillic cmap, but no Cyrillic blue chars -> DisableHinting)
+	//   gid 4 = U+F008 PUA icon (unassigned -> afStyleFallbackCJK -> nil metrics)
+	cm := mapCMap{
+		'A':    1,
+		'_':    2,
+		0x0410: 3,
+		0xF008: 4,
+	}
+	face := &Face{
+		head:            HeadTable{UnitsPerEm: 2048},
+		maxp:            MaxpTable{NumGlyphs: 10},
+		cmap:            cm,
+		latinBluesReady: true,
+		latinBlues: []latinBlueZoneFU{
+			{ref: 1400, shoot: 1420, isTop: true, isCap: true},
+			{ref: 1000, shoot: 1020, isTop: true, isXHeight: true},
+		},
+		cyrillicBluesDone: true,
+		cyrillicBlues:     nil, // subsetted font with no Cyrillic blue-zone glyphs
+	}
+	if err := face.SetPixelSizes(24, 24); err != nil {
+		t.Fatalf("SetPixelSizes failed: %v", err)
+	}
+
+	if got := face.afStyleForGlyphLocked(1); got != afStyleLatin {
+		t.Fatalf("style('A') = %d, want afStyleLatin (%d)", got, afStyleLatin)
+	}
+	if got := face.afStyleForGlyphLocked(2); got != afStyleLatinNonBase {
+		t.Fatalf("style('_') = %d, want afStyleLatinNonBase (%d)", got, afStyleLatinNonBase)
+	}
+	if got := face.afStyleForGlyphLocked(3); got != afStyleCyrillic {
+		t.Fatalf("style(U+0410) = %d, want afStyleCyrillic (%d)", got, afStyleCyrillic)
+	}
+	if got := face.afStyleForGlyphLocked(4); got != afStyleFallbackCJK {
+		t.Fatalf("style(U+F008) = %d, want afStyleFallbackCJK (%d)", got, afStyleFallbackCJK)
+	}
+
+	mLatin, _ := face.lightFontMetricsLocked(1)
+	if mLatin == nil || mLatin.DisableHinting || len(mLatin.BlueZones) == 0 {
+		t.Fatalf("expected active Latin metrics for 'A', got %+v", mLatin)
+	}
+	mNonBase, _ := face.lightFontMetricsLocked(2)
+	if mNonBase == nil || mNonBase.DisableHinting || !mNonBase.UseLatinStyle || len(mNonBase.BlueZones) != 0 {
+		t.Fatalf("expected Latin non-base metrics (empty BlueZones, UseLatinStyle=true) for '_', got %+v", mNonBase)
+	}
+	mCyrl, _ := face.lightFontMetricsLocked(3)
+	if mCyrl == nil || !mCyrl.DisableHinting {
+		t.Fatalf("expected DisableHinting=true for Cyrillic with 0 blue zones, got %+v", mCyrl)
+	}
+	mPUA, _ := face.lightFontMetricsLocked(4)
+	if mPUA != nil {
+		t.Fatalf("expected nil metrics (af_cjk fallback) for PUA icon, got %+v", mPUA)
+	}
+}

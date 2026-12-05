@@ -496,12 +496,13 @@ func skPathPointCount(pts [][2]float32, tags []byte, contours []int) int {
 			cur = [2]float32{(pts[start][0] + pts[end][0]) * 0.5, (pts[start][1] + pts[end][1]) * 0.5}
 			iStart = 0
 		}
+		startPt := cur
 		count++ // moveTo
 		for k := iStart; k < n; k++ {
 			idx := start + k
 			p := pts[idx]
 			if isOn(idx) {
-				if p[0] != cur[0] || p[1] != cur[1] {
+				if (k != n-1 || p[0] != startPt[0] || p[1] != startPt[1]) && (p[0] != cur[0] || p[1] != cur[1]) {
 					count++ // non-degenerate lineTo
 				}
 				cur = p

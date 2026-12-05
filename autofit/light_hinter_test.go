@@ -776,9 +776,14 @@ func TestLightHinterExactFreeTypeBoundaryRules(t *testing.T) {
 		t.Fatalf("afComputeDir(17, 239) = %v, want afDirUp", got)
 	}
 
-	// 2. ftCornerIsFlat `<=` boundary (e.g. OpenSans 'g' pt[34]: dIn+dOut-dHypot == dHypot>>4 == 6).
-	if !ftCornerIsFlat(-48, 8, -49, -27) {
-		t.Fatalf("expected ftCornerIsFlat(-48, 8, -49, -27) to be true at <= boundary")
+	// 2. ftCornerIsFlat strict `<` boundary matching FreeType src/base/ftcalc.c:1062
+	// ((dIn+dOut-dHypot) < (dHypot>>4)): at (-48,8,-49,-27), LHS==RHS==6 -> false;
+	// at (-48,8,-49,-7), LHS==5 < RHS==6 -> true.
+	if ftCornerIsFlat(-48, 8, -49, -27) {
+		t.Fatalf("expected ftCornerIsFlat(-48, 8, -49, -27) to be false at strict < boundary")
+	}
+	if !ftCornerIsFlat(-48, 8, -49, -7) {
+		t.Fatalf("expected ftCornerIsFlat(-48, 8, -49, -7) to be true below < boundary")
 	}
 
 	// 3. Zero-touched contour left untouched in alignAFContourWeakPoints / alignAFContourWeakCoord
@@ -800,6 +805,79 @@ func TestLightHinterExactFreeTypeBoundaryRules(t *testing.T) {
 	for i := range outCoord {
 		if outCoord[i] != origY[i] {
 			t.Fatalf("untouched contour coord[%d] moved to %d, want %d", i, outCoord[i], origY[i])
+		}
+	}
+}
+
+func TestLightHinterDisableHintingAndAFCJK(t *testing.T) {
+	// 1. DisableHinting (AF_STYLE_NONE_DFLT / af_dummy) leaves all points untouched.
+	orig := []api.Vector{
+		{X: 100, Y: 120},
+		{X: 100, Y: 600},
+		{X: 500, Y: 600},
+		{X: 500, Y: 120},
+	}
+	outline := &core.Outline{
+		Points:   append([]api.Vector(nil), orig...),
+		Tags:     []byte{1, 1, 1, 1},
+		Contours: []int{3},
+	}
+	if err := NewLightHinter().HintWithMetrics(outline, 24, &LightFontMetrics{DisableHinting: true}); err != nil {
+		t.Fatalf("HintWithMetrics(DisableHinting) failed: %v", err)
+	}
+	for i := range orig {
+		if outline.Points[i] != orig[i] {
+			t.Fatalf("DisableHinting modified pt[%d]: got %+v, want %+v", i, outline.Points[i], orig[i])
+		}
+	}
+
+	// 2. ComputeStandardHorzWidthsFU measures horizontal stem width on a hollow CW/CCW box.
+	boxFU := []api.Vector{
+		{X: 0, Y: 0}, {X: 0, Y: 1000}, {X: 1000, Y: 1000}, {X: 1000, Y: 0}, // outer CW
+		{X: 150, Y: 120}, {X: 850, Y: 120}, {X: 850, Y: 880}, {X: 150, Y: 880}, // inner CCW (120 FU horz stems)
+	}
+	boxTags := []byte{1, 1, 1, 1, 1, 1, 1, 1}
+	stdHW, maxHW := ComputeStandardHorzWidthsFU(boxFU, boxTags, []int{3, 7}, 2048)
+	if stdHW != 120 || maxHW != 120 {
+		t.Fatalf("ComputeStandardHorzWidthsFU = (std=%d, max=%d), want (120, 120)", stdHW, maxHW)
+	}
+
+	// 3. af_cjk light hinting (UseLatinStyle=false, empty BlueZones) hints stems on
+	// both X and Y axes with bounded delta (|delta| <= 14) and preserves
+	// af_latin_hints_compute_segments roundness (matching FreeType afcjk.c:807-841).
+	const upm int32 = 2048
+	const scale int32 = 69632 // ~34px / 2048 UPM in 16.16
+	cjkFU := []api.Vector{
+		// Outer CW rounded-cap bar with narrow flat top (|628-572| = 56 < 2048/14 = 146 -> round)
+		{X: 458, Y: 1600}, {X: 572, Y: 1600}, {X: 628, Y: 1600}, {X: 742, Y: 1600},
+		{X: 742, Y: 1473}, {X: 612, Y: 1473}, {X: 588, Y: 1473}, {X: 458, Y: 1473},
+	}
+	cjkTags := []byte{0, 1, 1, 0, 0, 1, 1, 0}
+	cjkPts := make([]api.Vector, len(cjkFU))
+	for i, p := range cjkFU {
+		cjkPts[i] = api.Vector{X: afMulFix16(p.X, scale), Y: afMulFix16(p.Y, scale)}
+	}
+	cjkOutline := &core.Outline{
+		Points:   append([]api.Vector(nil), cjkPts...),
+		Tags:     cjkTags,
+		Contours: []int{7},
+	}
+	metrics := &LightFontMetrics{
+		OrigFU:     cjkFU,
+		UnitsPerEm: upm,
+		XScaleFix:  scale,
+		YScaleFix:  scale,
+		PreScaledY: true,
+	}
+	if err := NewLightHinter().HintWithMetrics(cjkOutline, 34, metrics); err != nil {
+		t.Fatalf("HintWithMetrics(af_cjk) failed: %v", err)
+	}
+	for i, pt := range cjkOutline.Points {
+		if d := abs(pt.X - cjkPts[i].X); d > 14 {
+			t.Fatalf("af_cjk pt[%d] X delta = %d, exceeds AF_LIGHT_MODE_MAX_DELTA_ABS (14)", i, d)
+		}
+		if d := abs(pt.Y - cjkPts[i].Y); d > 14 {
+			t.Fatalf("af_cjk pt[%d] Y delta = %d, exceeds AF_LIGHT_MODE_MAX_DELTA_ABS (14)", i, d)
 		}
 	}
 }

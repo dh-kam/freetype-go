@@ -331,7 +331,16 @@ func (g *GSUB) SubstituteRunDetailed(glyphs []int, scriptTag uint32, dir Directi
 	if scriptTag != TagScriptArab && len(glyphFeatureMasks) == 0 {
 		out := make([]int, len(glyphs))
 		copy(out, glyphs)
-		featureIndices := defaultShapingFeatureIndicesForScript(g.ScriptList, g.FeatureList, g.Data, scriptTag, isDefaultGSUBFeatureTag)
+		tagFilter := func(tag uint32) bool {
+			if isDefaultGSUBFeatureTag(tag) {
+				return true
+			}
+			if dir == DirRTL {
+				return tag == TagFeatRtla
+			}
+			return tag == TagFeatLtra || tag == TagFeatLtrm
+		}
+		featureIndices := defaultShapingFeatureIndicesForScript(g.ScriptList, g.FeatureList, g.Data, scriptTag, tagFilter)
 		activeLookups := make([]bool, len(g.LookupList.Lookups))
 		for _, fIdx := range featureIndices {
 			for _, lIdx := range g.FeatureList.GetFeatureLookups(g.Data, fIdx) {
@@ -424,11 +433,18 @@ func (g *GSUB) SubstituteRunDetailed(glyphs []int, scriptTag uint32, dir Directi
 	}
 
 	// HarfBuzz Arabic GSUB stage pipeline:
-	// Stage 1: ccmp, locl (+ RequiredFeatureIndex)
-	runStage(true, map[uint32]uint32{
+	// Stage 1: ccmp, locl, and directional alternates (rtla / ltra,ltrm) (+ RequiredFeatureIndex)
+	stage1 := map[uint32]uint32{
 		TagFeatCcmp: FeatureMaskGlobal,
 		TagFeatLocl: FeatureMaskGlobal,
-	})
+	}
+	if dir == DirRTL {
+		stage1[TagFeatRtla] = FeatureMaskGlobal
+	} else {
+		stage1[TagFeatLtra] = FeatureMaskGlobal
+		stage1[TagFeatLtrm] = FeatureMaskGlobal
+	}
+	runStage(true, stage1)
 	// Stage 2: per-glyph positional joining forms (isol, fina, medi, init)
 	runStage(false, map[uint32]uint32{
 		TagFeatIsol: FeatureMaskIsol,
@@ -1608,4 +1624,246 @@ func (g *GSUB) readCoverageMatchers(base int, curr *int) ([]glyphMatcher, bool) 
 	}
 	*curr += int(count) * 2
 	return matchers, true
+}
+
+// CollectOutputGlyphsForScripts collects all output glyph IDs produced by GSUB
+// lookups referenced by any language system of the specified OpenType script
+// tags (matching HarfBuzz's hb_ot_layout_collect_lookups +
+// hb_ot_layout_lookup_collect_glyphs used by FreeType's af_shaper_get_coverage).
+func (g *GSUB) CollectOutputGlyphsForScripts(scriptTags []uint32) []int {
+	if g == nil || g.ScriptList == nil || g.FeatureList == nil || g.LookupList == nil || len(scriptTags) == 0 {
+		return nil
+	}
+	featureCount := len(g.FeatureList.Features)
+	lookupCount := len(g.LookupList.Lookups)
+	if featureCount == 0 || lookupCount == 0 {
+		return nil
+	}
+
+	tagMatch := func(t uint32) bool {
+		for _, want := range scriptTags {
+			if t == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	activeFeatures := make([]bool, featureCount)
+	addLangSys := func(langSysOff int) {
+		req, idxs, ok := parseLangSysFeatureIndicesWithRequired(g.Data, langSysOff, featureCount)
+		if !ok {
+			return
+		}
+		if req >= 0 && req < featureCount {
+			activeFeatures[req] = true
+		}
+		for _, fi := range idxs {
+			if fi >= 0 && fi < featureCount {
+				activeFeatures[fi] = true
+			}
+		}
+	}
+
+	for _, sc := range g.ScriptList.Scripts {
+		if !tagMatch(sc.Tag) {
+			continue
+		}
+		if !hasBytesAt(g.Data, sc.Offset, 4) {
+			continue
+		}
+		d := g.Data[sc.Offset:]
+		dfltRel := binary.BigEndian.Uint16(d[0:2])
+		langCount := int(binary.BigEndian.Uint16(d[2:4]))
+		if dfltRel != 0 {
+			if off, ok := resolveOffset(sc.Offset, dfltRel); ok {
+				addLangSys(off)
+			}
+		}
+		if hasBytesAt(g.Data, sc.Offset, 4+langCount*6) {
+			for i := 0; i < langCount; i++ {
+				rel := binary.BigEndian.Uint16(d[4+i*6+4 : 4+i*6+6])
+				if off, ok := resolveOffset(sc.Offset, rel); ok {
+					addLangSys(off)
+				}
+			}
+		}
+	}
+
+	activeLookups := make([]bool, lookupCount)
+	for fi, on := range activeFeatures {
+		if !on {
+			continue
+		}
+		for _, li := range g.FeatureList.GetFeatureLookups(g.Data, fi) {
+			if int(li) < lookupCount {
+				activeLookups[int(li)] = true
+			}
+		}
+	}
+
+	// Expand contextual/chaining-contextual lookups (Types 5 & 6) to include
+	// their nested lookup indices, matching HarfBuzz's closure.
+	visited := make([]bool, lookupCount)
+	var queue []int
+	for li, on := range activeLookups {
+		if on {
+			visited[li] = true
+			queue = append(queue, li)
+		}
+	}
+	enqueueLookup := func(li int) {
+		if li >= 0 && li < lookupCount && !visited[li] {
+			visited[li] = true
+			queue = append(queue, li)
+		}
+	}
+
+	seenGlyphs := make(map[int]struct{})
+	addGlyph := func(gid int) {
+		if gid >= 0 {
+			seenGlyphs[gid] = struct{}{}
+		}
+	}
+	forEachCoverageGlyph := func(cov CoverageTable, fn func(gid int)) {
+		switch c := cov.(type) {
+		case *CoverageFormat1:
+			for _, g16 := range c.Glyphs {
+				fn(int(g16))
+			}
+		case *CoverageFormat2:
+			for _, rng := range c.Ranges {
+				for g32 := uint32(rng.Start); g32 <= uint32(rng.End); g32++ {
+					fn(int(g32))
+				}
+			}
+		}
+	}
+
+	for head := 0; head < len(queue); head++ {
+		lookup := g.LookupList.Lookups[queue[head]]
+		if lookup == nil {
+			continue
+		}
+		if lookup.Type == 7 {
+			resolved, ok := resolveExtensionLookup(g.Data, lookup, 7)
+			if !ok {
+				continue
+			}
+			lookup = resolved
+		}
+		switch lookup.Type {
+		case 1: // SingleSubst
+			for _, st := range g.getSingleSubstSubtables(lookup) {
+				if st.format == 1 {
+					forEachCoverageGlyph(st.coverage, func(gid int) {
+						addGlyph(int(uint16(int32(gid) + int32(st.delta))))
+					})
+				} else {
+					for _, sub := range st.substitutes {
+						addGlyph(int(sub))
+					}
+				}
+			}
+		case 2: // MultipleSubst
+			for _, st := range g.getMultipleSubstSubtables(lookup) {
+				for i := 0; i < int(st.sequenceCount); i++ {
+					if !hasBytesAt(g.Data, st.off+6+i*2, 2) {
+						continue
+					}
+					seqRel := binary.BigEndian.Uint16(g.Data[st.off+6+i*2 : st.off+8+i*2])
+					seqOff, ok := resolveOffset(st.off, seqRel)
+					if !ok || !hasBytesAt(g.Data, seqOff, 2) {
+						continue
+					}
+					cnt := int(binary.BigEndian.Uint16(g.Data[seqOff : seqOff+2]))
+					if !hasBytesAt(g.Data, seqOff, 2+cnt*2) {
+						continue
+					}
+					for k := 0; k < cnt; k++ {
+						addGlyph(int(binary.BigEndian.Uint16(g.Data[seqOff+2+k*2 : seqOff+4+k*2])))
+					}
+				}
+			}
+		case 3: // AlternateSubst
+			for _, st := range g.getAlternateSubstSubtables(lookup) {
+				for i := 0; i < int(st.alternateSetCount); i++ {
+					if !hasBytesAt(g.Data, st.off+6+i*2, 2) {
+						continue
+					}
+					altRel := binary.BigEndian.Uint16(g.Data[st.off+6+i*2 : st.off+8+i*2])
+					altOff, ok := resolveOffset(st.off, altRel)
+					if !ok || !hasBytesAt(g.Data, altOff, 2) {
+						continue
+					}
+					cnt := int(binary.BigEndian.Uint16(g.Data[altOff : altOff+2]))
+					if !hasBytesAt(g.Data, altOff, 2+cnt*2) {
+						continue
+					}
+					for k := 0; k < cnt; k++ {
+						addGlyph(int(binary.BigEndian.Uint16(g.Data[altOff+2+k*2 : altOff+4+k*2])))
+					}
+				}
+			}
+		case 4: // LigatureSubst
+			for _, st := range g.getLigatureSubstSubtables(lookup) {
+				for i := 0; i < int(st.ligSetCount); i++ {
+					if !hasBytesAt(g.Data, st.off+6+i*2, 2) {
+						continue
+					}
+					setRel := binary.BigEndian.Uint16(g.Data[st.off+6+i*2 : st.off+8+i*2])
+					setOff, ok := resolveOffset(st.off, setRel)
+					if !ok || !hasBytesAt(g.Data, setOff, 2) {
+						continue
+					}
+					ligCount := int(binary.BigEndian.Uint16(g.Data[setOff : setOff+2]))
+					if !hasBytesAt(g.Data, setOff, 2+ligCount*2) {
+						continue
+					}
+					for k := 0; k < ligCount; k++ {
+						ligRel := binary.BigEndian.Uint16(g.Data[setOff+2+k*2 : setOff+4+k*2])
+						ligOff, ok := resolveOffset(setOff, ligRel)
+						if !ok || !hasBytesAt(g.Data, ligOff, 2) {
+							continue
+						}
+						addGlyph(int(binary.BigEndian.Uint16(g.Data[ligOff : ligOff+2])))
+					}
+				}
+			}
+		case 5, 6: // Contextual / Chaining Contextual Subst
+			for _, st := range g.getContextualSubtables(lookup, lookup.Type == 6) {
+				if st.format == 3 {
+					for _, rec := range st.format3Rule.substRecords {
+						enqueueLookup(int(rec.lookupIndex))
+					}
+				} else {
+					for _, rules := range st.ruleSets {
+						for _, rule := range rules {
+							if rule == nil {
+								continue
+							}
+							for _, rec := range rule.substRecords {
+								enqueueLookup(int(rec.lookupIndex))
+							}
+						}
+					}
+				}
+			}
+		case 8: // ReverseChainingContextSingleSubst
+			for _, st := range g.getReverseChainSubtables(lookup) {
+				for _, sub := range st.substitutes {
+					addGlyph(int(sub))
+				}
+			}
+		}
+	}
+
+	if len(seenGlyphs) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(seenGlyphs))
+	for gid := range seenGlyphs {
+		out = append(out, gid)
+	}
+	return out
 }

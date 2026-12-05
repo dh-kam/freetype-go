@@ -94,7 +94,13 @@
       <main class="main-content">
         <section class="panel editor-panel" aria-label="Text specimen controls">
           <div class="editor-top">
-            <label for="textInput" class="section-label">Text Specimen</label>
+            <div class="editor-title-group">
+              <label for="textInput" class="section-label">Text Specimen</label>
+              <div id="activeFontBar" class="active-font-bar" hidden>
+                <span id="activeFontName" class="active-font-name" data-testid="active-font-name"></span>
+                <button type="button" id="copyActiveFontBtn" class="copy-font-btn" data-testid="copy-active-font" title="Copy selected font name">Copy</button>
+              </div>
+            </div>
             <div class="preset-row" role="group" aria-label="Text presets">
               <button type="button" class="preset-btn" data-preset="glyph">Glyph</button>
               <button type="button" class="preset-btn" data-preset="pangram" data-active="true">Pangram</button>
@@ -134,6 +140,14 @@ Sphinx of black quartz, judge my vow. 0123456789</textarea>
                 <div class="segmented" role="group" aria-labelledby="renderProfileLabel">
                   <button type="button" id="profileFreeTypeBtn" data-render-profile="freetype" data-testid="profile-freetype" aria-pressed="true" title="Standard FreeType pipeline (native hinting, integer pixel grid)">FreeType</button>
                   <button type="button" id="profileCanvas2DBtn" data-render-profile="canvas2d" data-testid="profile-canvas2d" aria-pressed="false" title="Canvas2D/Skia-compatible pipeline (Y-axis light hinting, 1/4px subpixel phases)">Canvas2D</button>
+                </div>
+              </div>
+              <div class="field">
+                <label id="hintingModeLabel">Hinting</label>
+                <div class="segmented" role="group" aria-labelledby="hintingModeLabel">
+                  <button type="button" id="hintingAutoBtn" data-hinting-mode="auto" data-testid="hinting-auto" aria-pressed="true" title="Auto-match browser Canvas2D hinting (handles 1x Light vs HiDPI/fractional DPR None)">Auto</button>
+                  <button type="button" id="hintingOnBtn" data-hinting-mode="on" data-testid="hinting-on" aria-pressed="false" title="Enable hinting (Light in Canvas2D, native in FreeType)">On</button>
+                  <button type="button" id="hintingOffBtn" data-hinting-mode="off" data-testid="hinting-off" aria-pressed="false" title="Disable hinting (FT_LOAD_NO_HINTING / SkFontHinting::kNone)">Off</button>
                 </div>
               </div>
             </div>

@@ -494,8 +494,42 @@ html, body {
   word-break: break-word;
 }
 
+.font-item-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  flex-shrink: 0;
+}
+
+.font-copy-btn {
+  width: 34px;
+  flex: 1;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 120ms ease, background 120ms ease;
+}
+
+.font-copy-btn:hover {
+  color: var(--accent);
+  background: rgba(29, 78, 216, 0.08);
+}
+
+.font-copy-btn[data-copied="true"] {
+  color: var(--success);
+  font-weight: 700;
+}
+
 .font-remove-btn {
   width: 34px;
+  flex: 1;
   border: none;
   background: transparent;
   color: var(--text-muted);
@@ -508,6 +542,65 @@ html, body {
 .font-remove-btn:hover {
   color: var(--danger);
   background: rgba(185, 28, 28, 0.06);
+}
+
+.editor-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.active-font-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 2px 9px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  max-width: 100%;
+}
+
+.active-font-bar[hidden] {
+  display: none;
+}
+
+.active-font-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+
+.copy-font-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+
+.copy-font-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--bg-active);
+}
+
+.copy-font-btn[data-copied="true"] {
+  border-color: var(--success);
+  color: var(--success);
+  background: #f0fdfa;
 }
 
 /* Main Content */

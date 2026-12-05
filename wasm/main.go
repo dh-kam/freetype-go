@@ -39,6 +39,7 @@ type loadedFontEntry struct {
 	pixelSize      int
 	renderProfile  api.RenderProfile
 	subpixelLayout bool
+	hintingEnabled bool
 	ascender       int16
 	descender      int16
 	lineGap        int16
@@ -71,6 +72,7 @@ type fontMetadata struct {
 }
 
 var loadedFonts = make(map[string]*loadedFontEntry)
+var fallbackFontIDs []string
 
 func main() {
 	fmt.Println("FreeType-Go WASM Loaded")
@@ -81,10 +83,41 @@ func main() {
 	// Multi-font registry & multi-line/paragraph rendering APIs
 	js.Global().Set("loadFont", js.FuncOf(loadFont))
 	js.Global().Set("unloadFont", js.FuncOf(unloadFont))
+	js.Global().Set("setFallbackFonts", js.FuncOf(setFallbackFonts))
 	js.Global().Set("renderText", js.FuncOf(renderText))
 
 	// Keep the Go program running
 	select {}
+}
+
+func setFallbackFonts(this js.Value, args []js.Value) (ret interface{}) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = fmt.Sprintf("Error: internal failure: %v", r)
+		}
+	}()
+	if len(args) < 1 || args[0].IsNull() || args[0].IsUndefined() {
+		fallbackFontIDs = nil
+		return true
+	}
+	arr := args[0]
+	n := arr.Length()
+	next := make([]string, 0, n)
+	seen := make(map[string]bool, n)
+	for i := 0; i < n; i++ {
+		v := arr.Index(i)
+		if v.Type() != js.TypeString {
+			continue
+		}
+		id := v.String()
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		next = append(next, id)
+	}
+	fallbackFontIDs = next
+	return true
 }
 
 func detectContainer(data []byte) string {
@@ -248,15 +281,21 @@ func hasTable(face *sfnt.Face, tag string) bool {
 	return err == nil
 }
 
-func configForProfile(profile api.RenderProfile, subpixelLayout bool) api.Config {
+func configForProfile(profile api.RenderProfile, subpixelLayout, hintingEnabled bool) api.Config {
+	var cfg api.Config
 	if profile == api.RenderProfileCanvas2D {
-		return api.Canvas2DConfig().With(api.WithSubpixelPositioning(subpixelLayout, api.DefaultSubpixelPhases))
+		cfg = api.Canvas2DConfig().With(api.WithSubpixelPositioning(subpixelLayout, api.DefaultSubpixelPhases))
+	} else {
+		cfg = api.FreeTypeConfig()
 	}
-	return api.FreeTypeConfig()
+	if !hintingEnabled {
+		cfg = cfg.With(api.WithHintingMode(api.HintingNone))
+	}
+	return cfg
 }
 
 func newConfiguredSystem(profile api.RenderProfile) api.FreetypeSystem {
-	sys, err := freetype.DefaultFactory().NewSystem(configForProfile(profile, false))
+	sys, err := freetype.DefaultFactory().NewSystem(configForProfile(profile, false, true))
 	if err == nil && sys != nil {
 		return sys
 	}
@@ -267,14 +306,18 @@ func newConfiguredSystem(profile api.RenderProfile) api.FreetypeSystem {
 	return fallback
 }
 
-func newConfiguredRenderer(profile api.RenderProfile, subpixelLayout bool) api.GlyphRenderer {
-	renderer, err := freetype.DefaultFactory().NewRenderer(configForProfile(profile, subpixelLayout))
+func newConfiguredRenderer(profile api.RenderProfile, subpixelLayout, hintingEnabled bool) api.GlyphRenderer {
+	renderer, err := freetype.DefaultFactory().NewRenderer(configForProfile(profile, subpixelLayout, hintingEnabled))
 	if err == nil && renderer != nil {
 		return renderer
 	}
 	r := raster.NewGlyphRenderer(profile)
-	if c2d, ok := r.(*raster.Canvas2DRenderer); ok {
-		c2d.SetSubpixelPositioning(subpixelLayout)
+	switch typed := r.(type) {
+	case *raster.Canvas2DRenderer:
+		typed.SetSubpixelPositioning(subpixelLayout)
+		typed.SetHintingEnabled(hintingEnabled)
+	case *raster.FreeTypeRenderer:
+		typed.SetHintingEnabled(hintingEnabled)
 	}
 	return r
 }
@@ -474,14 +517,15 @@ func loadFont(this js.Value, args []js.Value) (ret interface{}) {
 	}
 
 	loadedFonts[fontID] = &loadedFontEntry{
-		face:          sfntFace,
-		meta:          meta,
-		pixelSize:     0,
-		renderProfile: api.RenderProfileFreeType,
-		ascender:      ascender,
-		descender:     descender,
-		lineGap:       lineGap,
-		unitsPerEm:    sfntFace.GetUnitsPerEm(),
+		face:           sfntFace,
+		meta:           meta,
+		pixelSize:      0,
+		renderProfile:  api.RenderProfileFreeType,
+		hintingEnabled: true,
+		ascender:       ascender,
+		descender:      descender,
+		lineGap:        lineGap,
+		unitsPerEm:     sfntFace.GetUnitsPerEm(),
 	}
 
 	return map[string]interface{}{
@@ -601,6 +645,18 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 	if profile == api.RenderProfileCanvas2D && len(args) >= 7 && args[6].Type() == js.TypeBoolean {
 		subpixelLayout = args[6].Bool()
 	}
+	hintingEnabled := true
+	if len(args) >= 8 {
+		switch args[7].Type() {
+		case js.TypeBoolean:
+			hintingEnabled = args[7].Bool()
+		case js.TypeString:
+			switch strings.ToLower(strings.TrimSpace(args[7].String())) {
+			case "off", "none", "false", "0":
+				hintingEnabled = false
+			}
+		}
+	}
 
 	// Normalize line endings and tabs.
 	normalized := strings.ReplaceAll(rawText, "\r\n", "\n")
@@ -618,28 +674,81 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		return "Error: enter text to render"
 	}
 
-	face := entry.face
-	if entry.renderProfile != profile || entry.subpixelLayout != subpixelLayout || face.GlyphRenderer() == nil {
-		face.SetGlyphRenderer(newConfiguredRenderer(profile, subpixelLayout))
-		entry.renderProfile = profile
-		entry.subpixelLayout = subpixelLayout
-	}
-	renderer := face.GlyphRenderer()
-	if renderer == nil {
-		renderer = newConfiguredRenderer(profile, subpixelLayout)
-		face.SetGlyphRenderer(renderer)
-		entry.renderProfile = profile
-		entry.subpixelLayout = subpixelLayout
+	// Build the active font fallback chain (primary first, followed by any loaded
+	// fallback fonts) and ensure every face shares the same renderer profile,
+	// hinting setting, and pixel size.
+	chainEntries := make([]*loadedFontEntry, 0, 1+len(fallbackFontIDs))
+	chainFaces := make([]*sfnt.Face, 0, 1+len(fallbackFontIDs))
+	chainEntries = append(chainEntries, entry)
+	chainFaces = append(chainFaces, entry.face)
+	for _, fbID := range fallbackFontIDs {
+		if fbID == fontID {
+			continue
+		}
+		fbEntry, ok := loadedFonts[fbID]
+		if !ok || fbEntry == nil || fbEntry.face == nil {
+			continue
+		}
+		chainEntries = append(chainEntries, fbEntry)
+		chainFaces = append(chainFaces, fbEntry.face)
 	}
 
-	if entry.pixelSize != size {
-		if err := face.SetPixelSizes(size, size); err != nil {
+	configureEntry := func(e *loadedFontEntry) (api.GlyphRenderer, error) {
+		f := e.face
+		if e.renderProfile != profile || e.subpixelLayout != subpixelLayout || e.hintingEnabled != hintingEnabled || f.GlyphRenderer() == nil {
+			f.SetGlyphRenderer(newConfiguredRenderer(profile, subpixelLayout, hintingEnabled))
+			e.renderProfile = profile
+			e.subpixelLayout = subpixelLayout
+			e.hintingEnabled = hintingEnabled
+		}
+		r := f.GlyphRenderer()
+		if r == nil {
+			r = newConfiguredRenderer(profile, subpixelLayout, hintingEnabled)
+			f.SetGlyphRenderer(r)
+			e.renderProfile = profile
+			e.subpixelLayout = subpixelLayout
+			e.hintingEnabled = hintingEnabled
+		}
+		if e.pixelSize != size {
+			if err := f.SetPixelSizes(size, size); err != nil {
+				return nil, err
+			}
+			e.pixelSize = size
+		}
+		return r, nil
+	}
+
+	renderer, err := configureEntry(entry)
+	if err != nil {
+		return fmt.Sprintf("Error: invalid pixel size: %v", err)
+	}
+	for i := 1; i < len(chainEntries); i++ {
+		if _, err := configureEntry(chainEntries[i]); err != nil {
 			return fmt.Sprintf("Error: invalid pixel size: %v", err)
 		}
-		entry.pixelSize = size
 	}
 
-	// Compute baseline metrics in pixels.
+	// Precompute per-face advance scaling parameters matching Chromium/Skia.
+	chainXScale266 := make([]int32, len(chainEntries))
+	chainFuScale := make([]float64, len(chainEntries))
+	for i, ce := range chainEntries {
+		ceUPM := float64(ce.unitsPerEm)
+		if ceUPM <= 0 {
+			ceUPM = 1000
+		}
+		chainFuScale[i] = float64(size) / ceUPM
+		if ce.unitsPerEm > 0 && profile == api.RenderProfileCanvas2D {
+			// Match Chromium Blink/HarfBuzz + SkTypeface_Fontations (skrifa)
+			// horizontal advance scaling: xScale = FT_MulDiv(ppem<<6, 0x10000, upm).
+			xs := ftmath.DivFix(int32(size<<6), int32(ce.unitsPerEm))
+			chainXScale266[i] = xs
+			if xs != 0 {
+				chainFuScale[i] = float64(xs) / (64.0 * 65536.0)
+			}
+		}
+	}
+
+	// Compute baseline metrics in pixels from the primary face.
 	upm := float64(entry.unitsPerEm)
 	if upm <= 0 {
 		upm = 1000
@@ -657,10 +766,18 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		lineStepPx = 1
 	}
 
-	spaceGID, spaceErr := face.GetGlyphIndex(' ')
-	spaceUnmapped := spaceErr != nil || spaceGID == 0
-	nbspGID, nbspErr := face.GetGlyphIndex('\u00a0')
-	nbspUnmapped := nbspErr != nil || nbspGID == 0
+	resolveFaceAndGID := func(r rune) (faceIdx int, gid int) {
+		for i, cf := range chainFaces {
+			if g, err := cf.GetGlyphIndex(r); err == nil && g != 0 {
+				return i, g
+			}
+		}
+		return 0, 0
+	}
+	_, spaceMappedGID := resolveFaceAndGID(' ')
+	spaceUnmapped := spaceMappedGID == 0
+	_, nbspMappedGID := resolveFaceAndGID('\u00a0')
+	nbspUnmapped := nbspMappedGID == 0
 	useSubpixelAdvances := renderer.SupportsSubpixelPositioning()
 	fallbackSpaceAdv266 := fallbackSpaceAdvance266(size)
 	if !useSubpixelAdvances {
@@ -680,13 +797,8 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 			runeAdvanceCache[r] = fallbackSpaceAdv266
 			return fallbackSpaceAdv266
 		}
-		gid, err := face.GetGlyphIndex(r)
-		if err != nil {
-			adv := int32(size<<6) / 2
-			runeAdvanceCache[r] = adv
-			return adv
-		}
-		adv, _, err := face.GetGlyphMetrics(gid)
+		fi, gid := resolveFaceAndGID(r)
+		adv, _, err := chainFaces[fi].GetGlyphMetrics(gid)
 		if err != nil {
 			adv = int32(size<<6) / 2
 		} else if !useSubpixelAdvances {
@@ -705,38 +817,52 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 
 	paragraphs := strings.Split(normalized, "\n")
 	lines := make([]string, 0, len(paragraphs))
+	lineDirs := make([]layout.Direction, 0, len(paragraphs))
 	for _, para := range paragraphs {
+		paraDir := layout.ResolveParagraphDirection(para)
 		if para == "" {
 			lines = append(lines, "")
+			lineDirs = append(lineDirs, paraDir)
 			continue
 		}
 		if maxWidth == 0 {
 			lines = append(lines, para)
+			lineDirs = append(lineDirs, paraDir)
 			continue
 		}
 		wrapped := wrapParagraph(para, usableWidth266, runeAdvance)
-		lines = append(lines, wrapped...)
+		for _, wline := range wrapped {
+			lines = append(lines, wline)
+			lineDirs = append(lineDirs, paraDir)
+		}
 	}
 
 	type glyphCacheKey struct {
-		gid    int
-		subX26 int32
+		faceIdx int
+		gid     int
+		subX26  int32
+	}
+	type uniqueGlyphKey struct {
+		faceIdx int
+		gid     int
 	}
 	glyphCache := make(map[glyphCacheKey]*cachedGlyphBitmap, 96)
-	uniqueGlyphIDs := make(map[int]struct{}, 96)
+	uniqueGlyphIDs := make(map[uniqueGlyphKey]struct{}, 96)
 	loadFlags := api.LoadDefault | api.LoadRender
-	if profile == api.RenderProfileCanvas2D {
+	if !hintingEnabled {
+		loadFlags = api.LoadNoHinting | api.LoadRender
+	} else if profile == api.RenderProfileCanvas2D {
 		// Linux Chromium Skia uses SkFontHinting::kSlight -> FT_LOAD_TARGET_LIGHT.
 		loadFlags = api.LoadTargetLight | api.LoadRender
 	}
-	loadRasterGlyph := func(gid int, subX26 int32) *cachedGlyphBitmap {
-		key := glyphCacheKey{gid: gid, subX26: subX26}
+	loadRasterGlyph := func(faceIdx int, gid int, subX26 int32) *cachedGlyphBitmap {
+		key := glyphCacheKey{faceIdx: faceIdx, gid: gid, subX26: subX26}
 		if cached, ok := glyphCache[key]; ok {
 			return cached
 		}
-		uniqueGlyphIDs[gid] = struct{}{}
+		uniqueGlyphIDs[uniqueGlyphKey{faceIdx: faceIdx, gid: gid}] = struct{}{}
 		res := &cachedGlyphBitmap{}
-		slot, err := face.LoadGlyphWithSubpixel(gid, loadFlags, subX26, 0)
+		slot, err := chainFaces[faceIdx].LoadGlyphWithSubpixel(gid, loadFlags, subX26, 0)
 		if err != nil || slot == nil {
 			glyphCache[key] = res
 			return res
@@ -792,12 +918,33 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 	placed := make([]placedGlyph, 0, runeCount)
 	totalGlyphs := 0
 	missingGlyphs := 0
+	fallbackGlyphs := 0
 
 	minX := 0
 	minY := 0
 	maxX := 0
 	maxY := ascenderPx - descenderPx
 	hasInk := false
+
+	scaleBase1616 := func(v int32, xScale266 int32) int64 {
+		prod := int64(v) * int64(xScale266)
+		if prod >= 0 {
+			return (prod + 32) >> 6
+		}
+		return -((-prod + 32) >> 6)
+	}
+	scaleGPOS1616 := func(v int32, faceUPM uint16) int64 {
+		if v == 0 || faceUPM == 0 {
+			return 0
+		}
+		num := int64(v) * int64(size) * 65536
+		den := int64(faceUPM)
+		half := den / 2
+		if num >= 0 {
+			return (num + half) / den
+		}
+		return -((-num + half) / den)
+	}
 
 	for lineIdx, line := range lines {
 		baselineY := ascenderPx + lineIdx*lineStepPx
@@ -809,46 +956,54 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 			continue
 		}
 
-		// Track missing visible glyphs before shaping.
+		// Track missing vs fallback visible glyphs before shaping.
 		for _, r := range line {
 			if r == ' ' || r == '\u00a0' || layout.IsDefaultIgnorableBidiControl(r) {
 				continue
 			}
-			if gid, err := face.GetGlyphIndex(r); err != nil || gid == 0 {
+			fi, gid := resolveFaceAndGID(r)
+			if gid == 0 {
 				missingGlyphs++
+			} else if fi > 0 {
+				fallbackGlyphs++
 			}
 		}
 
 		var penX266, penY266 int32
-		var penXPx float64
-		fuScale := float64(size) / upm
-		if entry.unitsPerEm > 0 && profile == api.RenderProfileCanvas2D {
-			// Match Chromium Blink/HarfBuzz + SkTypeface_Fontations (skrifa)
-			// horizontal advance scaling: xScale = FT_MulDiv(ppem<<6, 0x10000, upm),
-			// converted to pixels via xScale / (64 * 65536).
-			xScale266 := ftmath.DivFix(int32(size<<6), int32(entry.unitsPerEm))
-			if xScale266 != 0 {
-				fuScale = float64(xScale266) / (64.0 * 65536.0)
-			}
+		var penXPx float32
+		lineDir := layout.DirLTR
+		if lineIdx < len(lineDirs) {
+			lineDir = lineDirs[lineIdx]
 		}
 		placeSegment := func(seg string) {
 			if seg == "" {
 				return
 			}
-			gids, positions := face.ShapeWithOptions(seg, sfnt.ShapeOptions{Direction: layout.DirAuto})
-			for i, gid := range gids {
-				var pos sfnt.ShapedPosition
-				if i < len(positions) {
-					pos = positions[i]
-				}
+			shaped := sfnt.ShapeWithFallback(chainFaces, seg, sfnt.ShapeOptions{Direction: lineDir})
+			var segPenF32 float32
+			for _, sg := range shaped {
+				fi := sg.FaceIndex
+				gid := sg.GlyphID
+				pos := sg.Position
+				fe := chainEntries[fi]
+				xScale266 := chainXScale266[fi]
+				fuScale := chainFuScale[fi]
 
 				var drawXPx int
 				var subX26 int32
 				if useSubpixelAdvances {
-					// Accumulate advances in exact floating-point font units (matching
-					// Blink/HarfBuzz) and quantize the resulting pen position to Skia's
-					// 1/4-pixel subpixel phases without per-glyph 26.6 rounding drift.
-					xPx := penXPx + float64(pos.XPlacementFU)*fuScale
+					// Match Blink ShapeResult: accumulate word-local advances in
+					// 16.16 fixed-point converted to float32, added to line penXPx
+					// in float32, then quantize to Skia's 1/4-pixel subpixel phases.
+					var xPlacePx float32
+					if pos.XPlacementFU != 0 {
+						if xScale266 != 0 {
+							xPlacePx = float32(scaleGPOS1616(pos.XPlacementFU, fe.unitsPerEm)) / 65536.0
+						} else {
+							xPlacePx = float32(float64(pos.XPlacementFU) * fuScale)
+						}
+					}
+					xPx := float64(penXPx + segPenF32 + xPlacePx)
 					q4 := int(math.Floor((xPx+0.125)*4.0))
 					drawXPx = q4 >> 2
 					subX26 = int32((q4 & 3) << 4)
@@ -857,19 +1012,25 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 				}
 				drawYPx := baselineY - int((penY266+pos.YPlacement+32)>>6)
 
-				gb := loadRasterGlyph(gid, subX26)
+				gb := loadRasterGlyph(fi, gid, subX26)
 				totalGlyphs++
 
 				var advX266 int32
 				if useSubpixelAdvances {
-					if pos.XAdvanceFU != 0 || pos.GPOSXAdvance != 0 {
-						penXPx += float64(pos.XAdvanceFU) * fuScale
+					if pos.XAdvanceFU != 0 || pos.GPOSXAdvanceFU != 0 || pos.GPOSXAdvance != 0 {
+						if xScale266 != 0 {
+							baseFU := pos.XAdvanceFU - pos.GPOSXAdvanceFU
+							adv1616 := scaleBase1616(baseFU, xScale266) + scaleGPOS1616(pos.GPOSXAdvanceFU, fe.unitsPerEm)
+							segPenF32 += float32(adv1616) / 65536.0
+						} else {
+							segPenF32 += float32(float64(pos.XAdvanceFU) * fuScale)
+						}
 					} else if gb.advance != 0 {
-						penXPx += float64(gb.advance+pos.GPOSXAdvance) / 64.0
+						segPenF32 += float32(gb.advance+pos.GPOSXAdvance) / 64.0
 					} else if pos.XAdvance != 0 {
-						penXPx += float64(pos.XAdvance) / 64.0
+						segPenF32 += float32(pos.XAdvance) / 64.0
 					}
-					penX266 = int32(math.Round(penXPx * 64.0))
+					penX266 = int32(math.Round(float64(penXPx+segPenF32) * 64.0))
 				} else {
 					advX266 = gb.advance + roundToPixel26Dot6(pos.GPOSXAdvance)
 					if gb.advance == 0 && pos.XAdvance != 0 {
@@ -908,7 +1069,19 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 
 				penY266 += pos.YAdvance
 			}
+			if useSubpixelAdvances {
+				penXPx += segPenF32
+			}
 		}
+
+		// Blink's CachingWordShapeIterator splits pure-LTR Canvas2D lines at
+		// ASCII space and NBSP word boundaries so GPOS kerning does not cross
+		// spaces (matching Chrome Canvas2D for fonts like Playfair Display and
+		// Libre Baskerville). For RTL/BiDi lines, shape the full line so UAX #9
+		// visual reordering stays intact.
+		splitWordsForCanvas2D := profile == api.RenderProfileCanvas2D &&
+			lineDir == layout.DirLTR &&
+			!lineHasRTLRunes(line)
 
 		if spaceUnmapped || nbspUnmapped {
 			segStart := 0
@@ -918,8 +1091,23 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 						placeSegment(line[segStart:idx])
 					}
 					penX266 += fallbackSpaceAdv266
-					penXPx += float64(fallbackSpaceAdv266) / 64.0
+					penXPx += float32(fallbackSpaceAdv266) / 64.0
 					segStart = idx + len(string(r))
+				}
+			}
+			if segStart < len(line) {
+				placeSegment(line[segStart:])
+			}
+		} else if splitWordsForCanvas2D {
+			segStart := 0
+			for idx, r := range line {
+				if r == ' ' || r == '\u00a0' {
+					if idx > segStart {
+						placeSegment(line[segStart:idx])
+					}
+					rLen := len(string(r))
+					placeSegment(line[idx : idx+rLen])
+					segStart = idx + rLen
 				}
 			}
 			if segStart < len(line) {
@@ -1015,30 +1203,48 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 
 	jsLines := js.Global().Get("Array").New(len(lines))
 	jsBaselines := js.Global().Get("Array").New(len(lines))
+	jsLineDirs := js.Global().Get("Array").New(len(lines))
 	for i, line := range lines {
 		jsLines.SetIndex(i, line)
 		jsBaselines.SetIndex(i, offsetY+ascenderPx+i*lineStepPx)
+		if i < len(lineDirs) && lineDirs[i] == layout.DirRTL {
+			jsLineDirs.SetIndex(i, "rtl")
+		} else {
+			jsLineDirs.SetIndex(i, "ltr")
+		}
 	}
 
 	elapsedMs := float64(time.Since(startTime).Microseconds()) / 1000.0
 
 	return map[string]interface{}{
-		"width":         outWidth,
-		"height":        outHeight,
-		"pixels":        dst,
-		"lineCount":     len(lines),
-		"glyphCount":    totalGlyphs,
-		"uniqueGlyphs":  len(uniqueGlyphIDs),
-		"missingGlyphs": missingGlyphs,
-		"renderMs":      math.Round(elapsedMs*100) / 100,
-		"renderProfile": string(renderer.Profile()),
-		"lines":         jsLines,
-		"originX":       offsetX,
-		"baselines":     jsBaselines,
-		"ascenderPx":    ascenderPx,
-		"descenderPx":   descenderPx,
-		"lineStepPx":    lineStepPx,
+		"width":          outWidth,
+		"height":         outHeight,
+		"pixels":         dst,
+		"lineCount":      len(lines),
+		"glyphCount":     totalGlyphs,
+		"uniqueGlyphs":   len(uniqueGlyphIDs),
+		"missingGlyphs":  missingGlyphs,
+		"fallbackGlyphs": fallbackGlyphs,
+		"renderMs":       math.Round(elapsedMs*100) / 100,
+		"renderProfile":  string(renderer.Profile()),
+		"hintingEnabled": hintingEnabled,
+		"lines":          jsLines,
+		"lineDirections": jsLineDirs,
+		"originX":        offsetX,
+		"baselines":      jsBaselines,
+		"ascenderPx":     ascenderPx,
+		"descenderPx":    descenderPx,
+		"lineStepPx":     lineStepPx,
 	}
+}
+
+func lineHasRTLRunes(line string) bool {
+	for _, r := range line {
+		if (r >= 0x0590 && r <= 0x08FF) || (r >= 0xFB1D && r <= 0xFDFF) || (r >= 0xFE70 && r <= 0xFEFF) {
+			return true
+		}
+	}
+	return false
 }
 
 func fallbackSpaceAdvance266(size int) int32 {

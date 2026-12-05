@@ -378,6 +378,47 @@ func TestLayoutConcurrentShapingRaceFree(t *testing.T) {
 	wg.Wait()
 }
 
+func TestGSUBCollectOutputGlyphsForScripts(t *testing.T) {
+	tag := func(s string) uint32 {
+		return uint32(s[0])<<24 | uint32(s[1])<<16 | uint32(s[2])<<8 | uint32(s[3])
+	}
+
+	// 1. Subsetted Noto Sans retains a `cyrl` GSUB script record pointing at shared
+	// ligature lookups (e.g. "ff"), which FreeType classifies before `latn`.
+	noto := loadTestWOFF2Font(t, "../wasm/fonts/NotoSans-Regular.woff2")
+	cyrlOut := noto.gsub.CollectOutputGlyphsForScripts([]uint32{tag("cyrl")})
+	if len(cyrlOut) == 0 {
+		t.Fatal("expected NotoSans `cyrl` GSUB script to report output glyphs")
+	}
+	if arabOut := noto.gsub.CollectOutputGlyphsForScripts([]uint32{tag("arab")}); len(arabOut) != 0 {
+		t.Fatalf("expected NotoSans `arab` output glyphs to be empty, got %d", len(arabOut))
+	}
+
+	// 2. CaskaydiaMono Nerd Font includes full Arabic shaping lookups under `arab`.
+	nerd := loadTestWOFF2Font(t, "../wasm/fonts/CaskaydiaMonoNerdFont-Regular.woff2")
+	nerdArab := nerd.gsub.CollectOutputGlyphsForScripts([]uint32{tag("arab")})
+	if len(nerdArab) < 50 {
+		t.Fatalf("expected CaskaydiaMono Nerd `arab` GSUB output glyphs >= 50, got %d", len(nerdArab))
+	}
+}
+
+func TestGSUBDirectionalRtlaFeature(t *testing.T) {
+	meslo := loadTestWOFF2Font(t, "../wasm/fonts/MesloLGSNerdFont-Regular.woff2")
+	openGID := int(meslo.cmap['('])
+	closeGID := int(meslo.cmap[')'])
+	if openGID == 0 || closeGID == 0 {
+		t.Fatal("expected MesloLGS to map '(' and ')'")
+	}
+	ltrOut, _ := meslo.gsub.SubstituteRunDetailed([]int{openGID}, 0, DirLTR, nil)
+	if len(ltrOut) != 1 || ltrOut[0] != openGID {
+		t.Fatalf("LTR rtla unexpectedly modified '(': got %v, want [%d]", ltrOut, openGID)
+	}
+	rtlOut, _ := meslo.gsub.SubstituteRunDetailed([]int{openGID}, 0, DirRTL, nil)
+	if len(rtlOut) != 1 || rtlOut[0] != closeGID {
+		t.Fatalf("RTL rtla did not substitute '(' -> ')': got %v, want [%d]", rtlOut, closeGID)
+	}
+}
+
 func BenchmarkCoverageFormat1GetIndex(b *testing.B) {
 	const n = 4096
 	glyphs := make([]uint16, n)

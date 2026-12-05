@@ -12,19 +12,43 @@ import {
   hasFractionalAdvances,
   isSupportedFontFile,
   normalizeFontCategory,
+  normalizeHintingMode,
   normalizeRenderProfile,
   pickDefaultFontId,
+  pickHintingProbeText,
   renderDiffRGBA,
 } from './diff_engine.mjs';
 
 const MANIFEST_URL = 'fonts/manifest.json';
 const MAX_BACKGROUND_PRELOAD_FONTS = 4;
 const MAX_PRELOAD_FONT_BYTES = 128 * 1024;
+const FALLBACK_FONT_SPECS = [
+  {
+    id: 'fallback_noto_sans_latin',
+    name: 'Noto Sans',
+    url: 'fonts/NotoSans-Regular.woff2',
+    familyToken: 'FTGoFallback_Latin',
+  },
+  {
+    id: 'fallback_noto_sans_arabic',
+    name: 'Noto Sans Arabic',
+    url: 'fonts/fallback/NotoSansArabic-Regular.ttf',
+    familyToken: 'FTGoFallback_Arabic',
+  },
+  {
+    id: 'fallback_noto_sans_hebrew',
+    name: 'Noto Sans Hebrew',
+    url: 'fonts/fallback/NotoSansHebrew-Regular.ttf',
+    familyToken: 'FTGoFallback_Hebrew',
+  },
+];
 
 const state = {
   wasmReady: false,
   manifest: null,
   fonts: [], // { id, manifestId, name, fileName, url, category, format, byteLength, license, defaultPreset, builtIn, loadStatus, loadError, loadPromise, meta, fontFace, familyToken, nativeReady, nativeError }
+  fallbackFonts: [], // { id, name, url, familyToken, loaded, nativeReady, fontFace }
+  fallbackLoadPromise: null,
   selectedFontId: null,
   categoryFilter: 'all', // 'all' | 'sans' | 'serif' | 'mono' | 'nerd-icons'
   searchQuery: '',
@@ -35,6 +59,8 @@ const state = {
   surface: 'light', // 'light' | 'dark'
   diffMode: 'xor', // 'xor' | 'signed' | 'hamming'
   renderProfile: 'freetype', // 'freetype' | 'canvas2d'
+  hintingMode: 'auto', // 'auto' | 'on' | 'off'
+  effectiveHinting: true,
   lastRender: null, // { width, height, wasmPixels, refPixels, diffStats }
   nextId: 1,
   activePreset: 'pangram',
@@ -62,6 +88,9 @@ const els = {
   fontSearch: document.getElementById('fontSearch'),
   categoryPillBtns: Array.from(document.querySelectorAll('.category-pill')),
   fontList: document.getElementById('fontList'),
+  activeFontBar: document.getElementById('activeFontBar'),
+  activeFontName: document.getElementById('activeFontName'),
+  copyActiveFontBtn: document.getElementById('copyActiveFontBtn'),
   textInput: document.getElementById('textInput'),
   sizeInput: document.getElementById('size'),
   lineHeightInput: document.getElementById('lineHeight'),
@@ -98,6 +127,7 @@ const els = {
   presetBtns: Array.from(document.querySelectorAll('.preset-btn')),
   diffModeBtns: Array.from(document.querySelectorAll('.diff-mode-btn')),
   renderProfileBtns: Array.from(document.querySelectorAll('[data-render-profile]')),
+  hintingModeBtns: Array.from(document.querySelectorAll('[data-hinting-mode]')),
   stages: Array.from(document.querySelectorAll('.canvas-stage')),
 };
 
@@ -116,6 +146,65 @@ function getFontDisplayName(font) {
     return font.name;
   }
   return formatFontDisplayName(font.meta, font.fileName);
+}
+
+async function copyTextToClipboard(text) {
+  if (!text) return false;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback (e.g. non-HTTPS LAN origins)
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function flashCopiedButton(btn, copiedLabel, defaultHTML) {
+  if (!btn) return;
+  if (btn._copyTimer) {
+    clearTimeout(btn._copyTimer);
+  }
+  btn.dataset.copied = 'true';
+  btn.textContent = copiedLabel;
+  btn._copyTimer = setTimeout(() => {
+    btn.dataset.copied = 'false';
+    btn.innerHTML = defaultHTML;
+    btn._copyTimer = null;
+  }, 1400);
+}
+
+const COPY_ICON_SVG =
+  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="5" y="5" width="8.5" height="9" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2H4A1.5 1.5 0 0 0 2.5 3.5V9.5A1.5 1.5 0 0 0 4 11H5" stroke="currentColor" stroke-width="1.4"/></svg>';
+
+function updateActiveFontBar() {
+  if (!els.activeFontBar || !els.activeFontName) return;
+  const font = getSelectedFont();
+  if (!font) {
+    els.activeFontBar.hidden = true;
+    els.activeFontName.textContent = '';
+    return;
+  }
+  const name = getFontDisplayName(font);
+  els.activeFontName.textContent = name;
+  els.activeFontName.title = name;
+  els.activeFontBar.hidden = false;
 }
 
 function yieldForBackground() {
@@ -149,6 +238,16 @@ function paintAlphaToCanvas(canvas, alphaPixels, width, height, darkSurface) {
   canvas.dataset.rendered = 'true';
 }
 
+function buildBrowserFontStack(fontEntry, size) {
+  const families = [`"${fontEntry.familyToken}"`];
+  for (const fb of state.fallbackFonts) {
+    if (fb && fb.loaded && fb.nativeReady && fb.familyToken) {
+      families.push(`"${fb.familyToken}"`);
+    }
+  }
+  return `${size}px ${families.join(', ')}`;
+}
+
 function detectBrowserSubpixelAdvances(fontEntry, size, text) {
   if (!fontEntry || !fontEntry.nativeReady || typeof document === 'undefined') {
     return false;
@@ -156,7 +255,7 @@ function detectBrowserSubpixelAdvances(fontEntry, size, text) {
   const probeCanvas = document.createElement('canvas');
   const ctx = probeCanvas.getContext('2d');
   if (!ctx) return false;
-  ctx.font = `${size}px "${fontEntry.familyToken}"`;
+  ctx.font = buildBrowserFontStack(fontEntry, size);
 
   const samples = [];
   const seen = new Set();
@@ -174,8 +273,49 @@ function detectBrowserSubpixelAdvances(fontEntry, size, text) {
   return hasFractionalAdvances(widths);
 }
 
+function detectBrowserHintingEnabled(fontEntry, size, text, useSubpixelLayout) {
+  if (!fontEntry || !fontEntry.nativeReady || typeof globalThis.renderText !== 'function') {
+    return true;
+  }
+  const hasBasicLatin = Boolean(fontEntry.meta && fontEntry.meta.hasBasicLatin);
+  const isIconFont = Boolean(fontEntry.meta && fontEntry.meta.isIconFont);
+  const probe = pickHintingProbeText(text, hasBasicLatin, isIconFont);
+  // If the requested size lands on an integer-aligned scale (e.g. 16px/48px at
+  // UPM 512) where hinted and unhinted probe glyphs tie, retry with coprime sizes.
+  const probeSizes = [size];
+  if (size !== 34) probeSizes.push(34);
+  if (size !== 29) probeSizes.push(29);
+
+  for (const probeSize of probeSizes) {
+    const resOn = globalThis.renderText(fontEntry.id, probe, probeSize, 0, 1.35, 'canvas2d', useSubpixelLayout, true);
+    const resOff = globalThis.renderText(fontEntry.id, probe, probeSize, 0, 1.35, 'canvas2d', useSubpixelLayout, false);
+    if (typeof resOn === 'string' || typeof resOff === 'string') {
+      continue;
+    }
+    const refOn = renderBrowserReference(fontEntry, resOn, probeSize);
+    const refOff = renderBrowserReference(fontEntry, resOff, probeSize);
+    const diffOn = computeByteBitDiff(resOn.pixels, refOn.alpha, resOn.width, resOn.height);
+    const diffOff = computeByteBitDiff(resOff.pixels, refOff.alpha, resOff.width, resOff.height);
+    if (diffOff.diffBytes !== diffOn.diffBytes) {
+      return diffOn.diffBytes < diffOff.diffBytes;
+    }
+    if (diffOff.meanAbsDiff !== diffOn.meanAbsDiff) {
+      return diffOn.meanAbsDiff < diffOff.meanAbsDiff;
+    }
+  }
+  return true;
+}
+
+function updateWasmPanelTitle() {
+  if (!els.wasmPanelTitle) return;
+  const meta = RENDER_PROFILES[state.renderProfile] || RENDER_PROFILES.freetype;
+  const hintLabel = state.effectiveHinting ? 'Hinting On' : 'Hinting Off';
+  const suffix = state.hintingMode === 'auto' ? `${hintLabel} (Auto)` : hintLabel;
+  els.wasmPanelTitle.textContent = `FreeType-Go WASM · ${meta.label} · ${suffix}`;
+}
+
 function renderBrowserReference(fontEntry, wasmResult, size) {
-  const { width, height, lines, originX, baselines } = wasmResult;
+  const { width, height, lines, originX, baselines, lineDirections } = wasmResult;
   const start = performance.now();
   const offscreen = document.createElement('canvas');
   offscreen.width = width;
@@ -185,10 +325,11 @@ function renderBrowserReference(fontEntry, wasmResult, size) {
   ctx.fillStyle = '#000000';
   ctx.textBaseline = 'alphabetic';
   ctx.textAlign = 'left';
-  ctx.font = `${size}px "${fontEntry.familyToken}"`;
+  ctx.font = buildBrowserFontStack(fontEntry, size);
 
   for (let i = 0; i < lines.length; i++) {
     if (lines[i]) {
+      ctx.direction = lineDirections && lineDirections[i] === 'rtl' ? 'rtl' : 'ltr';
       ctx.fillText(lines[i], originX, baselines[i]);
     }
   }
@@ -432,6 +573,7 @@ function syncSelectedStatesInDOM() {
   for (const li of items) {
     li.dataset.selected = li.dataset.fontId === state.selectedFontId ? 'true' : 'false';
   }
+  updateActiveFontBar();
 }
 
 function renderFontList() {
@@ -483,30 +625,56 @@ function renderFontList() {
       selectFont(font);
     });
 
+    const actionsWrap = document.createElement('div');
+    actionsWrap.className = 'font-item-actions';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'font-copy-btn';
+    copyBtn.innerHTML = COPY_ICON_SVG;
+    copyBtn.title = `Copy font name (${getFontDisplayName(font)})`;
+    copyBtn.setAttribute('aria-label', `Copy font name ${getFontDisplayName(font)}`);
+    copyBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const name = getFontDisplayName(font);
+      const ok = await copyTextToClipboard(name);
+      if (ok) {
+        flashCopiedButton(copyBtn, '✓', COPY_ICON_SVG);
+        setStatus(`Copied font name: ${name}`);
+      } else {
+        setStatus(`Could not copy "${name}" to clipboard`, true);
+      }
+    });
+
     const removeBtn = document.createElement('button');
     removeBtn.type = 'button';
     removeBtn.className = 'font-remove-btn';
     removeBtn.textContent = '×';
+    removeBtn.title = `Remove ${getFontDisplayName(font)}`;
     removeBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       removeFont(font.id);
     });
 
+    actionsWrap.appendChild(copyBtn);
+    actionsWrap.appendChild(removeBtn);
+
     li.appendChild(selectBtn);
-    li.appendChild(removeBtn);
+    li.appendChild(actionsWrap);
     populateFontItemContent(li, font);
     frag.appendChild(li);
   }
   els.fontList.appendChild(frag);
+  updateActiveFontBar();
 }
 
-async function loadFontBytesIntoEngines(id, fontBytes) {
+async function loadFontBytesIntoEngines(id, fontBytes, familyTokenOverride) {
   const meta = globalThis.loadFont(id, fontBytes, 0);
   if (typeof meta === 'string') {
     throw new Error(meta);
   }
 
-  const familyToken = `FTGoRef_${id}`;
+  const familyToken = familyTokenOverride || `FTGoRef_${id}`;
   let fontFace = null;
   let nativeReady = false;
   let nativeError = '';
@@ -525,6 +693,51 @@ async function loadFontBytesIntoEngines(id, fontBytes) {
   }
 
   return { meta, fontFace, familyToken, nativeReady, nativeError };
+}
+
+async function ensureFallbackFontsLoaded() {
+  if (state.fallbackLoadPromise) {
+    return state.fallbackLoadPromise;
+  }
+  if (!state.wasmReady || typeof globalThis.loadFont !== 'function') {
+    return [];
+  }
+
+  state.fallbackLoadPromise = (async () => {
+    const entries = await Promise.all(
+      FALLBACK_FONT_SPECS.map(async (spec) => {
+        try {
+          const resp = await fetch(spec.url);
+          if (!resp.ok) {
+            throw new Error(`HTTP ${resp.status}`);
+          }
+          const bytes = new Uint8Array(await resp.arrayBuffer());
+          const loaded = await loadFontBytesIntoEngines(spec.id, bytes, spec.familyToken);
+          return {
+            id: spec.id,
+            name: spec.name,
+            url: spec.url,
+            familyToken: loaded.familyToken,
+            fontFace: loaded.fontFace,
+            loaded: true,
+            nativeReady: loaded.nativeReady,
+          };
+        } catch (err) {
+          console.warn(`Fallback font ${spec.name} unavailable:`, err);
+          return null;
+        }
+      })
+    );
+
+    const ready = entries.filter((e) => e && e.loaded);
+    state.fallbackFonts = ready;
+    if (typeof globalThis.setFallbackFonts === 'function') {
+      globalThis.setFallbackFonts(ready.map((e) => e.id));
+    }
+    return ready;
+  })();
+
+  return state.fallbackLoadPromise;
 }
 
 function disposeFontResources(font) {
@@ -736,7 +949,7 @@ async function populateBuiltInCatalog(manifest) {
 
   if (defaultEntry && state.selectedFontId === defaultEntry.id) {
     setStatus(`Loading ${defaultEntry.name}...`);
-    const ok = await ensureFontLoaded(defaultEntry);
+    const [ok] = await Promise.all([ensureFontLoaded(defaultEntry), ensureFallbackFontsLoaded()]);
     if (generation === state.preloadGeneration && state.selectedFontId === defaultEntry.id) {
       if (ok) {
         syncSpecimenForFont(defaultEntry);
@@ -745,6 +958,8 @@ async function populateBuiltInCatalog(manifest) {
         setStatus(`Failed to load ${defaultEntry.name}: ${defaultEntry.loadError}`, true);
       }
     }
+  } else {
+    await ensureFallbackFontsLoaded();
   }
 
   if (generation === state.preloadGeneration) {
@@ -918,6 +1133,17 @@ function renderActiveSpecimen() {
       ? detectBrowserSubpixelAdvances(font, size, text)
       : false;
 
+  let hintingEnabled = true;
+  if (state.hintingMode === 'off') {
+    hintingEnabled = false;
+  } else if (state.hintingMode === 'on') {
+    hintingEnabled = true;
+  } else if (state.renderProfile === 'canvas2d' && font.nativeReady) {
+    hintingEnabled = detectBrowserHintingEnabled(font, size, text, useSubpixelLayout);
+  }
+  state.effectiveHinting = hintingEnabled;
+  updateWasmPanelTitle();
+
   const result = globalThis.renderText(
     font.id,
     text,
@@ -925,7 +1151,8 @@ function renderActiveSpecimen() {
     safeWrapWidth,
     safeLineHeight,
     state.renderProfile,
-    useSubpixelLayout
+    useSubpixelLayout,
+    hintingEnabled
   );
   if (typeof result === 'string') {
     setStatus(result, true);
@@ -942,6 +1169,9 @@ function renderActiveSpecimen() {
     `${result.glyphCount} glyphs`,
     `${result.renderMs.toFixed(2)} ms`,
   ];
+  if (result.fallbackGlyphs > 0) {
+    metaParts.push(`${result.fallbackGlyphs} fallback`);
+  }
   if (result.missingGlyphs > 0) {
     metaParts.push(`${result.missingGlyphs} missing`);
   }
@@ -956,10 +1186,12 @@ function renderActiveSpecimen() {
       refPixels = ref.alpha;
       paintAlphaToCanvas(els.nativeCanvas, refPixels, result.width, result.height, darkSurface);
       els.nativePlaceholder.hidden = true;
-      const nativeLabel =
-        result.missingGlyphs > 0
-          ? `Canvas2D · fallback for ${result.missingGlyphs} missing`
-          : 'Canvas2D';
+      let nativeLabel = 'Canvas2D';
+      if (result.missingGlyphs > 0) {
+        nativeLabel = `Canvas2D · fallback for ${result.missingGlyphs} missing`;
+      } else if (result.fallbackGlyphs > 0) {
+        nativeLabel = `Canvas2D · ${result.fallbackGlyphs} fallback`;
+      }
       els.nativeMeta.textContent = `${result.width}×${result.height}px · ${nativeLabel} · ${ref.elapsedMs.toFixed(2)} ms`;
 
       diffStats = computeByteBitDiff(result.pixels, refPixels, result.width, result.height);
@@ -1049,10 +1281,24 @@ function setRenderProfile(profile) {
   for (const btn of els.renderProfileBtns) {
     btn.setAttribute('aria-pressed', String(btn.dataset.renderProfile === normalized));
   }
-  const meta = RENDER_PROFILES[normalized] || RENDER_PROFILES.freetype;
-  if (els.wasmPanelTitle) {
-    els.wasmPanelTitle.textContent = `FreeType-Go WASM · ${meta.label}`;
+  updateWasmPanelTitle();
+  if (getSelectedFont()) {
+    renderActiveSpecimen();
   }
+}
+
+function setHintingMode(mode) {
+  const normalized = normalizeHintingMode(mode);
+  state.hintingMode = normalized;
+  for (const btn of els.hintingModeBtns) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.hintingMode === normalized));
+  }
+  if (normalized === 'on') {
+    state.effectiveHinting = true;
+  } else if (normalized === 'off') {
+    state.effectiveHinting = false;
+  }
+  updateWasmPanelTitle();
   if (getSelectedFont()) {
     renderActiveSpecimen();
   }
@@ -1109,6 +1355,9 @@ for (const btn of els.diffModeBtns) {
 }
 for (const btn of els.renderProfileBtns) {
   btn.addEventListener('click', () => setRenderProfile(btn.dataset.renderProfile));
+}
+for (const btn of els.hintingModeBtns) {
+  btn.addEventListener('click', () => setHintingMode(btn.dataset.hintingMode));
 }
 for (const btn of els.categoryPillBtns) {
   btn.addEventListener('click', () => setCategoryFilter(btn.dataset.category));
@@ -1190,6 +1439,21 @@ for (const btn of els.presetBtns) {
     if (!applyPreset(key)) return;
     if (getSelectedFont()) {
       renderActiveSpecimen();
+    }
+  });
+}
+
+if (els.copyActiveFontBtn) {
+  els.copyActiveFontBtn.addEventListener('click', async () => {
+    const font = getSelectedFont();
+    if (!font) return;
+    const name = getFontDisplayName(font);
+    const ok = await copyTextToClipboard(name);
+    if (ok) {
+      flashCopiedButton(els.copyActiveFontBtn, 'Copied', 'Copy');
+      setStatus(`Copied font name: ${name}`);
+    } else {
+      setStatus(`Could not copy "${name}" to clipboard`, true);
     }
   });
 }

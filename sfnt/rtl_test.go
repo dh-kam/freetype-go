@@ -304,3 +304,70 @@ func TestShapeDetailed_SupportsAutoRTL(t *testing.T) {
 		}
 	}
 }
+
+func TestShapeWithFallback_RTLVisualOrderAndScriptFallback(t *testing.T) {
+	// Load bundled Noto Sans Arabic & Noto Sans Hebrew fallback fonts alongside a
+	// Latin-only primary face (subsetted to ASCII via synthetic cmap wrapper).
+	arabFace := loadSystemFontOrSkip(t, "../wasm/fonts/fallback/NotoSansArabic-Regular.ttf")
+	hebrFace := loadSystemFontOrSkip(t, "../wasm/fonts/fallback/NotoSansHebrew-Regular.ttf")
+	latinFace := loadSystemFontOrSkip(t, "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+	// Restrict latinFace to Basic Latin + em-dash so Arabic & Hebrew must fall back.
+	origCMap := latinFace.cmap
+	latinFace.cmap = mapCMap{
+		' ': origCMap.Lookup(' '),
+		'!': origCMap.Lookup('!'),
+		'—': origCMap.Lookup('—'),
+		'H': origCMap.Lookup('H'),
+		'e': origCMap.Lookup('e'),
+		'l': origCMap.Lookup('l'),
+		'o': origCMap.Lookup('o'),
+		'2': origCMap.Lookup('2'),
+		'0': origCMap.Lookup('0'),
+		'6': origCMap.Lookup('6'),
+	}
+
+	faces := []*Face{latinFace, arabFace, hebrFace}
+
+	// 1. RTL paragraph: "مرحبا بالعالم!"
+	// Visual L->R order inside RTL run must be: "!" (face 0), "بالعالم" (face 1), " " (face 0), "مرحبا" (face 1).
+	shapedAr := ShapeWithFallback(faces, "مرحبا بالعالم!", ShapeOptions{Direction: layout.DirRTL})
+	if len(shapedAr) == 0 {
+		t.Fatal("expected non-empty Arabic fallback shaping")
+	}
+	exclGID := int(latinFace.cmap.Lookup('!'))
+	if shapedAr[0].FaceIndex != 0 || shapedAr[0].GlyphID != exclGID {
+		t.Fatalf("leftmost RTL glyph = (face=%d, gid=%d), want '!' from primary (face=0, gid=%d)",
+			shapedAr[0].FaceIndex, shapedAr[0].GlyphID, exclGID)
+	}
+	seenArab, seenSpace := 0, 0
+	spaceGID := int(latinFace.cmap.Lookup(' '))
+	for _, g := range shapedAr {
+		if g.GlyphID == 0 {
+			t.Fatalf("unexpected .notdef glyph in fallback output: %+v", g)
+		}
+		if g.FaceIndex == 1 {
+			seenArab++
+		}
+		if g.FaceIndex == 0 && g.GlyphID == spaceGID {
+			seenSpace++
+		}
+	}
+	if seenArab < 10 || seenSpace != 1 {
+		t.Fatalf("unexpected Arabic fallback counts: seenArab=%d seenSpace=%d", seenArab, seenSpace)
+	}
+
+	// 2. Mixed LTR + Arabic + Hebrew line: "Hello مرحبا שלום 2026!"
+	shapedMix := ShapeWithFallback(faces, "Hello مرحبا שלום 2026!", ShapeOptions{Direction: layout.DirLTR})
+	hasFace := [3]bool{}
+	for _, g := range shapedMix {
+		if g.GlyphID == 0 {
+			t.Fatalf("unexpected .notdef glyph in mixed fallback output: %+v", g)
+		}
+		if g.FaceIndex >= 0 && g.FaceIndex < 3 {
+			hasFace[g.FaceIndex] = true
+		}
+	}
+	if !hasFace[0] || !hasFace[1] || !hasFace[2] {
+		t.Fatalf("expected all 3 faces (Latin, Arabic, Hebrew) used in mixed line, got %v", hasFace)
+	}
+}
