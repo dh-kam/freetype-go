@@ -7,9 +7,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 jobs:
   go:
-    name: Go
+    name: Go, WASM & Node
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -26,6 +30,9 @@ jobs:
       - name: Test
         run: make test
 
+      - name: Test (32-bit GOARCH=386)
+        run: GOARCH=386 go test ./...
+
       - name: Vet
         run: make vet
 
@@ -33,7 +40,10 @@ jobs:
         run: make test-race
 
       - name: Fuzz Smoke
-        run: make fuzz-smoke FUZZTIME=2s
+        run: make fuzz-smoke FUZZTIME=10000x
+
+      - name: Build Cross-Platform Release Binaries
+        run: make release OUTPUT_DIR=_ci_dist
 
       - name: Build WASM
         run: make wasm
@@ -41,7 +51,36 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: JS Lint & Tests
-        run: npm run lint && npm run build
+        run: |
+          npm run lint
+          npm run build
+          node --check scripts/fetch-wasm-fonts.mjs
+          node --check scripts/verify-canvas2d-parity.mjs
+
+  cgo:
+    name: CGo FreeType Conformance & Harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install libfreetype-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfreetype-dev pkg-config
+
+      - name: Run CGo Conformance & Harness Tests
+        run: |
+          CGO_ENABLED=1 go test -count=1 -tags freetype_conformance ./tools/conformance
+          CGO_ENABLED=1 go test -count=1 -tags freetype_harness ./harness
