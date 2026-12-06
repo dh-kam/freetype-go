@@ -1,16 +1,22 @@
 import {
+  CANVAS2D_CALIBRATION_MODES,
   RENDER_PROFILES,
   SAMPLE_PRESETS,
+  STEM_DARKEN_CANDIDATES,
   computeByteBitDiff,
   computePreloadSummary,
+  detectBrowserEngineInfo,
   extractFeatureTags,
   filterFontEntries,
+  fitGammaContrastLUT,
   formatBytes,
+  formatCalibrationBadge,
   formatFontDisplayName,
   formatLibraryHeaderText,
   getCategoryLabel,
   hasFractionalAdvances,
   isSupportedFontFile,
+  normalizeCalibrationMode,
   normalizeFontCategory,
   normalizeHintingMode,
   normalizeRenderProfile,
@@ -63,6 +69,10 @@ const state = {
   renderProfile: 'freetype', // 'freetype' | 'canvas2d'
   hintingMode: 'auto', // 'auto' | 'on' | 'off'
   effectiveHinting: true,
+  calibrationMode: 'auto', // 'auto' | 'skia-linux' | 'macos-cg' | 'linear'
+  effectiveCalibration: null,
+  calibrationCache: new Map(),
+  browserEngine: detectBrowserEngineInfo(typeof navigator !== 'undefined' ? navigator.userAgent : ''),
   lastRender: null, // { width, height, wasmPixels, refPixels, diffStats }
   nextId: 1,
   activePreset: 'pangram',
@@ -103,6 +113,7 @@ const els = {
   wasmCanvas: document.getElementById('canvas'),
   wasmMeta: document.getElementById('wasmMeta'),
   wasmPlaceholder: document.getElementById('wasmPlaceholder'),
+  nativePanelTitle: document.getElementById('nativePanelTitle'),
   nativeCanvas: document.getElementById('nativeCanvas'),
   nativeMeta: document.getElementById('nativeMeta'),
   nativePlaceholder: document.getElementById('nativePlaceholder'),
@@ -130,6 +141,8 @@ const els = {
   diffModeBtns: Array.from(document.querySelectorAll('.diff-mode-btn')),
   renderProfileBtns: Array.from(document.querySelectorAll('[data-render-profile]')),
   hintingModeBtns: Array.from(document.querySelectorAll('[data-hinting-mode]')),
+  calibrationField: document.getElementById('calibrationField'),
+  calibrationModeBtns: Array.from(document.querySelectorAll('[data-calibration-mode]')),
   stages: Array.from(document.querySelectorAll('.canvas-stage')),
 };
 
@@ -278,7 +291,7 @@ function detectBrowserSubpixelAdvances(fontEntry, size, text) {
   return hasFractionalAdvances(widths);
 }
 
-function detectBrowserHintingEnabled(fontEntry, size, text, useSubpixelLayout) {
+function detectBrowserHintingEnabled(fontEntry, size, text, useSubpixelLayout, calOpts = null) {
   if (!fontEntry || !fontEntry.nativeReady || typeof globalThis.renderText !== 'function') {
     return true;
   }
@@ -295,8 +308,8 @@ function detectBrowserHintingEnabled(fontEntry, size, text, useSubpixelLayout) {
 
   for (const probeSize of probeSizes) {
     try {
-      const resOn = globalThis.renderText(fontEntry.id, probe, probeSize, 0, 1.35, 'canvas2d', useSubpixelLayout, true);
-      const resOff = globalThis.renderText(fontEntry.id, probe, probeSize, 0, 1.35, 'canvas2d', useSubpixelLayout, false);
+      const resOn = globalThis.renderText(fontEntry.id, probe, probeSize, 0, 1.35, 'canvas2d', useSubpixelLayout, true, calOpts);
+      const resOff = globalThis.renderText(fontEntry.id, probe, probeSize, 0, 1.35, 'canvas2d', useSubpixelLayout, false, calOpts);
       if (typeof resOn === 'string' || typeof resOff === 'string') {
         continue;
       }
@@ -317,12 +330,166 @@ function detectBrowserHintingEnabled(fontEntry, size, text, useSubpixelLayout) {
   return true;
 }
 
+function calibrateCanvas2DForBrowser(fontEntry, size, text, useSubpixelLayout, hintingMode) {
+  const skiaPreset = CANVAS2D_CALIBRATION_MODES['skia-linux'].preset;
+  if (!fontEntry || !fontEntry.nativeReady || typeof globalThis.renderText !== 'function') {
+    return {
+      hintingEnabled: hintingMode !== 'off',
+      ...skiaPreset,
+      matchedSkia: true,
+    };
+  }
+
+  const hasBasicLatin = Boolean(fontEntry.meta && fontEntry.meta.hasBasicLatin);
+  const isIconFont = Boolean(fontEntry.meta && fontEntry.meta.isIconFont);
+  const probe = pickHintingProbeText(text, hasBasicLatin, isIconFont);
+  const probeSize = Math.max(8, Math.min(size, 64));
+  const cacheKey = `${fontEntry.id}|${probeSize}|${useSubpixelLayout ? 1 : 0}|${hintingMode}|${probe}`;
+  const cached = state.calibrationCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  // Stage 0: Fast exact Linux Skia check. On Linux Chrome 156 this hits ~0% ink diff
+  // and immediately exits without running any extra calibration probes.
+  const skiaHint =
+    hintingMode === 'on'
+      ? true
+      : hintingMode === 'off'
+        ? false
+        : detectBrowserHintingEnabled(fontEntry, size, text, useSubpixelLayout, skiaPreset);
+
+  let skiaBaselineRMSE = Infinity;
+  let skiaBaselineResult = {
+    hintingEnabled: skiaHint,
+    ...skiaPreset,
+    matchedSkia: true,
+  };
+
+  try {
+    const skiaRes = globalThis.renderText(
+      fontEntry.id,
+      probe,
+      probeSize,
+      0,
+      1.35,
+      'canvas2d',
+      useSubpixelLayout,
+      skiaHint,
+      skiaPreset
+    );
+    if (typeof skiaRes !== 'string') {
+      const skiaRef = renderBrowserReference(fontEntry, skiaRes, probeSize);
+      const skiaDiff = computeByteBitDiff(skiaRes.pixels, skiaRef.alpha, skiaRes.width, skiaRes.height);
+      const inkSqErr = skiaDiff.inkUnionBytes > 0
+        ? (skiaDiff.rmse * skiaDiff.rmse * skiaDiff.totalBytes) / skiaDiff.inkUnionBytes
+        : 0;
+      skiaBaselineRMSE = Math.sqrt(Math.max(0, inkSqErr));
+      if (skiaDiff.inkDiffBytesPct < 1.0 && skiaDiff.inkMeanAbsDiff < 1.0) {
+        if (state.calibrationCache.size >= 128) {
+          state.calibrationCache.clear();
+        }
+        state.calibrationCache.set(cacheKey, skiaBaselineResult);
+        return skiaBaselineResult;
+      }
+    }
+  } catch {
+    return skiaBaselineResult;
+  }
+
+  // Stage 1: Non-Skia host browser (e.g. macOS Safari CoreGraphics, macOS Chrome,
+  // Windows DirectWrite, Firefox). Search subtle outline stem darkening + smooth
+  // SkMaskGamma (gamma, contrast) on the short 1-3 char probe.
+  const hintCandidates = hintingMode === 'on' ? [true] : hintingMode === 'off' ? [false] : [false, true];
+  const refByLayout = new Map();
+  let bestScore = skiaBaselineRMSE;
+  let bestResult = skiaBaselineResult;
+
+  for (const hintOpt of hintCandidates) {
+    for (const sd of STEM_DARKEN_CANDIDATES) {
+      let rawRes;
+      try {
+        rawRes = globalThis.renderText(
+          fontEntry.id,
+          probe,
+          probeSize,
+          0,
+          1.35,
+          'canvas2d',
+          useSubpixelLayout,
+          hintOpt,
+          {
+            gammaEnabled: false,
+            gammaExponent: 1.0,
+            gammaContrast: 0.0,
+            stemDarkenX: sd.x,
+            stemDarkenY: sd.y,
+          }
+        );
+      } catch {
+        continue;
+      }
+      if (typeof rawRes === 'string') {
+        continue;
+      }
+      const layoutKey = `${rawRes.width}|${rawRes.height}|${rawRes.originX}|${rawRes.baselines[0]}`;
+      let ref = refByLayout.get(layoutKey);
+      if (!ref) {
+        ref = renderBrowserReference(fontEntry, rawRes, probeSize);
+        refByLayout.set(layoutKey, ref);
+      }
+      const fit = fitGammaContrastLUT(rawRes.pixels, ref.alpha, rawRes.width, rawRes.height);
+      // Small regularization prefers minimal stem dilation when RMSE ties.
+      const score = fit.inkRMSE + 0.15 * (sd.x + sd.y);
+      if (score + 0.25 < bestScore) {
+        bestScore = score;
+        bestResult = {
+          hintingEnabled: hintOpt,
+          gammaEnabled: fit.gammaEnabled,
+          gammaExponent: fit.gammaExponent,
+          gammaContrast: fit.gammaContrast,
+          stemDarkenX: sd.x,
+          stemDarkenY: sd.y,
+          matchedSkia: false,
+        };
+      }
+    }
+  }
+
+  if (state.calibrationCache.size >= 128) {
+    state.calibrationCache.clear();
+  }
+  state.calibrationCache.set(cacheKey, bestResult);
+  return bestResult;
+}
+
 function updateWasmPanelTitle() {
   if (!els.wasmPanelTitle) return;
   const meta = RENDER_PROFILES[state.renderProfile] || RENDER_PROFILES.freetype;
   const hintLabel = state.effectiveHinting ? 'Hinting On' : 'Hinting Off';
   const suffix = state.hintingMode === 'auto' ? `${hintLabel} (Auto)` : hintLabel;
-  els.wasmPanelTitle.textContent = `FreeType-Go WASM · ${meta.label} · ${suffix}`;
+  if (state.renderProfile === 'canvas2d') {
+    const calBadge = formatCalibrationBadge(state.calibrationMode, state.effectiveCalibration);
+    els.wasmPanelTitle.textContent = `FreeType-Go WASM · ${meta.label} · ${suffix} · ${calBadge}`;
+  } else {
+    els.wasmPanelTitle.textContent = `FreeType-Go WASM · ${meta.label} · ${suffix}`;
+  }
+}
+
+function updateNativePanelTitle() {
+  if (!els.nativePanelTitle) return;
+  const info = state.browserEngine;
+  if (info && info.rasterizer && info.rasterizer !== 'Native') {
+    els.nativePanelTitle.textContent = `Browser Native (${info.browser} · ${info.rasterizer})`;
+  } else {
+    els.nativePanelTitle.textContent = 'Browser Native (Canvas 2D)';
+  }
+}
+
+function syncCalibrationFieldVisibility() {
+  if (els.calibrationField) {
+    els.calibrationField.hidden = state.renderProfile !== 'canvas2d';
+  }
 }
 
 function renderBrowserReference(fontEntry, wasmResult, size) {
@@ -353,8 +520,9 @@ function renderBrowserReference(fontEntry, wasmResult, size) {
   for (let i = 0; i < alpha.length; i++) {
     alpha[i] = rgba[i * 4 + 3];
   }
+  const line0WidthPx = lines[0] ? ctx.measureText(lines[0]).width : 0;
   const elapsedMs = Math.round((performance.now() - start) * 100) / 100;
-  return { alpha, elapsedMs };
+  return { alpha, elapsedMs, line0WidthPx };
 }
 
 function updateDiffLegend() {
@@ -1005,6 +1173,11 @@ function removeFont(fontId) {
   if (idx === -1) return;
   const [removed] = state.fonts.splice(idx, 1);
   disposeFontResources(removed);
+  for (const key of state.calibrationCache.keys()) {
+    if (key.startsWith(`${fontId}|`)) {
+      state.calibrationCache.delete(key);
+    }
+  }
 
   if (state.selectedFontId === fontId) {
     const nextFont = state.fonts.length > 0 ? state.fonts[Math.max(0, idx - 1)] : null;
@@ -1032,6 +1205,7 @@ function clearAllFonts() {
   }
   state.fonts = [];
   state.selectedFontId = null;
+  state.calibrationCache.clear();
   els.fontFile.value = '';
   renderFontList();
   clearRenderView();
@@ -1186,14 +1360,37 @@ function renderActiveSpecimen() {
         : false;
 
     let hintingEnabled = true;
-    if (state.hintingMode === 'off') {
-      hintingEnabled = false;
-    } else if (state.hintingMode === 'on') {
-      hintingEnabled = true;
-    } else if (state.renderProfile === 'canvas2d' && font.nativeReady) {
-      hintingEnabled = detectBrowserHintingEnabled(font, size, text, useSubpixelLayout);
+    let activeCalibration = null;
+    if (state.renderProfile === 'canvas2d') {
+      const calMode = normalizeCalibrationMode(state.calibrationMode);
+      if (calMode === 'auto' && font.nativeReady) {
+        const cal = calibrateCanvas2DForBrowser(font, size, text, useSubpixelLayout, state.hintingMode);
+        hintingEnabled = cal.hintingEnabled;
+        activeCalibration = cal;
+      } else {
+        const preset =
+          (CANVAS2D_CALIBRATION_MODES[calMode] && CANVAS2D_CALIBRATION_MODES[calMode].preset) ||
+          CANVAS2D_CALIBRATION_MODES['skia-linux'].preset;
+        activeCalibration = { ...preset, matchedSkia: calMode === 'skia-linux' };
+        if (state.hintingMode === 'off') {
+          hintingEnabled = false;
+        } else if (state.hintingMode === 'on') {
+          hintingEnabled = true;
+        } else if (calMode === 'macos-cg') {
+          hintingEnabled = false;
+        } else if (font.nativeReady) {
+          hintingEnabled = detectBrowserHintingEnabled(font, size, text, useSubpixelLayout, activeCalibration);
+        }
+      }
+    } else {
+      if (state.hintingMode === 'off') {
+        hintingEnabled = false;
+      } else if (state.hintingMode === 'on') {
+        hintingEnabled = true;
+      }
     }
     state.effectiveHinting = hintingEnabled;
+    state.effectiveCalibration = activeCalibration;
     updateWasmPanelTitle();
 
     const result = globalThis.renderText(
@@ -1204,7 +1401,8 @@ function renderActiveSpecimen() {
       safeLineHeight,
       state.renderProfile,
       useSubpixelLayout,
-      hintingEnabled
+      hintingEnabled,
+      activeCalibration
     );
     if (typeof result === 'string') {
       setStatus(result, true);
@@ -1244,7 +1442,19 @@ function renderActiveSpecimen() {
         } else if (result.fallbackGlyphs > 0) {
           nativeLabel = `Canvas2D · ${result.fallbackGlyphs} fallback`;
         }
-        els.nativeMeta.textContent = `${result.width}×${result.height}px · ${nativeLabel} · ${ref.elapsedMs.toFixed(2)} ms`;
+        const nativeParts = [`${result.width}×${result.height}px`, nativeLabel];
+        if (
+          typeof ref.line0WidthPx === 'number' &&
+          typeof result.line0AdvancePx === 'number' &&
+          result.line0AdvancePx > 0
+        ) {
+          const widthDelta = ref.line0WidthPx - result.line0AdvancePx;
+          if (Math.abs(widthDelta) >= 0.5) {
+            nativeParts.push(`Δw ${widthDelta >= 0 ? '+' : ''}${widthDelta.toFixed(1)}px`);
+          }
+        }
+        nativeParts.push(`${ref.elapsedMs.toFixed(2)} ms`);
+        els.nativeMeta.textContent = nativeParts.join(' · ');
 
         diffStats = computeByteBitDiff(result.pixels, refPixels, result.width, result.height);
         state.lastRender = {
@@ -1340,8 +1550,21 @@ function setRenderProfile(profile) {
   for (const btn of els.renderProfileBtns) {
     btn.setAttribute('aria-pressed', String(btn.dataset.renderProfile === normalized));
   }
+  syncCalibrationFieldVisibility();
   updateWasmPanelTitle();
   if (getSelectedFont()) {
+    renderActiveSpecimen();
+  }
+}
+
+function setCalibrationMode(mode) {
+  const normalized = normalizeCalibrationMode(mode);
+  state.calibrationMode = normalized;
+  for (const btn of els.calibrationModeBtns) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.calibrationMode === normalized));
+  }
+  updateWasmPanelTitle();
+  if (getSelectedFont() && state.renderProfile === 'canvas2d') {
     renderActiveSpecimen();
   }
 }
@@ -1421,6 +1644,9 @@ for (const btn of els.renderProfileBtns) {
 }
 for (const btn of els.hintingModeBtns) {
   btn.addEventListener('click', () => setHintingMode(btn.dataset.hintingMode));
+}
+for (const btn of els.calibrationModeBtns) {
+  btn.addEventListener('click', () => setCalibrationMode(btn.dataset.calibrationMode));
 }
 for (const btn of els.categoryPillBtns) {
   btn.addEventListener('click', () => setCategoryFilter(btn.dataset.category));
@@ -1577,6 +1803,8 @@ window.addEventListener('drop', onDropFiles);
 // Initialize WASM (use standard HTTP caching + ETag revalidation so browsers
 // reuse compiled WebAssembly modules across visits).
 updateDiffLegend();
+updateNativePanelTitle();
+syncCalibrationFieldVisibility();
 const go = new Go();
 const wasmUrl = 'freetype.wasm';
 const wasmFetch = fetch(wasmUrl);

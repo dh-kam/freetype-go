@@ -81,6 +81,7 @@ func newDefaultEngine(cfg api.Config) (Engine, error) {
 		c2d := raster.NewCanvas2DRendererWithServices(nil, hinter)
 		c2d.SetSubpixelPositioning(norm.Hinting.SubpixelPositioning)
 		c2d.SetHintingEnabled(norm.Hinting.Mode != api.HintingNone)
+		c2d.SetStemDarkening(norm.Raster.StemDarkenX, norm.Raster.StemDarkenY)
 		if norm.Raster.Gamma.Enabled {
 			lut := raster.BuildSkiaMaskGammaLUT(
 				norm.Raster.Gamma.ForegroundLuma,

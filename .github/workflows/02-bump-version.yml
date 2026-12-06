@@ -1,0 +1,149 @@
+name: "[02] Bump up version"
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit SHA on main to tag (defaults to main HEAD)"
+        required: false
+        default: ""
+        type: string
+      bump:
+        description: "SemVer bump strategy"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: 02-bump-version-main
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: Bump SemVer Tag & Trigger [03] Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout main (full history & tags)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Compute & Push Next Version Tag
+        id: version
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_BUMP: ${{ inputs.bump }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+
+          TARGET_SHA="${INPUT_SHA:-$(git rev-parse HEAD)}"
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid commit SHA: $TARGET_SHA" >&2
+            exit 1
+          fi
+          git cat-file -e "${TARGET_SHA}^{commit}"
+
+          BUMP="${INPUT_BUMP:-auto}"
+          if [[ ! "$BUMP" =~ ^(auto|patch|minor|major)$ ]]; then
+            echo "Invalid bump strategy: $BUMP" >&2
+            exit 1
+          fi
+
+          EXISTING_TAG="$(git tag --points-at "$TARGET_SHA" 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+          if [ -n "$EXISTING_TAG" ]; then
+            echo "Commit $TARGET_SHA is already tagged as $EXISTING_TAG; reusing tag."
+            NEXT_TAG="$EXISTING_TAG"
+            PREV_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -Fxv "$EXISTING_TAG" | head -n 1 || true)"
+          else
+            PREV_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+            if [ -z "$PREV_TAG" ]; then
+              MAJOR=0
+              MINOR=0
+              PATCH=0
+            else
+              VER="${PREV_TAG#v}"
+              IFS='.' read -r MAJOR MINOR PATCH <<< "$VER"
+            fi
+
+            EFFECTIVE_BUMP="$BUMP"
+            if [ "$BUMP" = "auto" ]; then
+              if [ -n "$PREV_TAG" ]; then
+                LOG_TEXT="$(git log "${PREV_TAG}..${TARGET_SHA}" --format='%s%n%b')"
+              else
+                LOG_TEXT="$(git log "${TARGET_SHA}" --format='%s%n%b')"
+              fi
+              if printf '%s\n' "$LOG_TEXT" | grep -Eq '(^BREAKING CHANGE:|^[a-z]+(\([^)]+\))?!:)'; then
+                EFFECTIVE_BUMP="major"
+              elif printf '%s\n' "$LOG_TEXT" | grep -Eq '^feat(\([^)]+\))?:'; then
+                EFFECTIVE_BUMP="minor"
+              else
+                EFFECTIVE_BUMP="patch"
+              fi
+            fi
+
+            case "$EFFECTIVE_BUMP" in
+              major)
+                if [ "$MAJOR" -ge 1 ]; then
+                  MAJOR=$((MAJOR + 1))
+                  MINOR=0
+                  PATCH=0
+                else
+                  MINOR=$((MINOR + 1))
+                  PATCH=0
+                fi
+                ;;
+              minor)
+                MINOR=$((MINOR + 1))
+                PATCH=0
+                ;;
+              patch)
+                PATCH=$((PATCH + 1))
+                ;;
+            esac
+
+            NEXT_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$NEXT_TAG" "$TARGET_SHA" -m "Release ${NEXT_TAG}"
+            git push origin "$NEXT_TAG"
+            echo "Created and pushed tag $NEXT_TAG at $TARGET_SHA (previous: ${PREV_TAG:-none}, bump: $EFFECTIVE_BUMP)"
+          fi
+
+          echo "tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Dispatch [03] Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEXT_TAG: ${{ steps.version.outputs.tag }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          TARGET_SHA: ${{ steps.version.outputs.sha }}
+        run: |
+          set -euo pipefail
+          gh workflow run 03-release.yml \
+            --repo "${{ github.repository }}" \
+            --ref main \
+            -f tag="$NEXT_TAG" \
+            -f prev_tag="$PREV_TAG" \
+            -f sha="$TARGET_SHA"
+
+          {
+            echo "## Version Bumped to \`$NEXT_TAG\`"
+            echo "- Previous tag: \`${PREV_TAG:-none}\`"
+            echo "- Target commit: \`$TARGET_SHA\`"
+            echo "- Dispatched \`[03] Release\`"
+          } >> "$GITHUB_STEP_SUMMARY"

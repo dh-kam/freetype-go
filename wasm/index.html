@@ -150,6 +150,15 @@ Sphinx of black quartz, judge my vow. 0123456789</textarea>
                   <button type="button" id="hintingOffBtn" data-hinting-mode="off" data-testid="hinting-off" aria-pressed="false" title="Disable hinting (FT_LOAD_NO_HINTING / SkFontHinting::kNone)">Off</button>
                 </div>
               </div>
+              <div class="field" id="calibrationField" hidden>
+                <label id="calibrationModeLabel">Edge Calibration</label>
+                <div class="segmented" role="group" aria-labelledby="calibrationModeLabel">
+                  <button type="button" id="calAutoBtn" data-calibration-mode="auto" data-testid="cal-auto" aria-pressed="true" title="Exact Linux Skia when matched; auto-calibrates stem darkening and gamma/contrast to macOS Safari/CoreGraphics or other browsers">Auto</button>
+                  <button type="button" id="calSkiaBtn" data-calibration-mode="skia-linux" data-testid="cal-skia" aria-pressed="false" title="Linux Chrome/Skia target (gamma=1.2, contrast=0.2, stemDarken=0)">Skia</button>
+                  <button type="button" id="calMacOSBtn" data-calibration-mode="macos-cg" data-testid="cal-macos" aria-pressed="false" title="macOS Safari/CoreGraphics approximation (unhinted, stemDarken +0.14×0.07px, gamma=0.85, contrast=0.25)">macOS</button>
+                  <button type="button" id="calLinearBtn" data-calibration-mode="linear" data-testid="cal-linear" aria-pressed="false" title="Raw linear analytic coverage without gamma LUT or stem darkening">Linear</button>
+                </div>
+              </div>
             </div>
 
             <button id="renderBtn" type="button" class="btn-primary">Render</button>
@@ -170,7 +179,7 @@ Sphinx of black quartz, judge my vow. 0123456789</textarea>
 
           <div class="panel render-panel native-panel">
             <div class="panel-header">
-              <h2 class="panel-title">Browser Native (Canvas 2D)</h2>
+              <h2 id="nativePanelTitle" class="panel-title">Browser Native (Canvas 2D)</h2>
               <span id="nativeMeta" class="panel-meta mono tabular">FontFace reference</span>
             </div>
             <div class="canvas-stage" data-surface="light">

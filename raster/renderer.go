@@ -141,6 +141,8 @@ type Canvas2DRenderer struct {
 	gammaLUT            *[256]byte
 	subpixelPositioning bool
 	hintingDisabled     bool
+	stemDarkenX         float64
+	stemDarkenY         float64
 }
 
 // NewCanvas2DRenderer constructs a Canvas2D-compatible polymorphic glyph renderer.
@@ -222,6 +224,32 @@ func (r *Canvas2DRenderer) SetSubpixelPositioning(enabled bool) {
 	r.mu.Lock()
 	r.subpixelPositioning = enabled
 	r.mu.Unlock()
+}
+
+// SetStemDarkening configures optional subpixel outline stem darkening in
+// pixels (total stroke thickening, clamped to [0, 2.0]). Pass (0, 0) to disable.
+func (r *Canvas2DRenderer) SetStemDarkening(xPx, yPx float64) {
+	if r == nil {
+		return
+	}
+	cx := clampStemDarkenPx(xPx)
+	cy := clampStemDarkenPx(yPx)
+	r.mu.Lock()
+	r.stemDarkenX = cx
+	r.stemDarkenY = cy
+	r.mu.Unlock()
+}
+
+// StemDarkening returns the configured horizontal and vertical stem darkening
+// strengths in pixels.
+func (r *Canvas2DRenderer) StemDarkening() (float64, float64) {
+	if r == nil {
+		return 0, 0
+	}
+	r.mu.RLock()
+	x, y := r.stemDarkenX, r.stemDarkenY
+	r.mu.RUnlock()
+	return x, y
 }
 
 // SetHintingEnabled enables or disables outline hinting for this renderer.
@@ -347,6 +375,20 @@ func (r *Canvas2DRenderer) RenderOutline(outline api.Outline, req api.RenderRequ
 		target = shifted
 	}
 
+	if req.Mode == api.RenderModeNormal || req.Mode == api.RenderModeLight {
+		darkenX, darkenY := r.StemDarkening()
+		if darkenX > 0 || darkenY > 0 {
+			sx26 := int32(math.Round(darkenX * 64.0))
+			sy26 := int32(math.Round(darkenY * 64.0))
+			if sx26 > 0 || sy26 > 0 {
+				if emboldened := EmboldenOutlineXY(target, ptCount, sx26, sy26); emboldened != nil {
+					target = emboldened
+					ptCount = len(emboldened.Points)
+				}
+			}
+		}
+	}
+
 	renderOutline, bitmap, _, ok := core.PrepareBitmapForOutline(target, ptCount, req.Mode)
 	if !ok {
 		return nil, nil
@@ -388,6 +430,11 @@ func (r *Canvas2DRenderer) renderFloatOutline(
 			return nil, nil
 		}
 		return bitmap, nil
+	}
+
+	darkenX, darkenY := r.StemDarkening()
+	if darkenX > 0 || darkenY > 0 {
+		fpts = emboldenFloatPoints(fpts, contours, ptCount, float32(darkenX), float32(darkenY))
 	}
 
 	dx := float32(req.SubpixelX26) * (1.0 / 64.0)

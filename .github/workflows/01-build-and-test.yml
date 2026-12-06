@@ -1,15 +1,23 @@
-name: CI
+name: "[01] Build and test"
 
 on:
   push:
+    branches: ["**"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_pipeline:
+        description: "Trigger [02] Bump up version -> [03] Release -> [04] Deploy after build succeeds"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  group: 01-build-and-test-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   go:
@@ -84,3 +92,30 @@ jobs:
         run: |
           CGO_ENABLED=1 go test -count=1 -tags freetype_conformance ./tools/conformance
           CGO_ENABLED=1 go test -count=1 -tags freetype_harness ./harness
+
+  trigger-bump:
+    name: Trigger [02] Bump up version
+    runs-on: ubuntu-latest
+    needs: [go, cgo]
+    if: >-
+      (github.event_name == 'push' &&
+       github.ref == 'refs/heads/main' &&
+       !contains(github.event.head_commit.message, '[skip release]')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_pipeline == true)
+    permissions:
+      actions: write
+      contents: read
+
+    steps:
+      - name: Dispatch [02] Bump up version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          gh workflow run 02-bump-version.yml \
+            --repo "${{ github.repository }}" \
+            --ref main \
+            -f sha="$TARGET_SHA" \
+            -f bump="auto"
+          echo "Dispatched [02] Bump up version for commit \`$TARGET_SHA\`." >> "$GITHUB_STEP_SUMMARY"

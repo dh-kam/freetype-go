@@ -16,6 +16,7 @@ const (
 
 	maxSubpixelPhases = 64
 	maxGammaExponent  = 10.0
+	maxStemDarkenPx   = 2.0
 )
 
 // HintingMode selects how glyph outlines are grid-fitted.
@@ -59,6 +60,11 @@ type RasterConfig struct {
 	OverlapRender    bool
 	LCDFilter        int
 	Gamma            GammaConfig
+	// StemDarkenX and StemDarkenY specify optional subpixel outline stem
+	// darkening (total horizontal/vertical stroke thickening in pixels, [0, 2.0])
+	// to approximate CoreGraphics/macOS font smoothing when desired.
+	StemDarkenX float64
+	StemDarkenY float64
 }
 
 // HintingConfig configures outline hinting and subpixel placement behavior.
@@ -142,6 +148,24 @@ func Canvas2DConfig() Config {
 	return cfg
 }
 
+// Canvas2DMacOSConfig returns a Canvas2D preset tuned to approximate macOS
+// Safari/CoreGraphics rendering: unhinted geometry, subpixel positioning,
+// subtle horizontal-biased stem darkening, and a darkened coverage LUT.
+func Canvas2DMacOSConfig() Config {
+	cfg := Canvas2DConfig()
+	cfg.Hinting.Mode = HintingNone
+	cfg.Hinting.SubpixelPositioning = true
+	cfg.Raster.Gamma = GammaConfig{
+		Enabled:        true,
+		Exponent:       0.85,
+		Contrast:       0.25,
+		ForegroundLuma: 0,
+	}
+	cfg.Raster.StemDarkenX = 0.14
+	cfg.Raster.StemDarkenY = 0.07
+	return cfg
+}
+
 // NewConfig constructs a Config starting from DefaultConfig and applying opts.
 func NewConfig(opts ...ConfigOption) Config {
 	return DefaultConfig().With(opts...)
@@ -204,6 +228,14 @@ func WithLCDFilter(filter int) ConfigOption {
 func WithGamma(gamma GammaConfig) ConfigOption {
 	return func(c *Config) {
 		c.Raster.Gamma = gamma
+	}
+}
+
+// WithStemDarkening configures subpixel outline stem darkening in pixels.
+func WithStemDarkening(xPx, yPx float64) ConfigOption {
+	return func(c *Config) {
+		c.Raster.StemDarkenX = xPx
+		c.Raster.StemDarkenY = yPx
 	}
 }
 
@@ -324,6 +356,12 @@ func (c Config) Validate() error {
 	if err := validateGammaConfig(c.Raster.Gamma); err != nil {
 		return err
 	}
+	if err := validateStemDarken("stem darken X", c.Raster.StemDarkenX); err != nil {
+		return err
+	}
+	if err := validateStemDarken("stem darken Y", c.Raster.StemDarkenY); err != nil {
+		return err
+	}
 
 	if !c.Hinting.Mode.IsValid() {
 		return NewError(FT_Err_Invalid_Argument, fmt.Errorf("config: invalid hinting mode %q", c.Hinting.Mode))
@@ -343,6 +381,16 @@ func (c Config) Validate() error {
 		return NewError(FT_Err_Invalid_Argument, fmt.Errorf("config: glyph cache capacity must be positive when cache is enabled"))
 	}
 
+	return nil
+}
+
+func validateStemDarken(name string, v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return NewError(FT_Err_Invalid_Argument, fmt.Errorf("config: %s must be finite", name))
+	}
+	if v < 0 || v > maxStemDarkenPx {
+		return NewError(FT_Err_Invalid_Argument, fmt.Errorf("config: %s %v out of range [0, %v]", name, v, maxStemDarkenPx))
+	}
 	return nil
 }
 

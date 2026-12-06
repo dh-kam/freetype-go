@@ -1,0 +1,183 @@
+name: "[03] Release"
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.3.0)"
+        required: true
+        type: string
+      prev_tag:
+        description: "Optional previous tag for changelog generation"
+        required: false
+        default: ""
+        type: string
+      sha:
+        description: "Optional commit SHA to pass to [04] Deploy to GitHub pages"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: 03-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build Artifacts, Publish Release & Trigger [04] Pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Validate Inputs
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PREV: ${{ inputs.prev_tag }}
+          INPUT_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag: $INPUT_TAG" >&2
+            exit 1
+          fi
+          if [ -n "$INPUT_SHA" ] && [[ ! "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid commit SHA: $INPUT_SHA" >&2
+            exit 1
+          fi
+          echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=$INPUT_PREV" >> "$GITHUB_OUTPUT"
+          echo "sha=$INPUT_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Release Tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Cross-Platform CLI & WASM Artifacts
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf _release_bin _release_stage _release_assets
+          mkdir -p _release_stage _release_assets
+
+          make release OUTPUT_DIR=_release_bin
+
+          for os in linux darwin windows; do
+            for arch in amd64 arm64; do
+              pkg_dir="_release_stage/ftgo-${TAG}-${os}-${arch}"
+              mkdir -p "$pkg_dir"
+              cp LICENSE README.md "$pkg_dir/"
+              if [ "$os" = "windows" ]; then
+                cp "_release_bin/ftgo-${os}-${arch}-release.exe" "$pkg_dir/ftgo.exe"
+                (cd _release_stage && zip -qr "../_release_assets/ftgo-${TAG}-${os}-${arch}.zip" "ftgo-${TAG}-${os}-${arch}")
+              else
+                cp "_release_bin/ftgo-${os}-${arch}-release" "$pkg_dir/ftgo"
+                chmod +x "$pkg_dir/ftgo"
+                tar -czf "_release_assets/ftgo-${TAG}-${os}-${arch}.tar.gz" -C _release_stage "ftgo-${TAG}-${os}-${arch}"
+              fi
+            done
+          done
+
+          wasm_dir="_release_stage/freetype-go-wasm-${TAG}"
+          mkdir -p "$wasm_dir"
+          cp wasm/index.html wasm/styles.css wasm/app.mjs wasm/diff_engine.mjs LICENSE README.md "$wasm_dir/"
+          cp -R wasm/fonts "$wasm_dir/fonts"
+          GOROOT="$(go env GOROOT)"
+          if [ -f "$GOROOT/lib/wasm/wasm_exec.js" ]; then
+            cp "$GOROOT/lib/wasm/wasm_exec.js" "$wasm_dir/wasm_exec.js"
+          elif [ -f "$GOROOT/misc/wasm/wasm_exec.js" ]; then
+            cp "$GOROOT/misc/wasm/wasm_exec.js" "$wasm_dir/wasm_exec.js"
+          else
+            cp wasm/wasm_exec.js "$wasm_dir/wasm_exec.js"
+          fi
+          GOOS=js GOARCH=wasm go build -trimpath -ldflags="-s -w" -o "$wasm_dir/freetype.wasm" ./wasm
+          tar -czf "_release_assets/freetype-go-wasm-${TAG}.tar.gz" -C _release_stage "freetype-go-wasm-${TAG}"
+
+          (cd _release_assets && sha256sum * > SHA256SUMS.txt)
+          ls -lh _release_assets
+
+      - name: Publish GitHub Release
+        id: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PREV_TAG: ${{ steps.meta.outputs.prev_tag }}
+          INPUT_SHA: ${{ steps.meta.outputs.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TARGET_SHA="${INPUT_SHA:-$(git rev-parse "${TAG}^{commit}")}"
+          PREV="$PREV_TAG"
+          if [ -z "$PREV" ]; then
+            PREV="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
+          fi
+
+          NOTES_FILE="_release_stage/release-notes.md"
+          {
+            echo "## What's Changed"
+            echo ""
+            if [ -n "$PREV" ]; then
+              git log "${PREV}..${TAG}" --no-merges --format='- %s (`%h`)'
+              echo ""
+              echo "**Full Changelog**: https://github.com/${REPO}/compare/${PREV}...${TAG}"
+            else
+              git log "${TAG}" -n 20 --no-merges --format='- %s (`%h`)'
+            fi
+            echo ""
+            echo "## Live WASM Demo"
+            echo "https://dh-kam.github.io/freetype-go/"
+          } > "$NOTES_FILE"
+
+          prerelease_flag=()
+          if [[ "$TAG" == *-* ]]; then
+            prerelease_flag=(--prerelease)
+          fi
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" _release_assets/* --repo "$REPO" --clobber
+            gh release edit "$TAG" --repo "$REPO" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" _release_assets/* \
+              --repo "$REPO" \
+              --verify-tag \
+              --title "$TAG" \
+              --notes-file "$NOTES_FILE" \
+              "${prerelease_flag[@]}"
+          fi
+
+          echo "sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Dispatch [04] Deploy to GitHub pages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TARGET_SHA: ${{ steps.publish.outputs.sha }}
+        run: |
+          set -euo pipefail
+          gh workflow run 04-deploy-pages.yml \
+            --repo "${{ github.repository }}" \
+            --ref main \
+            -f tag="$TAG" \
+            -f sha="$TARGET_SHA"
+
+          {
+            echo "## Released \`$TAG\`"
+            echo "- Dispatched \`[04] Deploy to GitHub pages\` for \`$TARGET_SHA\`"
+            echo ""
+            echo '```'
+            cat _release_assets/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

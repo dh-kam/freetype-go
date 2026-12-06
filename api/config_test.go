@@ -277,6 +277,22 @@ func TestConfigValidateRejectsInvalidValues(t *testing.T) {
 			name: "NaN gamma contrast",
 			cfg:  api.NewConfig(api.WithGamma(api.GammaConfig{Contrast: math.NaN()})).Normalized(),
 		},
+		{
+			name: "negative stem darken X",
+			cfg:  api.Canvas2DConfig().With(api.WithStemDarkening(-0.1, 0)).Normalized(),
+		},
+		{
+			name: "excessive stem darken Y",
+			cfg:  api.Canvas2DConfig().With(api.WithStemDarkening(0, 2.5)).Normalized(),
+		},
+		{
+			name: "NaN stem darken X",
+			cfg:  api.Canvas2DConfig().With(api.WithStemDarkening(math.NaN(), 0)).Normalized(),
+		},
+		{
+			name: "Inf stem darken Y",
+			cfg:  api.Canvas2DConfig().With(api.WithStemDarkening(0, math.Inf(1))).Normalized(),
+		},
 	}
 
 	for _, tc := range tests {
@@ -289,5 +305,24 @@ func TestConfigValidateRejectsInvalidValues(t *testing.T) {
 				t.Fatalf("ErrorToCode(%v) = %v, want FT_Err_Invalid_Argument", err, got)
 			}
 		})
+	}
+}
+
+func TestCanvas2DMacOSConfigValidAndConfigured(t *testing.T) {
+	cfg := api.Canvas2DMacOSConfig()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Canvas2DMacOSConfig().Validate() = %v", err)
+	}
+	if cfg.Profile != api.RenderProfileCanvas2D {
+		t.Fatalf("Profile = %q, want canvas2d", cfg.Profile)
+	}
+	if cfg.Hinting.Mode != api.HintingNone {
+		t.Fatalf("Hinting.Mode = %q, want none", cfg.Hinting.Mode)
+	}
+	if !cfg.Hinting.SubpixelPositioning {
+		t.Fatal("SubpixelPositioning = false, want true")
+	}
+	if cfg.Raster.StemDarkenX <= 0 || cfg.Raster.StemDarkenY <= 0 {
+		t.Fatalf("expected positive stem darkening, got (%v, %v)", cfg.Raster.StemDarkenX, cfg.Raster.StemDarkenY)
 	}
 }

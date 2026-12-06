@@ -135,5 +135,9 @@ func FuzzRasterizers(f *testing.F) {
 		skia := NewSkiaSuperScanRasterizer()
 		_ = skia.Render(outline, skiaBmp)
 		_ = skia.RenderFloat(floatPts, tags, contours, skiaBmp)
+		if flags&0x20 != 0 {
+			_ = EmboldenOutlineXY(outline, len(points), 16, 8)
+			_ = emboldenFloatPoints(floatPts, contours, len(floatPts), 0.2, 0.1)
+		}
 	})
 }

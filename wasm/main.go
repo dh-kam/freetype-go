@@ -62,6 +62,79 @@ func clampInt64ToInt32(v int64) int32 {
 	return int32(v)
 }
 
+type canvas2DCalibration struct {
+	gammaEnabled  bool
+	gammaExponent float64
+	gammaContrast float64
+	stemDarkenX   float64
+	stemDarkenY   float64
+}
+
+func defaultCanvas2DCalibration() canvas2DCalibration {
+	return canvas2DCalibration{
+		gammaEnabled:  true,
+		gammaExponent: raster.SkiaLinuxGammaExponent,
+		gammaContrast: raster.SkiaLinuxGammaContrast,
+		stemDarkenX:   0,
+		stemDarkenY:   0,
+	}
+}
+
+func parseCanvas2DCalibration(v js.Value) canvas2DCalibration {
+	cal := defaultCanvas2DCalibration()
+	if v.Type() != js.TypeObject || v.IsNull() || v.IsUndefined() {
+		return cal
+	}
+	if ge := v.Get("gammaEnabled"); ge.Type() == js.TypeBoolean {
+		cal.gammaEnabled = ge.Bool()
+	}
+	if gx := v.Get("gammaExponent"); gx.Type() == js.TypeNumber {
+		f := gx.Float()
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			if f < 0.25 {
+				f = 0.25
+			} else if f > 3.984375 {
+				f = 3.984375
+			}
+			cal.gammaExponent = f
+		}
+	}
+	if gc := v.Get("gammaContrast"); gc.Type() == js.TypeNumber {
+		f := gc.Float()
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			if f < 0 {
+				f = 0
+			} else if f > 1 {
+				f = 1
+			}
+			cal.gammaContrast = f
+		}
+	}
+	if sx := v.Get("stemDarkenX"); sx.Type() == js.TypeNumber {
+		f := sx.Float()
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			if f < 0 {
+				f = 0
+			} else if f > 1.0 {
+				f = 1.0
+			}
+			cal.stemDarkenX = f
+		}
+	}
+	if sy := v.Get("stemDarkenY"); sy.Type() == js.TypeNumber {
+		f := sy.Float()
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			if f < 0 {
+				f = 0
+			} else if f > 1.0 {
+				f = 1.0
+			}
+			cal.stemDarkenY = f
+		}
+	}
+	return cal
+}
+
 type loadedFontEntry struct {
 	face           *sfnt.Face
 	meta           fontMetadata
@@ -69,6 +142,7 @@ type loadedFontEntry struct {
 	renderProfile  api.RenderProfile
 	subpixelLayout bool
 	hintingEnabled bool
+	calibration    canvas2DCalibration
 	ascender       int16
 	descender      int16
 	lineGap        int16
@@ -320,10 +394,19 @@ func hasTable(face *sfnt.Face, tag string) bool {
 	return err == nil
 }
 
-func configForProfile(profile api.RenderProfile, subpixelLayout, hintingEnabled bool) api.Config {
+func configForProfile(profile api.RenderProfile, subpixelLayout, hintingEnabled bool, cal canvas2DCalibration) api.Config {
 	var cfg api.Config
 	if profile == api.RenderProfileCanvas2D {
-		cfg = api.Canvas2DConfig().With(api.WithSubpixelPositioning(subpixelLayout, api.DefaultSubpixelPhases))
+		cfg = api.Canvas2DConfig().With(
+			api.WithSubpixelPositioning(subpixelLayout, api.DefaultSubpixelPhases),
+			api.WithGamma(api.GammaConfig{
+				Enabled:        cal.gammaEnabled,
+				Exponent:       cal.gammaExponent,
+				Contrast:       cal.gammaContrast,
+				ForegroundLuma: 0,
+			}),
+			api.WithStemDarkening(cal.stemDarkenX, cal.stemDarkenY),
+		)
 	} else {
 		cfg = api.FreeTypeConfig()
 	}
@@ -334,7 +417,7 @@ func configForProfile(profile api.RenderProfile, subpixelLayout, hintingEnabled 
 }
 
 func newConfiguredSystem(profile api.RenderProfile) api.FreetypeSystem {
-	sys, err := freetype.DefaultFactory().NewSystem(configForProfile(profile, false, true))
+	sys, err := freetype.DefaultFactory().NewSystem(configForProfile(profile, false, true, defaultCanvas2DCalibration()))
 	if err == nil && sys != nil {
 		return sys
 	}
@@ -345,8 +428,8 @@ func newConfiguredSystem(profile api.RenderProfile) api.FreetypeSystem {
 	return fallback
 }
 
-func newConfiguredRenderer(profile api.RenderProfile, subpixelLayout, hintingEnabled bool) api.GlyphRenderer {
-	renderer, err := freetype.DefaultFactory().NewRenderer(configForProfile(profile, subpixelLayout, hintingEnabled))
+func newConfiguredRenderer(profile api.RenderProfile, subpixelLayout, hintingEnabled bool, cal canvas2DCalibration) api.GlyphRenderer {
+	renderer, err := freetype.DefaultFactory().NewRenderer(configForProfile(profile, subpixelLayout, hintingEnabled, cal))
 	if err == nil && renderer != nil {
 		return renderer
 	}
@@ -355,6 +438,13 @@ func newConfiguredRenderer(profile api.RenderProfile, subpixelLayout, hintingEna
 	case *raster.Canvas2DRenderer:
 		typed.SetSubpixelPositioning(subpixelLayout)
 		typed.SetHintingEnabled(hintingEnabled)
+		typed.SetStemDarkening(cal.stemDarkenX, cal.stemDarkenY)
+		if cal.gammaEnabled {
+			lut := raster.BuildSkiaMaskGammaLUT(0, cal.gammaExponent, cal.gammaContrast)
+			typed.SetGammaLUT(&lut)
+		} else {
+			typed.SetGammaLUT(nil)
+		}
 	case *raster.FreeTypeRenderer:
 		typed.SetHintingEnabled(hintingEnabled)
 	}
@@ -710,6 +800,10 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 			}
 		}
 	}
+	calibration := defaultCanvas2DCalibration()
+	if profile == api.RenderProfileCanvas2D && len(args) >= 9 {
+		calibration = parseCanvas2DCalibration(args[8])
+	}
 
 	// Normalize line endings and tabs.
 	normalized := strings.ReplaceAll(rawText, "\r\n", "\n")
@@ -748,19 +842,21 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 
 	configureEntry := func(e *loadedFontEntry) (api.GlyphRenderer, error) {
 		f := e.face
-		if e.renderProfile != profile || e.subpixelLayout != subpixelLayout || e.hintingEnabled != hintingEnabled || f.GlyphRenderer() == nil {
-			f.SetGlyphRenderer(newConfiguredRenderer(profile, subpixelLayout, hintingEnabled))
+		if e.renderProfile != profile || e.subpixelLayout != subpixelLayout || e.hintingEnabled != hintingEnabled || e.calibration != calibration || f.GlyphRenderer() == nil {
+			f.SetGlyphRenderer(newConfiguredRenderer(profile, subpixelLayout, hintingEnabled, calibration))
 			e.renderProfile = profile
 			e.subpixelLayout = subpixelLayout
 			e.hintingEnabled = hintingEnabled
+			e.calibration = calibration
 		}
 		r := f.GlyphRenderer()
 		if r == nil {
-			r = newConfiguredRenderer(profile, subpixelLayout, hintingEnabled)
+			r = newConfiguredRenderer(profile, subpixelLayout, hintingEnabled, calibration)
 			f.SetGlyphRenderer(r)
 			e.renderProfile = profile
 			e.subpixelLayout = subpixelLayout
 			e.hintingEnabled = hintingEnabled
+			e.calibration = calibration
 		}
 		if e.pixelSize != size {
 			if err := f.SetPixelSizes(size, size); err != nil {
@@ -986,6 +1082,8 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 	maxX := 0
 	maxY := ascenderPx - descenderPx
 	hasInk := false
+	line0AdvancePx := 0.0
+	haveLine0Advance := false
 
 	scaleBase1616 := func(v int32, xScale266 int32) int64 {
 		prod := int64(v) * int64(xScale266)
@@ -1186,6 +1284,14 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		}
 
 		penEndPx := int(clampInt64ToInt32((penX266 + 32) >> 6))
+		if !haveLine0Advance && lineIdx == 0 {
+			if useSubpixelAdvances {
+				line0AdvancePx = float64(penXPx)
+			} else {
+				line0AdvancePx = float64(penX266) / 64.0
+			}
+			haveLine0Advance = true
+		}
 		if penEndPx > maxX {
 			maxX = penEndPx
 		}
@@ -1298,6 +1404,7 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		"renderMs":       math.Round(elapsedMs*100) / 100,
 		"renderProfile":  string(renderer.Profile()),
 		"hintingEnabled": hintingEnabled,
+		"line0AdvancePx": math.Round(line0AdvancePx*100) / 100,
 		"lines":          jsLines,
 		"lineDirections": jsLineDirs,
 		"originX":        offsetX,

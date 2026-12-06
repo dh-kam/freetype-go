@@ -103,6 +103,314 @@ export function normalizeHintingMode(mode) {
   return 'auto';
 }
 
+export const CANVAS2D_CALIBRATION_MODES = {
+  auto: {
+    id: 'auto',
+    label: 'Auto',
+    description:
+      'Uses exact Linux Skia when matched; otherwise probes the live browser to fit stem darkening and gamma/contrast (e.g. macOS Safari CoreGraphics)',
+    preset: null,
+  },
+  'skia-linux': {
+    id: 'skia-linux',
+    label: 'Skia',
+    description: 'Linux Chromium/Skia target (gamma=1.2, contrast=0.2, stemDarken=0)',
+    preset: {
+      gammaEnabled: true,
+      gammaExponent: 1.2,
+      gammaContrast: 0.2,
+      stemDarkenX: 0,
+      stemDarkenY: 0,
+    },
+  },
+  'macos-cg': {
+    id: 'macos-cg',
+    label: 'macOS',
+    description: 'macOS Safari/CoreGraphics approximation (unhinted, stemDarken +0.14×0.07px, gamma=0.85, contrast=0.25)',
+    preset: {
+      gammaEnabled: true,
+      gammaExponent: 0.85,
+      gammaContrast: 0.25,
+      stemDarkenX: 0.14,
+      stemDarkenY: 0.07,
+    },
+  },
+  linear: {
+    id: 'linear',
+    label: 'Linear',
+    description: 'Raw linear analytic coverage without gamma LUT or stem darkening',
+    preset: {
+      gammaEnabled: false,
+      gammaExponent: 1.0,
+      gammaContrast: 0.0,
+      stemDarkenX: 0,
+      stemDarkenY: 0,
+    },
+  },
+};
+
+export const STEM_DARKEN_CANDIDATES = [
+  { x: 0.0, y: 0.0 },
+  { x: 0.08, y: 0.04 },
+  { x: 0.14, y: 0.07 },
+  { x: 0.2, y: 0.1 },
+  { x: 0.28, y: 0.14 },
+  { x: 0.12, y: 0.12 },
+  { x: 0.2, y: 0.2 },
+  { x: 0.28, y: 0.24 },
+];
+
+export function normalizeCalibrationMode(mode) {
+  if (typeof mode === 'string') {
+    const lower = mode.trim().toLowerCase();
+    if (lower === 'skia' || lower === 'skia-linux' || lower === 'linux') {
+      return 'skia-linux';
+    }
+    if (lower === 'macos' || lower === 'macos-cg' || lower === 'safari' || lower === 'coregraphics' || lower === 'cg') {
+      return 'macos-cg';
+    }
+    if (lower === 'linear' || lower === 'raw' || lower === 'off' || lower === 'none') {
+      return 'linear';
+    }
+  }
+  return 'auto';
+}
+
+export function quantizeSkiaGammaExponent(gamma) {
+  if (!Number.isFinite(gamma) || gamma <= 0) return 1.0;
+  const clamped = Math.min(3.984375, gamma);
+  return Math.floor(clamped * 64) / 64;
+}
+
+export function quantizeSkiaGammaContrast(contrast) {
+  if (!Number.isFinite(contrast) || contrast <= 0) return 0;
+  const clamped = Math.min(1, contrast);
+  return Math.round(clamped * 255) / 255;
+}
+
+/**
+ * Exact JS mirror of Go's raster.BuildSkiaMaskGammaLUT for fast browser-side
+ * gamma/contrast calibration fitting without extra WASM round-trips.
+ *
+ * @param {number} lum
+ * @param {number} gamma
+ * @param {number} contrast
+ * @returns {Uint8Array}
+ */
+export function buildSkiaMaskGammaLUT(lum, gamma, contrast) {
+  const table = new Uint8Array(256);
+  const g = quantizeSkiaGammaExponent(gamma);
+  const c = quantizeSkiaGammaContrast(contrast);
+
+  const bucket = (lum & 0xff) >> 5;
+  const srcI = (bucket << 5) | (bucket << 2) | (bucket >> 1);
+  const src = srcI / 255;
+  const dst = 1 - src;
+
+  const linSrc = Math.pow(src, g);
+  const linDst = Math.pow(dst, g);
+  const adjustedContrast = c * linDst;
+  const invG = 1 / g;
+
+  table[0] = 0;
+  table[255] = 255;
+  for (let i = 1; i < 255; i++) {
+    const rawSrca = i / 255;
+    const srca = rawSrca + (1 - rawSrca) * adjustedContrast * rawSrca;
+    const dsta = 1 - srca;
+    let linOut = linSrc * srca + dsta * linDst;
+    if (linOut < 0) linOut = 0;
+    else if (linOut > 1) linOut = 1;
+    const out = Math.pow(linOut, invG);
+    const res = src === dst ? srca : (out - dst) / (src - dst);
+    let v = Math.round(res * 255);
+    if (v < 0) v = 0;
+    else if (v > 255) v = 255;
+    table[i] = v;
+  }
+  return table;
+}
+
+/**
+ * Fits a smooth monotonic SkMaskGamma (gammaExponent, gammaContrast) curve from
+ * raw linear WASM coverage pixels to browser reference alpha pixels in O(pixels + 256*candidates).
+ *
+ * @param {Uint8Array} rawAlpha
+ * @param {Uint8Array} refAlpha
+ * @param {number} width
+ * @param {number} height
+ */
+export function fitGammaContrastLUT(rawAlpha, refAlpha, width, height) {
+  const totalBytes = Math.min(rawAlpha.length, refAlpha.length, Math.max(0, width * height));
+  const counts = new Float64Array(256);
+  const sumB = new Float64Array(256);
+  const sumB2 = new Float64Array(256);
+
+  let inkUnionBytes = 0;
+  for (let i = 0; i < totalBytes; i++) {
+    const w = rawAlpha[i];
+    const b = refAlpha[i];
+    if (w > 0 || b > 0) {
+      inkUnionBytes++;
+      counts[w] += 1;
+      sumB[w] += b;
+      sumB2[w] += b * b;
+    }
+  }
+
+  if (inkUnionBytes === 0) {
+    return {
+      gammaEnabled: false,
+      gammaExponent: 1.0,
+      gammaContrast: 0.0,
+      inkRMSE: 0,
+      inkSSE: 0,
+      inkUnionBytes: 0,
+    };
+  }
+
+  const scoreLUT = (lut) => {
+    let sse = sumB2[0]; // w=0 always maps to lut[0]=0
+    for (let w = 1; w < 256; w++) {
+      const cnt = counts[w];
+      if (cnt === 0) continue;
+      const y = lut[w];
+      sse += cnt * y * y - 2 * y * sumB[w] + sumB2[w];
+    }
+    return sse < 0 ? 0 : sse;
+  };
+
+  // Start with raw linear identity baseline.
+  const identityLUT = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) identityLUT[i] = i;
+
+  let best = {
+    gammaEnabled: false,
+    gammaExponent: 1.0,
+    gammaContrast: 0.0,
+    inkSSE: scoreLUT(identityLUT),
+  };
+
+  const tryCandidate = (gamma, contrast) => {
+    const qg = quantizeSkiaGammaExponent(gamma);
+    const qc = quantizeSkiaGammaContrast(contrast);
+    const lut = buildSkiaMaskGammaLUT(0, qg, qc);
+    const sse = scoreLUT(lut);
+    if (sse + 1e-6 < best.inkSSE) {
+      best = {
+        gammaEnabled: true,
+        gammaExponent: qg,
+        gammaContrast: qc,
+        inkSSE: sse,
+      };
+    }
+  };
+
+  // Explicit Skia/Linux default check
+  tryCandidate(1.2, 0.2);
+
+  // Coarse grid covering strong darkening (gamma < 1) through strong lightening (gamma > 1)
+  const coarseContrasts = [0.0, 0.1, 0.2, 0.35, 0.5, 0.7, 0.9];
+  for (let gi = 0; gi <= 18; gi++) {
+    const g = 0.45 + gi * 0.1;
+    for (const c of coarseContrasts) {
+      tryCandidate(g, c);
+    }
+  }
+
+  // Fine local refinement on Skia's exact 1/64 gamma grid around coarse winner
+  const baseG = best.gammaExponent;
+  const baseC = best.gammaContrast;
+  for (let dg = -6; dg <= 6; dg++) {
+    const g = baseG + dg / 64;
+    if (g < 0.375 || g > 2.5) continue;
+    for (let dc = -5; dc <= 5; dc++) {
+      const c = baseC + dc * 0.02;
+      if (c < 0 || c > 1) continue;
+      tryCandidate(g, c);
+    }
+  }
+
+  return {
+    gammaEnabled: best.gammaEnabled,
+    gammaExponent: best.gammaExponent,
+    gammaContrast: best.gammaContrast,
+    inkSSE: best.inkSSE,
+    inkRMSE: Math.sqrt(best.inkSSE / inkUnionBytes),
+    inkUnionBytes,
+  };
+}
+
+/**
+ * Identifies the host browser's native Canvas2D text rasterizer stack for
+ * diagnostic labels in the comparison studio UI.
+ *
+ * @param {string} userAgent
+ */
+export function detectBrowserEngineInfo(userAgent) {
+  const ua = typeof userAgent === 'string' ? userAgent : '';
+  const isIOS = /iPhone|iPad|iPod/i.test(ua);
+  const isMacOS = !isIOS && /Macintosh|Mac OS X/i.test(ua);
+  const isWindows = /Windows NT/i.test(ua);
+  const isLinux = !isMacOS && !isWindows && !isIOS && /Linux|X11|CrOS/i.test(ua);
+
+  const isFirefox = /Firefox\//i.test(ua);
+  const isEdge = /Edg\//i.test(ua);
+  const isChromium = /Chrome\/|Chromium\/|HeadlessChrome\//i.test(ua) || isEdge;
+  const isSafari = /Safari\//i.test(ua) && !isChromium && !isFirefox && !/CriOS\/|FxiOS\//i.test(ua);
+
+  if (isIOS) {
+    return { browser: isSafari ? 'Safari' : 'WebKit', rasterizer: 'CoreGraphics', platform: 'iOS', isCoreGraphics: true, isSkiaLinux: false };
+  }
+  if (isMacOS) {
+    const browser = isSafari ? 'Safari' : isEdge ? 'Edge' : isChromium ? 'Chrome' : isFirefox ? 'Firefox' : 'macOS';
+    return { browser, rasterizer: 'CoreGraphics', platform: 'macOS', isCoreGraphics: true, isSkiaLinux: false };
+  }
+  if (isWindows) {
+    const browser = isEdge ? 'Edge' : isChromium ? 'Chrome' : isFirefox ? 'Firefox' : 'Windows';
+    return { browser, rasterizer: 'DirectWrite', platform: 'Windows', isCoreGraphics: false, isSkiaLinux: false };
+  }
+  if (isLinux) {
+    const browser = isEdge ? 'Edge' : isChromium ? 'Chrome' : isFirefox ? 'Firefox' : 'Linux';
+    const rasterizer = isChromium ? 'Skia/FreeType' : 'FreeType';
+    return { browser, rasterizer, platform: 'Linux', isCoreGraphics: false, isSkiaLinux: isChromium };
+  }
+  return { browser: 'Browser', rasterizer: 'Native', platform: 'Unknown', isCoreGraphics: false, isSkiaLinux: false };
+}
+
+/**
+ * Formats a concise human-readable calibration summary badge for the WASM panel title.
+ *
+ * @param {string} mode
+ * @param {{ gammaEnabled: boolean, gammaExponent: number, gammaContrast: number, stemDarkenX: number, stemDarkenY: number, matchedSkia?: boolean } | null} active
+ */
+export function formatCalibrationBadge(mode, active) {
+  const norm = normalizeCalibrationMode(mode);
+  if (!active) {
+    return (CANVAS2D_CALIBRATION_MODES[norm] && CANVAS2D_CALIBRATION_MODES[norm].label) || 'Auto';
+  }
+  if (norm === 'skia-linux' || (norm === 'auto' && active.matchedSkia)) {
+    return norm === 'auto' ? 'Auto · Skia' : 'Skia';
+  }
+  if (norm === 'linear' && !active.gammaEnabled && active.stemDarkenX === 0 && active.stemDarkenY === 0) {
+    return 'Linear';
+  }
+  const parts = [];
+  if (active.stemDarkenX > 0 || active.stemDarkenY > 0) {
+    parts.push(`stem +${active.stemDarkenX.toFixed(2)}px`);
+  }
+  if (active.gammaEnabled) {
+    parts.push(`γ=${active.gammaExponent.toFixed(2)}`);
+    if (active.gammaContrast > 0) {
+      parts.push(`c=${active.gammaContrast.toFixed(2)}`);
+    }
+  } else {
+    parts.push('linear');
+  }
+  const prefix = norm === 'auto' ? 'Auto' : norm === 'macos-cg' ? 'macOS' : 'Cal';
+  return `${prefix} (${parts.join(', ')})`;
+}
+
 /**
  * Selects a short 1-3 character probe string for detecting whether the browser's
  * native Canvas2D engine applies vertical hinting on the active font.

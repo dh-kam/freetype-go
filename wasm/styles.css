@@ -713,6 +713,10 @@ html, body {
   gap: 4px;
 }
 
+.field[hidden] {
+  display: none;
+}
+
 .field label {
   font-size: 11.5px;
   font-weight: 500;

@@ -762,3 +762,25 @@ func TestSDKLoadFaceFromFileRejectsDirectory(t *testing.T) {
 		t.Fatal("expected LoadFaceFromFile to reject directory path")
 	}
 }
+
+func TestSDKCanvas2DMacOSPresetWiresStemDarkeningAndUnhintedMode(t *testing.T) {
+	eng, err := freetype.New(api.Canvas2DMacOSConfig())
+	if err != nil {
+		t.Fatalf("New(Canvas2DMacOSConfig) failed: %v", err)
+	}
+	c2d, ok := eng.Renderer().(*raster.Canvas2DRenderer)
+	if !ok {
+		t.Fatalf("Renderer() = %T, want *raster.Canvas2DRenderer", eng.Renderer())
+	}
+	if c2d.HintingEnabled() {
+		t.Fatal("expected Canvas2DMacOSConfig renderer to disable hinting")
+	}
+	sx, sy := c2d.StemDarkening()
+	if sx <= 0 || sy <= 0 {
+		t.Fatalf("expected positive stem darkening wired on renderer, got (%v, %v)", sx, sy)
+	}
+	lut := c2d.GammaLUT()
+	if lut == nil || lut[128] <= 128 {
+		t.Fatalf("expected darkening gamma LUT for macOS preset, got lut[128]=%v", lut)
+	}
+}
