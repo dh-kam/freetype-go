@@ -752,3 +752,13 @@ func TestSDKCanvas2DConcurrentGammaAndSubpixelMutation(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSDKLoadFaceFromFileRejectsDirectory(t *testing.T) {
+	eng, err := freetype.NewFreeType()
+	if err != nil {
+		t.Fatalf("NewFreeType() failed: %v", err)
+	}
+	if _, err := eng.LoadFaceFromFile(t.TempDir()); err == nil {
+		t.Fatal("expected LoadFaceFromFile to reject directory path")
+	}
+}

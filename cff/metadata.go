@@ -12,7 +12,23 @@ import (
 
 const cffISOAdobeCharsetCount = 229
 
+func (c *CFF) initStringPool() {
+	if c == nil || len(c.StringIndex.Data) == 0 {
+		if c != nil {
+			c.stringPool = ""
+			c.stringPoolPtr = nil
+		}
+		return
+	}
+	if c.stringPoolPtr == &c.StringIndex.Data[0] && len(c.stringPool) == len(c.StringIndex.Data) {
+		return
+	}
+	c.stringPool = string(c.StringIndex.Data)
+	c.stringPoolPtr = &c.StringIndex.Data[0]
+}
+
 func (c *CFF) parseCFF1Metadata(stream api.Stream, tableOffset int64, topDict map[int][]float64) error {
+	c.initStringPool()
 	c.UnitsPerEm = 1000
 	if bbox, ok, err := parseCFFFontBBox(topDict); err != nil {
 		return err
@@ -129,6 +145,18 @@ func (c *CFF) parseCFFCustomCharset(stream api.Stream, offset int64, glyphCount 
 	charset[0] = ".notdef"
 	gid := 1
 	p := offset + 1
+	sidCache := make(map[int]string)
+	lookupName := func(id int) (string, error) {
+		if cached, ok := sidCache[id]; ok {
+			return cached, nil
+		}
+		name, err := c.charsetName(id, isCID)
+		if err != nil {
+			return "", err
+		}
+		sidCache[id] = name
+		return name, nil
+	}
 
 	switch format {
 	case 0:
@@ -138,7 +166,7 @@ func (c *CFF) parseCFFCustomCharset(stream api.Stream, offset int64, glyphCount 
 		}
 		for gid < glyphCount {
 			sid := int(binary.BigEndian.Uint16(data[(gid-1)*2 : gid*2]))
-			name, err := c.charsetName(sid, isCID)
+			name, err := lookupName(sid)
 			if err != nil {
 				return nil, err
 			}
@@ -162,7 +190,7 @@ func (c *CFF) parseCFFCustomCharset(stream api.Stream, offset int64, glyphCount 
 				nLeft = int(binary.BigEndian.Uint16(data[2:4]))
 			}
 			for i := 0; i <= nLeft && gid < glyphCount; i++ {
-				name, err := c.charsetName(firstSID+i, isCID)
+				name, err := lookupName(firstSID + i)
 				if err != nil {
 					return nil, err
 				}
@@ -348,11 +376,27 @@ func (c *CFF) stringForSID(sid int) (string, error) {
 	if c == nil {
 		return "", fmt.Errorf("CFF SID %d missing String INDEX", sid)
 	}
-	data, err := c.StringIndex.Get(sid - len(cffStandardStrings))
-	if err != nil {
-		return "", fmt.Errorf("CFF SID %d out of range: %w", sid, err)
+	idx := sid - len(cffStandardStrings)
+	if idx < 0 || idx >= int(c.StringIndex.Count) || idx+1 >= len(c.StringIndex.Offsets) {
+		return "", fmt.Errorf("CFF SID %d out of range: index out of range", sid)
 	}
-	return string(data), nil
+	off0 := c.StringIndex.Offsets[idx]
+	off1 := c.StringIndex.Offsets[idx+1]
+	if off0 == 0 || off1 == 0 {
+		return "", fmt.Errorf("CFF SID %d out of range: invalid offset in index", sid)
+	}
+	start := off0 - 1
+	end := off1 - 1
+	if start > end || end > uint32(len(c.StringIndex.Data)) {
+		return "", fmt.Errorf("CFF SID %d out of range: invalid offset in index", sid)
+	}
+	if start == end {
+		return "", nil
+	}
+	if len(c.StringIndex.Data) > 0 && c.stringPoolPtr == &c.StringIndex.Data[0] && len(c.stringPool) == len(c.StringIndex.Data) {
+		return c.stringPool[start:end], nil
+	}
+	return string(c.StringIndex.Data[start:end]), nil
 }
 
 // GetUnitsPerEm reports the design grid used by standalone CFF Type1C data.

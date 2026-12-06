@@ -502,75 +502,75 @@ func sfntDirectoryOffset(stream api.Stream, faceIndex int) (int64, error) {
 
 // Face implements api.Face for SFNT fonts.
 type Face struct {
-	mu              sync.Mutex
-	stream          api.Stream
-	directoryOffset int64
-	tables          map[uint32]Table
-	head            HeadTable
-	maxp            MaxpTable
-	hhea            HheaTable
-	baseHhea        HheaTable
-	hasBaseHhea     bool
-	hmtx            HmtxTable
-	os2             OS2Table
-	baseOS2         OS2Table
-	hasBaseOS2      bool
-	post            PostTable
-	basePost        PostTable
-	hasBasePost     bool
-	vhea            VheaTable
-	baseVhea        VheaTable
-	hasBaseVhea     bool
-	vmtx            VmtxTable
-	vorg            VORGTable
-	hasVORG         bool
-	gasp            GaspTable
-	hdmx            HdmxTable
-	vdmx            VDMXTable
-	ltsh            LTSHTable
-	stat            STATTable
-	colr            *color.COLR
-	cpal            *color.CPAL
-	cmap            CMap
-	gdef            *layout.GDEF
-	gsub            *layout.GSUB
-	gpos            *layout.GPOS
-	kern            *KernTable
-	fpgm            []byte
-	prep            []byte
-	cvt             []int32
-	scaledCVT       []int32
-	funcs           map[int32][]byte
-	instrs          map[int32][]byte
-	prepGS          truetype.GraphicsState
-	prepStorage     []int32
-	prepTwilight    truetype.Zone
-	prepRenderMode  api.RenderMode
-	prepReady       bool
-	hasPrepGS       bool
-	fpgmErr         error
-	prepErr         error
-	sys             api.FreetypeSystem
-	glyphRenderer   api.GlyphRenderer
-	cff             *cff.CFF
-	glyphSlot       *GlyphSlot
-	xPPEM           int
-	yPPEM           int
-	xScale          int32
-	yScale          int32
-	xScale266       int32
-	yScale266       int32
-	pointSize       int32
-	varEngine       *ftvar.VariationEngine
-	sbix            *SbixTable
-	cblc            *CBLCTable
-	cbdt            *CBDTTable
-	loadedMetrics   map[int]glyphMetrics26Dot6
-	latinBluesReady bool
-	latinBlues      []latinBlueZoneFU
-	latinStdHWFU    int32
-	latinMaxHWFU    int32
-	latinHasMaxHW   bool
+	mu                sync.Mutex
+	stream            api.Stream
+	directoryOffset   int64
+	tables            map[uint32]Table
+	head              HeadTable
+	maxp              MaxpTable
+	hhea              HheaTable
+	baseHhea          HheaTable
+	hasBaseHhea       bool
+	hmtx              HmtxTable
+	os2               OS2Table
+	baseOS2           OS2Table
+	hasBaseOS2        bool
+	post              PostTable
+	basePost          PostTable
+	hasBasePost       bool
+	vhea              VheaTable
+	baseVhea          VheaTable
+	hasBaseVhea       bool
+	vmtx              VmtxTable
+	vorg              VORGTable
+	hasVORG           bool
+	gasp              GaspTable
+	hdmx              HdmxTable
+	vdmx              VDMXTable
+	ltsh              LTSHTable
+	stat              STATTable
+	colr              *color.COLR
+	cpal              *color.CPAL
+	cmap              CMap
+	gdef              *layout.GDEF
+	gsub              *layout.GSUB
+	gpos              *layout.GPOS
+	kern              *KernTable
+	fpgm              []byte
+	prep              []byte
+	cvt               []int32
+	scaledCVT         []int32
+	funcs             map[int32][]byte
+	instrs            map[int32][]byte
+	prepGS            truetype.GraphicsState
+	prepStorage       []int32
+	prepTwilight      truetype.Zone
+	prepRenderMode    api.RenderMode
+	prepReady         bool
+	hasPrepGS         bool
+	fpgmErr           error
+	prepErr           error
+	sys               api.FreetypeSystem
+	glyphRenderer     api.GlyphRenderer
+	cff               *cff.CFF
+	glyphSlot         *GlyphSlot
+	xPPEM             int
+	yPPEM             int
+	xScale            int32
+	yScale            int32
+	xScale266         int32
+	yScale266         int32
+	pointSize         int32
+	varEngine         *ftvar.VariationEngine
+	sbix              *SbixTable
+	cblc              *CBLCTable
+	cbdt              *CBDTTable
+	loadedMetrics     map[int]glyphMetrics26Dot6
+	latinBluesReady   bool
+	latinBlues        []latinBlueZoneFU
+	latinStdHWFU      int32
+	latinMaxHWFU      int32
+	latinHasMaxHW     bool
 	arabicBluesDone   bool
 	arabicBlues       []latinBlueZoneFU
 	arabicStdHWFU     int32
@@ -587,12 +587,12 @@ type Face struct {
 	hebrewBlues       []latinBlueZoneFU
 	hebrewStdHWFU     int32
 	hebrewMaxHWFU     int32
-	afStylesReady   bool
-	afGlyphStyles   []uint8
-	locaBuf         [8]byte
-	hdrBuf          [10]byte
-	simpleBuf       []byte
-	flagBuf         []byte
+	afStylesReady     bool
+	afGlyphStyles     []uint8
+	locaBuf           [8]byte
+	hdrBuf            [10]byte
+	simpleBuf         []byte
+	flagBuf           []byte
 	glyphCacheState
 }
 
@@ -901,6 +901,7 @@ func (f *Face) runPrepForLoadFlags(loadFlags int) error {
 	vm.IP = 0
 	vm.Functions = f.funcs
 	vm.Instructions = f.instrs
+	vm.DisallowFunctionDefs = true
 	copyIntoVMcvt(vm, f.scaledCVT)
 	if err := vm.Run(); err != nil {
 		f.prepErr = err
@@ -1175,6 +1176,7 @@ func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadF
 
 	vm.Functions = f.funcs
 	vm.Instructions = f.instrs
+	vm.DisallowFunctionDefs = true
 	copyIntoVMcvt(vm, f.scaledCVT)
 	if len(f.prepStorage) > 0 {
 		copy(vm.Storage, f.prepStorage)
@@ -1397,7 +1399,7 @@ func (f *Face) SetPixelSizes(width, height int) error {
 	if width <= 0 || height <= 0 {
 		return errors.New("pixel size must be positive")
 	}
-	if width > 1<<25 || height > 1<<25 {
+	if width >= 1<<25 || height >= 1<<25 {
 		return errors.New("pixel size too large")
 	}
 
@@ -2000,8 +2002,8 @@ func (f *Face) cffHintParamsLocked(glyphIndex int, glyphHints cff.GlyphHints, ap
 }
 
 func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpixelY26 int32) (api.GlyphSlot, error) {
-	renderer := f.activeGlyphRendererLocked()
-	cacheKey, useCache := f.glyphCacheKeyLocked(glyphIndex, loadFlags, subpixelX26, subpixelY26, renderer)
+	renderer, decoder := f.snapshotSystemServicesLocked()
+	cacheKey, useCache := f.glyphCacheKeySyncedLocked(glyphIndex, loadFlags, subpixelX26, subpixelY26, renderer, true)
 	if useCache {
 		if slot, ok := f.lookupCachedGlyphLocked(cacheKey, glyphIndex, loadFlags); ok {
 			return slot, nil
@@ -2026,13 +2028,10 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 	}
 
 	var decodedImage *api.Image
-	if imagePayload != nil && f.sys != nil {
-		decoder := f.sys.GetImageDecoder()
-		if decoder != nil {
-			img, err := decoder.Decode(imagePayload)
-			if err == nil {
-				decodedImage = img
-			}
+	if imagePayload != nil && decoder != nil {
+		img, err := decoder.Decode(imagePayload)
+		if err == nil && isSafeDecodedImage(img) {
+			decodedImage = img
 		}
 	}
 
@@ -2902,7 +2901,7 @@ func (f *Face) glyphExtremumFUnits(ch rune, isTop, isLong, isNeutral bool) (yFU 
 							curLast = bestContourFirst
 						}
 						d2 := absInt32(pts[curLast].Y - pts[first].Y)
-						if d2 > 5 && absInt32(pts[next].X-pts[first].X) <= 20*dist {
+						if d2 > 5 && absInt32(pts[curLast].X-pts[first].X) <= 20*d2 {
 							if curLast > bestContourFirst {
 								curLast--
 							} else {
@@ -4024,7 +4023,11 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 	var componentHasHints bool
 	if f.varEngine != nil {
 		var err error
-		componentTotal, err = countCompositeGlyphComponentsBytes(data, currOffset)
+		maxRemaining := maxCompositeGlyphComponents - ctx.componentCount
+		if maxRemaining < 0 {
+			maxRemaining = 0
+		}
+		componentTotal, err = countCompositeGlyphComponentsBytes(data, currOffset, maxRemaining)
 		if err != nil {
 			return glyphLoadResult{}, err
 		}
@@ -4298,7 +4301,24 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 	return result, nil
 }
 
-func countCompositeGlyphComponentsBytes(data []byte, offset int) (int, error) {
+func isSafeDecodedImage(img *api.Image) bool {
+	if img == nil {
+		return false
+	}
+	const (
+		maxDecodedImageDim   = 8192
+		maxDecodedImageBytes = 64 << 20
+	)
+	if img.Width < 0 || img.Height < 0 || img.Width > maxDecodedImageDim || img.Height > maxDecodedImageDim {
+		return false
+	}
+	if len(img.Pixels) > maxDecodedImageBytes {
+		return false
+	}
+	return true
+}
+
+func countCompositeGlyphComponentsBytes(data []byte, offset int, maxCount int) (int, error) {
 	count := 0
 	currOffset := offset
 	for {
@@ -4324,6 +4344,9 @@ func countCompositeGlyphComponentsBytes(data []byte, offset int) (int, error) {
 		}
 
 		count++
+		if maxCount >= 0 && count > maxCount {
+			return 0, fmt.Errorf("composite glyph component limit exceeded")
+		}
 		if flags&MORE_COMPONENTS == 0 {
 			return count, nil
 		}

@@ -49,8 +49,10 @@ const (
 	CompositeHSLLuminosity uint8 = 27
 
 	defaultMaxCanvasDimension    = 4096
-	defaultMaxActiveSurfaceBytes = int64(64 << 20) // 64 MiB cumulative temporary surface & mask budget
-	bytesPerPremulPixel          = 16              // 4 * float32
+	defaultMaxActiveSurfaceBytes = int64(64 << 20) // 64 MiB cumulative surface, mask & output budget
+	defaultMaxGlyphPixelOps      = int64(64_000_000)
+	bytesPerPremulPixel          = 16 // 4 * float32
+	bytesPerOutputPixel          = 4  // 4 * uint8 RGBA
 	maxSafeRasterCoordPx         = 16384.0
 )
 
@@ -67,8 +69,10 @@ var (
 	ErrPaintDepthExceeded = errors.New("COLR paint graph depth limit exceeded")
 	// ErrPaintNodeLimitExceeded is returned when COLR v1 rendering visits too many paint nodes.
 	ErrPaintNodeLimitExceeded = errors.New("COLR paint graph node limit exceeded")
-	// ErrSurfaceMemoryBudgetExceeded is returned when active temporary surfaces/masks exceed the memory budget.
+	// ErrSurfaceMemoryBudgetExceeded is returned when active surfaces/masks/output exceed the memory budget.
 	ErrSurfaceMemoryBudgetExceeded = errors.New("COLR surface memory budget exceeded")
+	// ErrPixelBudgetExceeded is returned when per-glyph cumulative pixel operations exceed the budget.
+	ErrPixelBudgetExceeded = errors.New("COLR render pixel operation budget exceeded")
 )
 
 // Rect describes an integer pixel bounding box in Y-up glyph pixel space.
@@ -86,7 +90,11 @@ func (r Rect) Width() int {
 	if r.MaxX <= r.MinX {
 		return 0
 	}
-	return r.MaxX - r.MinX
+	diff := uint64(r.MaxX) - uint64(r.MinX)
+	if diff > uint64(math.MaxInt) {
+		return math.MaxInt
+	}
+	return int(diff)
 }
 
 // Height returns the vertical pixel span of r, or 0 if empty.
@@ -94,7 +102,11 @@ func (r Rect) Height() int {
 	if r.MaxY <= r.MinY {
 		return 0
 	}
-	return r.MaxY - r.MinY
+	diff := uint64(r.MaxY) - uint64(r.MinY)
+	if diff > uint64(math.MaxInt) {
+		return math.MaxInt
+	}
+	return int(diff)
 }
 
 // Empty reports whether r has zero or negative area.
@@ -181,8 +193,8 @@ type RenderOptions struct {
 	// adversarial clip boxes or extreme transforms. Defaults to 4096 when <= 0.
 	MaxCanvasDimension int
 
-	// MaxSurfaceMemoryBytes caps cumulative live bytes allocated for temporary
-	// COLR v1 composite/layer surfaces and glyph masks. Defaults to 64 MiB when <= 0.
+	// MaxSurfaceMemoryBytes caps cumulative live bytes allocated for rendering
+	// surfaces, masks, and the output RGBA buffer. Defaults to 64 MiB when <= 0.
 	MaxSurfaceMemoryBytes int64
 }
 
@@ -525,14 +537,25 @@ func maxSurfaceBytes(opts RenderOptions) int64 {
 }
 
 func validateCanvas(canvas Rect, maxDim int) error {
-	w, h := canvas.Width(), canvas.Height()
-	if w == 0 || h == 0 {
+	if canvas.Empty() {
 		return nil
 	}
-	if w > maxDim || h > maxDim {
-		return fmt.Errorf("%w: %dx%d exceeds limit %d", ErrCanvasTooLarge, w, h, maxDim)
+	if maxDim <= 0 {
+		maxDim = defaultMaxCanvasDimension
 	}
-	if int64(w)*int64(h) > int64(maxDim)*int64(maxDim) {
+	uw := uint64(canvas.MaxX) - uint64(canvas.MinX)
+	uh := uint64(canvas.MaxY) - uint64(canvas.MinY)
+	if uw > uint64(maxDim) || uh > uint64(maxDim) {
+		return fmt.Errorf("%w: %dx%d exceeds limit %d", ErrCanvasTooLarge, uw, uh, maxDim)
+	}
+	if uw > uint64(math.MaxInt) || uh > uint64(math.MaxInt) {
+		return fmt.Errorf("%w: %dx%d overflows canvas dimensions", ErrCanvasTooLarge, uw, uh)
+	}
+	w, h := int(uw), int(uh)
+	if int64(w) > math.MaxInt64/int64(h) {
+		return fmt.Errorf("%w: %dx%d pixels overflow", ErrCanvasTooLarge, w, h)
+	}
+	if int64(maxDim) <= math.MaxInt64/int64(maxDim) && int64(w)*int64(h) > int64(maxDim)*int64(maxDim) {
 		return fmt.Errorf("%w: %dx%d pixels exceed limit", ErrCanvasTooLarge, w, h)
 	}
 	return nil
@@ -986,9 +1009,23 @@ func (r *Renderer) renderV0(record BaseGlyphRecord, opts RenderOptions) (*Render
 		return encodeSurface(nil, canvas, opts.Premultiplied), nil
 	}
 
+	if int64(w) > math.MaxInt64/(bytesPerPremulPixel+bytesPerOutputPixel)/int64(h) {
+		return nil, fmt.Errorf("%w: surface %dx%d overflows byte count", ErrSurfaceMemoryBudgetExceeded, w, h)
+	}
+	budget := maxSurfaceBytes(opts)
+	dstBytes := int64(w) * int64(h) * bytesPerPremulPixel
+	maskBytes := int64(w) * int64(h)
+	outBytes := int64(w) * int64(h) * bytesPerOutputPixel
+	if dstBytes+maskBytes > budget || dstBytes+outBytes > budget {
+		return nil, fmt.Errorf("%w: COLR v0 canvas %dx%d requires %d bytes (budget %d)",
+			ErrSurfaceMemoryBudgetExceeded, w, h, max(dstBytes+maskBytes, dstBytes+outBytes), budget)
+	}
+
 	dst := newRGBASurface(w, h)
 	mask := make([]byte, w*h)
 	f2c := fontToCanvasMat(canvas, scaleX, scaleY)
+	remainingPixelOps := defaultMaxGlyphPixelOps
+	layerOps := int64(w) * int64(h)
 
 	for i := 0; i < int(record.NumLayers); i++ {
 		lr := r.colr.LayerRecords[int(record.FirstLayerIndex)+i]
@@ -1009,6 +1046,10 @@ func (r *Renderer) renderV0(record BaseGlyphRecord, opts RenderOptions) (*Render
 		if opts.Rasterizer == nil {
 			return nil, ErrNilRasterizer
 		}
+		if layerOps > remainingPixelOps {
+			return nil, fmt.Errorf("%w: COLR v0 glyph exceeded pixel operation budget (%d)", ErrPixelBudgetExceeded, defaultMaxGlyphPixelOps)
+		}
+		remainingPixelOps -= layerOps
 		clear(mask)
 		bmp := &alphaMaskBitmap{width: w, rows: h, buf: mask, mode: api.MODE_GRAY}
 		if err := opts.Rasterizer.Render(tOutline, bmp); err != nil {
@@ -1033,6 +1074,7 @@ func (r *Renderer) renderV0(record BaseGlyphRecord, opts RenderOptions) (*Render
 			dst.pixels[idx] = compositeSrcOver(src, dst.pixels[idx])
 		}
 	}
+	mask = nil
 
 	return encodeSurface(dst, canvas, opts.Premultiplied), nil
 }
@@ -1054,6 +1096,23 @@ type renderV1State struct {
 	outlineCache       map[uint16]loadedOutline
 	activeSurfaceBytes int64
 	maxSurfaceBytes    int64
+	remainingPixelOps  int64
+}
+
+func (st *renderV1State) consumePixelOps(box pixelBox) error {
+	w, h := box.width(), box.height()
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	if int64(w) > math.MaxInt64/int64(h) {
+		return fmt.Errorf("%w: region %dx%d overflows pixel budget", ErrPixelBudgetExceeded, w, h)
+	}
+	ops := int64(w) * int64(h)
+	if ops > st.remainingPixelOps {
+		return fmt.Errorf("%w: glyph exceeded pixel operation budget (%d)", ErrPixelBudgetExceeded, defaultMaxGlyphPixelOps)
+	}
+	st.remainingPixelOps -= ops
+	return nil
 }
 
 func (st *renderV1State) getOutline(glyphID uint16) (loadedOutline, error) {
@@ -1136,16 +1195,17 @@ func (r *Renderer) renderV1(glyphID uint16, rootPaint Paint, opts RenderOptions)
 	maxDim := maxCanvasDim(opts)
 
 	st := &renderV1State{
-		colr:            r.colr,
-		cpal:            r.cpal,
-		opts:            opts,
-		fg:              fg,
-		scaleX:          scaleX,
-		scaleY:          scaleY,
-		activePaints:    make(map[Paint]bool),
-		activeGlyphs:    make(map[uint16]bool),
-		outlineCache:    make(map[uint16]loadedOutline),
-		maxSurfaceBytes: maxSurfaceBytes(opts),
+		colr:              r.colr,
+		cpal:              r.cpal,
+		opts:              opts,
+		fg:                fg,
+		scaleX:            scaleX,
+		scaleY:            scaleY,
+		activePaints:      make(map[Paint]bool),
+		activeGlyphs:      make(map[uint16]bool),
+		outlineCache:      make(map[uint16]loadedOutline),
+		maxSurfaceBytes:   maxSurfaceBytes(opts),
+		remainingPixelOps: defaultMaxGlyphPixelOps,
 	}
 
 	// Evaluate top-level ClipBox if present in ClipList.
@@ -1221,9 +1281,15 @@ func (r *Renderer) renderV1(glyphID uint16, rootPaint Paint, opts RenderOptions)
 
 	var dst *rgbaSurface
 	if !region.empty() {
-		dst = newRGBASurfaceForBox(region)
+		var releaseDst func()
+		var err error
+		dst, releaseDst, err = st.allocSurface(region)
+		if err != nil {
+			return nil, err
+		}
+		defer releaseDst()
 		st.activeGlyphs[glyphID] = true
-		err := st.renderPaint(rootPaint, identityMat(), dst, region, nil, 0)
+		err = st.renderPaint(rootPaint, identityMat(), dst, region, nil, 0)
 		delete(st.activeGlyphs, glyphID)
 		if err != nil {
 			return nil, err
@@ -1231,8 +1297,20 @@ func (r *Renderer) renderV1(glyphID uint16, rootPaint Paint, opts RenderOptions)
 
 		// Apply exact subpixel clip box coverage along clip edges (and zero outside).
 		if hasClipBox {
+			if err := st.consumePixelOps(region); err != nil {
+				return nil, err
+			}
 			applyClipBox(dst, canvas, clipFXMin, clipFYMin, clipFXMax, clipFYMax)
 		}
+
+		if int64(w) > math.MaxInt64/bytesPerOutputPixel/int64(h) {
+			return nil, fmt.Errorf("%w: output %dx%d overflows byte count", ErrSurfaceMemoryBudgetExceeded, w, h)
+		}
+		releaseOut, err := st.reserveSurfaceBytes(int64(w) * int64(h) * bytesPerOutputPixel)
+		if err != nil {
+			return nil, err
+		}
+		defer releaseOut()
 	}
 
 	return encodeSurface(dst, canvas, opts.Premultiplied), nil
@@ -1404,21 +1482,33 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 				return err
 			}
 		}
+		if err := st.consumePixelOps(region); err != nil {
+			return err
+		}
 		compositeSurfaceMasked(dst, tmp, mask, region)
 		return nil
 
 	case *PaintSolid:
+		if err := st.consumePixelOps(region); err != nil {
+			return err
+		}
 		col := resolveColor(st.cpal, st.opts.PaletteIndex, paint.PaletteIndex, st.fg, float64(clampF2Dot1401(paint.Alpha)))
 		fillSolid(dst, col, mask, region)
 		return nil
 
 	case *PaintVarSolid:
+		if err := st.consumePixelOps(region); err != nil {
+			return err
+		}
 		alpha := clampF2Dot1401(st.colr.addDeltaF2Dot14(paint.Alpha, paint.VarIndexBase, 0, st.opts.VarCoords))
 		col := resolveColor(st.cpal, st.opts.PaletteIndex, paint.PaletteIndex, st.fg, float64(alpha))
 		fillSolid(dst, col, mask, region)
 		return nil
 
 	case *PaintLinearGradient:
+		if err := st.consumePixelOps(region); err != nil {
+			return err
+		}
 		line := evaluateColorLine(nil, paint.ColorLine, nil, false)
 		st.renderLinearGradient(dst, ctm, region, mask, line,
 			float64(paint.X0), float64(paint.Y0),
@@ -1427,6 +1517,9 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 		return nil
 
 	case *PaintVarLinearGradient:
+		if err := st.consumePixelOps(region); err != nil {
+			return err
+		}
 		line := evaluateColorLine(st.colr, paint.ColorLine, st.opts.VarCoords, true)
 		x0 := float64(st.colr.addDeltaInt16(paint.X0, paint.VarIndexBase, 0, st.opts.VarCoords))
 		y0 := float64(st.colr.addDeltaInt16(paint.Y0, paint.VarIndexBase, 1, st.opts.VarCoords))
@@ -1438,6 +1531,9 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 		return nil
 
 	case *PaintRadialGradient:
+		if err := st.consumePixelOps(region); err != nil {
+			return err
+		}
 		line := evaluateColorLine(nil, paint.ColorLine, nil, false)
 		st.renderRadialGradient(dst, ctm, region, mask, line,
 			float64(paint.X0), float64(paint.Y0), float64(paint.R0),
@@ -1445,6 +1541,9 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 		return nil
 
 	case *PaintVarRadialGradient:
+		if err := st.consumePixelOps(region); err != nil {
+			return err
+		}
 		line := evaluateColorLine(st.colr, paint.ColorLine, st.opts.VarCoords, true)
 		x0 := float64(st.colr.addDeltaInt16(paint.X0, paint.VarIndexBase, 0, st.opts.VarCoords))
 		y0 := float64(st.colr.addDeltaInt16(paint.Y0, paint.VarIndexBase, 1, st.opts.VarCoords))
@@ -1456,6 +1555,9 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 		return nil
 
 	case *PaintSweepGradient:
+		if err := st.consumePixelOps(region); err != nil {
+			return err
+		}
 		line := evaluateColorLine(nil, paint.ColorLine, nil, false)
 		st.renderSweepGradient(dst, ctm, region, mask, line,
 			float64(paint.CenterX), float64(paint.CenterY),
@@ -1463,6 +1565,9 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 		return nil
 
 	case *PaintVarSweepGradient:
+		if err := st.consumePixelOps(region); err != nil {
+			return err
+		}
 		line := evaluateColorLine(st.colr, paint.ColorLine, st.opts.VarCoords, true)
 		cx := float64(st.colr.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 0, st.opts.VarCoords))
 		cy := float64(st.colr.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 1, st.opts.VarCoords))
@@ -1504,6 +1609,9 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 		}
 		defer releaseSource()
 		if err := st.renderPaint(paint.SourcePaint, ctm, source, region, nil, depth+1); err != nil {
+			return err
+		}
+		if err := st.consumePixelOps(region); err != nil {
 			return err
 		}
 		mode := paint.CompositeMode
@@ -1665,6 +1773,9 @@ func (st *renderV1State) renderPaintGlyph(paint *PaintGlyph, ctm mat2x3, dst *rg
 		return ErrNilRasterizer
 	}
 
+	if err := st.consumePixelOps(maskBox); err != nil {
+		return err
+	}
 	glyphMask, releaseMask, err := st.allocMask(maskBox)
 	if err != nil {
 		return err
@@ -2575,6 +2686,9 @@ func clamp01(v float64) float64 {
 }
 
 func clampFloat(v, lo, hi float64) float64 {
+	if math.IsNaN(v) {
+		return lo
+	}
 	if v < lo {
 		return lo
 	}

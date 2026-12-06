@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	maxType1MMDesigns   = 16
-	maxType1MMAxes      = 16
-	maxType1ArrayDepth  = 8
+	maxType1MMDesigns  = 16
+	maxType1MMAxes     = 16
+	maxType1ArrayDepth = 8
 )
 
 // BlendDesignMapPoint maps a user-space design coordinate to a normalized
@@ -158,6 +158,7 @@ func (mm *MultipleMasters) WeightsForNormalizedCoords(coords []float64) ([]float
 			dist2 += d * d
 		}
 		if dist2 <= 1e-18 {
+			clear(weights)
 			weights[m] = 1
 			return weights, nil
 		}
@@ -165,8 +166,14 @@ func (mm *MultipleMasters) WeightsForNormalizedCoords(coords []float64) ([]float
 		weights[m] = w
 		sum += w
 	}
+	if sum == 0 || math.IsNaN(sum) || math.IsInf(sum, 0) {
+		return nil, errors.New("Multiple Masters inverse-distance weights did not converge")
+	}
 	for i := range weights {
 		weights[i] /= sum
+	}
+	if err := mm.ValidateWeights(weights); err != nil {
+		return nil, err
 	}
 	return weights, nil
 }
@@ -620,13 +627,13 @@ func parseType1MultipleMastersPrivate(tokens []Token, font *Font) {
 		mm = &MultipleMasters{}
 	}
 
-	parseMatrix := func(name string) [][]float64 {
+	parseMatrix := func(name string, maxRows int) [][]float64 {
 		node, ok := findPSArrayNodeAfterName(blendTokens, name)
 		if !ok {
 			return nil
 		}
 		mat, ok := psNodeFloatMatrix(node)
-		if !ok || len(mat) == 0 {
+		if !ok || len(mat) == 0 || (maxRows > 0 && len(mat) > maxRows) {
 			return nil
 		}
 		n := len(mat[0])
@@ -664,14 +671,14 @@ func parseType1MultipleMastersPrivate(tokens []Token, font *Font) {
 		return vals
 	}
 
-	mm.BlendBlueValues = parseMatrix("BlueValues")
-	mm.BlendOtherBlues = parseMatrix("OtherBlues")
-	mm.BlendFamilyBlues = parseMatrix("FamilyBlues")
-	mm.BlendFamilyOtherBlues = parseMatrix("FamilyOtherBlues")
-	mm.BlendStdHW = parseMatrix("StdHW")
-	mm.BlendStdVW = parseMatrix("StdVW")
-	mm.BlendStemSnapH = parseMatrix("StemSnapH")
-	mm.BlendStemSnapV = parseMatrix("StemSnapV")
+	mm.BlendBlueValues = parseMatrix("BlueValues", maxType1BlueValues)
+	mm.BlendOtherBlues = parseMatrix("OtherBlues", maxType1OtherBlues)
+	mm.BlendFamilyBlues = parseMatrix("FamilyBlues", maxType1BlueValues)
+	mm.BlendFamilyOtherBlues = parseMatrix("FamilyOtherBlues", maxType1OtherBlues)
+	mm.BlendStdHW = parseMatrix("StdHW", maxType1StdStem)
+	mm.BlendStdVW = parseMatrix("StdVW", maxType1StdStem)
+	mm.BlendStemSnapH = parseMatrix("StemSnapH", maxType1StemSnap)
+	mm.BlendStemSnapV = parseMatrix("StemSnapV", maxType1StemSnap)
 	mm.BlendBlueScale = parseScalar("BlueScale")
 	mm.BlendBlueShift = parseScalar("BlueShift")
 	mm.BlendBlueFuzz = parseScalar("BlueFuzz")

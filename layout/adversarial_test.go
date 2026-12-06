@@ -501,3 +501,174 @@ func TestGPOS_AdversarialType7Type8CyclesAndMalformed(t *testing.T) {
 		}
 	}
 }
+
+func TestParseLookupList_MemoizesAliasedLookupsAndDeduplicatesSubtables(t *testing.T) {
+	// LookupList with 500 lookups all pointing to a single LookupTable that has 100 duplicate subtable offsets.
+	const numLookups = 500
+	const numSubtables = 100
+	listOff := 0
+	ltOff := 2 + numLookups*2
+	data := make([]byte, ltOff+6+numSubtables*2+8)
+	binary.BigEndian.PutUint16(data[0:2], numLookups)
+	for i := 0; i < numLookups; i++ {
+		binary.BigEndian.PutUint16(data[2+i*2:4+i*2], uint16(ltOff))
+	}
+	binary.BigEndian.PutUint16(data[ltOff:ltOff+2], 1) // SingleSubst
+	binary.BigEndian.PutUint16(data[ltOff+4:ltOff+6], numSubtables)
+	subRel := uint16(6 + numSubtables*2)
+	for i := 0; i < numSubtables; i++ {
+		binary.BigEndian.PutUint16(data[ltOff+6+i*2:ltOff+8+i*2], subRel)
+	}
+
+	ll, err := ParseLookupList(data, uint16(listOff))
+	if err != nil {
+		t.Fatalf("ParseLookupList failed: %v", err)
+	}
+	if len(ll.Lookups) != numLookups {
+		t.Fatalf("len(Lookups) = %d, want %d", len(ll.Lookups), numLookups)
+	}
+	if ll.Lookups[0] != ll.Lookups[numLookups-1] {
+		t.Fatal("expected aliased LookupTable offsets to be memoized/shared")
+	}
+	if len(ll.Lookups[0].subtableOffsets) != 1 {
+		t.Fatalf("expected duplicate subtable offsets deduplicated to 1, got %d", len(ll.Lookups[0].subtableOffsets))
+	}
+}
+
+func TestParseGDEF_MarkGlyphSetsMemoizesAliasedCoverages(t *testing.T) {
+	const count = 200
+	mgsOff := 0
+	covOff := 4 + count*4
+	data := make([]byte, covOff+8)
+	binary.BigEndian.PutUint16(data[0:2], 1) // format 1
+	binary.BigEndian.PutUint16(data[2:4], count)
+	for i := 0; i < count; i++ {
+		binary.BigEndian.PutUint32(data[4+i*4:8+i*4], uint32(covOff))
+	}
+	putCoverageFormat1(data, covOff, 42)
+
+	sets, err := parseMarkGlyphSets(data, mgsOff)
+	if err != nil {
+		t.Fatalf("parseMarkGlyphSets failed: %v", err)
+	}
+	if len(sets) != count || sets[0] != sets[count-1] {
+		t.Fatal("expected aliased MarkGlyphSets coverages to be memoized")
+	}
+}
+
+func TestGSUB_AdversarialLigaturePreCheckAndReverseChainAndCollectOutput(t *testing.T) {
+	// 1. LigatureSubst with compCount=1000 against a 1-glyph input must skip before allocating.
+	ligData := make([]byte, 2048)
+	binary.BigEndian.PutUint16(ligData[0:2], 1)  // format 1
+	binary.BigEndian.PutUint16(ligData[2:4], 8)  // coverage at 8
+	binary.BigEndian.PutUint16(ligData[4:6], 1)  // ligSetCount = 1
+	binary.BigEndian.PutUint16(ligData[6:8], 16) // ligSet at 16
+	putCoverageFormat1(ligData, 8, 10)
+	binary.BigEndian.PutUint16(ligData[16:18], 1) // ligCount = 1
+	binary.BigEndian.PutUint16(ligData[18:20], 4) // lig at 20
+	binary.BigEndian.PutUint16(ligData[20:22], 99)
+	binary.BigEndian.PutUint16(ligData[22:24], 1000)
+	gsub := &GSUB{
+		Data:       ligData,
+		LookupList: &LookupList{Lookups: []*LookupTable{{Type: 4, SubtableOffsets: []uint16{0}}}},
+	}
+	if out := gsub.applyLookup(gsub.LookupList.Lookups[0], []int{10}); len(out) != 1 || out[0] != 10 {
+		t.Fatalf("unexpected ligature match on 1-glyph input: %v", out)
+	}
+
+	// 2. ReverseChain with aliased backtrack/lookahead coverages shares CoverageTable instances.
+	const numMatch = 100
+	rcOff := 0
+	covOff := 4 + 2 + numMatch*2 + 2 + numMatch*2 + 4
+	rcData := make([]byte, covOff+8)
+	binary.BigEndian.PutUint16(rcData[0:2], 1)
+	binary.BigEndian.PutUint16(rcData[2:4], uint16(covOff))
+	cur := 4
+	binary.BigEndian.PutUint16(rcData[cur:cur+2], numMatch)
+	cur += 2
+	for i := 0; i < numMatch; i++ {
+		binary.BigEndian.PutUint16(rcData[cur+i*2:cur+i*2+2], uint16(covOff))
+	}
+	cur += numMatch * 2
+	binary.BigEndian.PutUint16(rcData[cur:cur+2], numMatch)
+	cur += 2
+	for i := 0; i < numMatch; i++ {
+		binary.BigEndian.PutUint16(rcData[cur+i*2:cur+i*2+2], uint16(covOff))
+	}
+	cur += numMatch * 2
+	binary.BigEndian.PutUint16(rcData[cur:cur+2], 1)
+	binary.BigEndian.PutUint16(rcData[cur+2:cur+4], 20)
+	putCoverageFormat1(rcData, covOff, 10)
+	rcGSUB := &GSUB{Data: rcData}
+	parsed := rcGSUB.parseReverseChainSubtableAt(rcOff)
+	if !parsed.valid || len(parsed.backtrack) != numMatch {
+		t.Fatalf("parseReverseChainSubtableAt failed: valid=%v len=%d", parsed.valid, len(parsed.backtrack))
+	}
+	m0 := parsed.backtrack[0].(coverageGlyphMatcher).coverage
+	mLast := parsed.lookahead[numMatch-1].(coverageGlyphMatcher).coverage
+	if m0 != mLast {
+		t.Fatal("expected ReverseChain aliased coverages to be memoized")
+	}
+
+	// 3. Nil receiver safety on exported Substitute/Position methods.
+	var nilGSUB *GSUB
+	if got := nilGSUB.Substitute([]int{1}); len(got) != 1 {
+		t.Fatalf("nil GSUB Substitute = %v", got)
+	}
+	if got := nilGSUB.SubstituteDefaultForScript([]int{1}, 0); len(got) != 1 {
+		t.Fatalf("nil GSUB SubstituteDefaultForScript = %v", got)
+	}
+	var nilGPOS *GPOS
+	nilGPOS.PositionDetailedInto([]int{1}, make([]GlyphPosition, 1))
+	nilGPOS.PositionDefaultDetailedForScriptInto([]int{1}, 0, make([]GlyphPosition, 1))
+	nilGPOS.PositionFeaturesDetailedInto([]int{1}, []int{0}, make([]GlyphPosition, 1))
+}
+
+func TestGPOS_AdversarialDeepAttachmentChainAndAnchorOverflow(t *testing.T) {
+	// 50,000-element linear attachment chain: iterative + prefix-sum resolution must finish fast without stack overflow.
+	const n = 50000
+	positions := make([]GlyphPosition, n)
+	attachParent := make([]int, n)
+	cursiveParent := make([]int, n)
+	for i := 0; i < n; i++ {
+		positions[i] = GlyphPosition{XAdvance: 10, YPlacement: 1}
+		attachParent[i] = i - 1
+		cursiveParent[i] = i - 1
+	}
+	finishCursiveAttachments(positions, cursiveParent)
+	if positions[n-1].YPlacement != n {
+		t.Fatalf("deep cursive chain YPlacement = %d, want %d", positions[n-1].YPlacement, n)
+	}
+	finishAttachments(positions, attachParent)
+	// Each attachment i->i-1 subtracts positions[i-1].XAdvance (10), so cumulative XPlacement[n-1] == -(n-1)*10.
+	if want := -int32(n-1) * 10; positions[n-1].XPlacement != want {
+		t.Fatalf("deep attachment chain XPlacement = %d, want %d", positions[n-1].XPlacement, want)
+	}
+}
+
+func TestBiDi_AdversarialUnmatchedFSIAndIsolateRunsLinearAndCorrect(t *testing.T) {
+	// 1. 20,000 unmatched FSI runes must complete in O(N) time.
+	fsiRunes := make([]rune, 20000)
+	for i := range fsiRunes {
+		fsiRunes[i] = '\u2068' // FSI
+	}
+	_ = ItemizeRuns(string(fsiRunes), DirAuto)
+
+	// 2. Repeated isolate-initiated runs separated by newlines must complete in O(N) time.
+	var chunk []rune
+	for i := 0; i < 4000; i++ {
+		chunk = append(chunk, '\u2067', 'a', '\n')
+	}
+	_ = ItemizeRuns(string(chunk), DirAuto)
+
+	// 3. Large combining mark run in ReorderCombiningMarks must complete in O(N log N) time.
+	marks := make([]rune, 20000)
+	for i := range marks {
+		if i%2 == 0 {
+			marks[i] = 0x0650 // kasra (cc 32)
+		} else {
+			marks[i] = 0x0651 // shadda (cc 33)
+		}
+	}
+	ReorderCombiningMarks(marks)
+}

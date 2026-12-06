@@ -60,6 +60,9 @@ type FNT struct {
 }
 
 func ParseFNT(r io.ReadSeeker) (*FNT, error) {
+	if r == nil {
+		return nil, fmt.Errorf("nil FNT reader")
+	}
 	var header FNTHeader
 	if err := binary.Read(r, binary.LittleEndian, &header); err != nil {
 		return nil, err
@@ -104,11 +107,18 @@ func ParseFNT(r io.ReadSeeker) (*FNT, error) {
 }
 
 func (f *FNT) GetBitmap(charIndex int) (api.Bitmap, error) {
+	if f == nil {
+		return nil, fmt.Errorf("nil FNT")
+	}
 	if charIndex < int(f.Header.FirstChar) || charIndex > int(f.Header.LastChar) {
 		return nil, fmt.Errorf("char index out of range")
 	}
+	idx := charIndex - int(f.Header.FirstChar)
+	if idx < 0 || idx >= len(f.Chars) {
+		return nil, fmt.Errorf("char index out of range")
+	}
 
-	entry := f.Chars[charIndex-int(f.Header.FirstChar)]
+	entry := f.Chars[idx]
 	width := int(entry.Width)
 	height := int(f.Header.PixHeight)
 

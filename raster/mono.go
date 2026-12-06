@@ -1,9 +1,19 @@
 package raster
 
 import (
+	"cmp"
+	"errors"
+	"slices"
+
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
 )
+
+// ErrMonoProfileOverflow is returned when monochrome scan conversion exceeds
+// the maximum allowed profile sample budget.
+var ErrMonoProfileOverflow = errors.New("raster: mono profile sample limit exceeded")
+
+const maxMonoProfileSamples = 4 << 20 // 4,194,304 int64 samples (~32 MiB)
 
 // FreeType-compatible outline flags used by the monochrome B&W scan converter.
 const (
@@ -85,6 +95,16 @@ type monoWorker struct {
 	curProfile      *monoProfile
 	contourProfiles []*monoProfile
 	profiles        []*monoProfile
+	totalSamples    int
+	maxSamples      int
+	overflow        bool
+}
+
+func (w *monoWorker) sampleLimit() int {
+	if w.maxSamples > 0 {
+		return w.maxSamples
+	}
+	return maxMonoProfileSamples
 }
 
 func (r *SmoothRasterizer) renderMono(outline api.Outline, bitmap api.Bitmap) error {
@@ -116,6 +136,7 @@ func (r *SmoothRasterizer) renderMono(outline api.Outline, bitmap api.Bitmap) er
 		packedMono: packedMono,
 		graySpans:  r.GraySpans,
 		evenOdd:    flags&monoOutlineEvenOddFill != 0,
+		maxSamples: maxMonoProfileSamples,
 	}
 	if _, _, ok := api.GetBitmapPlacement(bitmap); ok {
 		w.flipY = true
@@ -131,12 +152,16 @@ func (r *SmoothRasterizer) renderMono(outline api.Outline, bitmap api.Bitmap) er
 	w.dropOutControl = monoDropOutControl(flags)
 
 	// Pass 1: Horizontal sweep (normal spans + horizontal dropouts).
-	w.renderPass(outline, false)
+	if err := w.renderPass(outline, false); err != nil {
+		return err
+	}
 
 	// Pass 2: Vertical sweep (horizontal sweep in ftraster.c nomenclature),
 	// skipped only when FT_OUTLINE_SINGLE_PASS is set.
 	if flags&monoOutlineSinglePass == 0 {
-		w.renderPass(outline, true)
+		if err := w.renderPass(outline, true); err != nil {
+			return err
+		}
 	}
 
 	if r.GraySpans != nil {
@@ -206,11 +231,18 @@ func (w *monoWorker) isTopOvershoot(x int64) bool {
 }
 
 func (w *monoWorker) outlinePoint(pt api.Vector, flipped bool) monoPoint {
-	y := pt.Y
+	x := clampOutlineCoord(pt.X)
+	y := clampOutlineCoord(pt.Y)
 	if w.flipY {
-		y = int32(w.rows<<6) - y
+		fy := (int64(w.rows) << 6) - int64(y)
+		if fy < -int64(maxOutlineCoord) {
+			fy = -int64(maxOutlineCoord)
+		} else if fy > int64(maxOutlineCoord) {
+			fy = int64(maxOutlineCoord)
+		}
+		y = int32(fy)
 	}
-	sx := w.scaled(pt.X)
+	sx := w.scaled(x)
 	sy := w.scaled(y)
 	if flipped {
 		return monoPoint{x: sy, y: sx}
@@ -218,8 +250,10 @@ func (w *monoWorker) outlinePoint(pt api.Vector, flipped bool) monoPoint {
 	return monoPoint{x: sx, y: sy}
 }
 
-func (w *monoWorker) renderPass(outline api.Outline, flipped bool) {
+func (w *monoWorker) renderPass(outline api.Outline, flipped bool) error {
 	w.profiles = w.profiles[:0]
+	w.totalSamples = 0
+	w.overflow = false
 	var maxScanline int
 	if flipped {
 		maxScanline = w.width
@@ -227,16 +261,20 @@ func (w *monoWorker) renderPass(outline api.Outline, flipped bool) {
 		maxScanline = w.rows
 	}
 	if maxScanline <= 0 {
-		return
+		return nil
 	}
 	w.minY = 0
 	w.maxY = int64(maxScanline-1) << w.precisionBits
 
 	w.decompose(outline, flipped)
+	if w.overflow {
+		return ErrMonoProfileOverflow
+	}
 	if len(w.profiles) == 0 {
-		return
+		return nil
 	}
 	w.sweep(maxScanline, flipped)
+	return nil
 }
 
 func (w *monoWorker) decompose(outline api.Outline, flipped bool) {
@@ -279,6 +317,9 @@ func (w *monoWorker) decompose(outline api.Outline, flipped bool) {
 		w.lastY = vStart.y
 
 		for point < limit {
+			if w.overflow {
+				return
+			}
 			point++
 			tag = curveTag(tags[point])
 			switch tag {
@@ -327,6 +368,9 @@ func (w *monoWorker) decompose(outline api.Outline, flipped bool) {
 		w.lineTo(vStart.x, vStart.y, flipped)
 
 	closeContour:
+		if w.overflow {
+			return
+		}
 		w.finishContour()
 		first = last + 1
 	}
@@ -485,6 +529,9 @@ func (w *monoWorker) lineDown(x1, y1, x2, y2, minY, maxY int64) {
 }
 
 func (w *monoWorker) lineUp(x1, y1, x2, y2, minY, maxY int64) {
+	if w.overflow {
+		return
+	}
 	dy := y2 - y1
 	if dy <= 0 || y2 < minY || y1 > maxY {
 		return
@@ -511,6 +558,14 @@ func (w *monoWorker) lineUp(x1, y1, x2, y2, minY, maxY int64) {
 		}
 		return
 	}
+
+	count := int((e2-e1)/w.precision) + 1
+	limit := w.sampleLimit()
+	if count > limit-w.totalSamples {
+		w.overflow = true
+		return
+	}
+	w.totalSamples += count
 
 	p := w.curProfile
 	if w.fresh {
@@ -576,6 +631,9 @@ func (w *monoWorker) conicTo(ctrl, to monoPoint) {
 	stack[2] = monoPoint{x: w.lastX, y: w.lastY}
 
 	for {
+		if w.overflow {
+			return
+		}
 		y1 := stack[arc+2].y
 		y2 := stack[arc+1].y
 		y3 := stack[arc].y
@@ -660,6 +718,9 @@ func (w *monoWorker) cubicTo(ctrl1, ctrl2, to monoPoint) {
 	stack[3] = monoPoint{x: w.lastX, y: w.lastY}
 
 	for {
+		if w.overflow {
+			return
+		}
 		y0 := stack[arc+3].y
 		y1 := stack[arc+2].y
 		y2 := stack[arc+1].y
@@ -780,6 +841,9 @@ func splitMonoCubic(base []monoPoint) {
 // bezierUp traces a Y-monotonic ascending Bezier curve (degree 2 or 3) across
 // integer scanlines [e1, e2], matching FreeType's Bezier_Up in ftraster.c.
 func (w *monoWorker) bezierUp(degree int, initial []monoPoint, minY, maxY int64) {
+	if w.overflow {
+		return
+	}
 	y1 := initial[degree].y
 	y2 := initial[0].y
 	if y2 < minY || y1 > maxY {
@@ -807,6 +871,14 @@ func (w *monoWorker) bezierUp(degree int, initial []monoPoint, minY, maxY int64)
 		}
 		return
 	}
+
+	count := int((e2-e1)/w.precision) + 1
+	limit := w.sampleLimit()
+	if count > limit-w.totalSamples {
+		w.overflow = true
+		return
+	}
+	w.totalSamples += count
 
 	p := w.curProfile
 	if w.fresh {
@@ -957,16 +1029,22 @@ func (w *monoWorker) sweep(numScanlines int, flipped bool) {
 }
 
 func sortMonoProfiles(list []*monoProfile, y int) {
-	for i := 1; i < len(list); i++ {
-		cur := list[i]
-		cx := cur.xs[y-cur.start]
-		j := i - 1
-		for j >= 0 && list[j].xs[y-list[j].start] > cx {
-			list[j+1] = list[j]
-			j--
+	if len(list) <= 16 {
+		for i := 1; i < len(list); i++ {
+			cur := list[i]
+			cx := cur.xs[y-cur.start]
+			j := i - 1
+			for j >= 0 && list[j].xs[y-list[j].start] > cx {
+				list[j+1] = list[j]
+				j--
+			}
+			list[j+1] = cur
 		}
-		list[j+1] = cur
+		return
 	}
+	slices.SortFunc(list, func(a, b *monoProfile) int {
+		return cmp.Compare(a.xs[y-a.start], b.xs[y-b.start])
+	})
 }
 
 func (w *monoWorker) drawSpan(scanY int, x1, x2 int64, flipped bool) (int64, int64, bool) {

@@ -12,12 +12,15 @@ import (
 type F26Dot6 int32
 
 const (
-	defaultInstructionBudget = 1_000_000
-	defaultMaxStackElements  = 4096
-	maxStackElementsHardCap  = 65536
-	defaultMaxCallDepth      = 64
-	maxCallDepthHardCap      = 1024
-	defaultLoopCallRepeat    = 65535
+	defaultInstructionBudget  = 1_000_000
+	defaultMaxStackElements   = 4096
+	maxStackElementsHardCap   = 65536
+	maxTwilightPointsHardCap  = 4096
+	maxStorageElementsHardCap = 16384
+	maxFunctionDefsHardCap    = 4096
+	defaultMaxCallDepth       = 64
+	maxCallDepthHardCap       = 1024
+	defaultLoopCallRepeat     = 65535
 )
 
 var (
@@ -114,9 +117,10 @@ type ExecutionEnv struct {
 	IsComposite        bool
 	RenderMode         api.RenderMode
 
-	InstructionBudget int
-	MaxCallDepth      int
-	MaxLoopCallRepeat int32
+	InstructionBudget    int
+	MaxCallDepth         int
+	MaxLoopCallRepeat    int32
+	DisallowFunctionDefs bool
 
 	steps      int
 	pendingErr error
@@ -127,7 +131,7 @@ type ExecutionEnv struct {
 const (
 	defaultPoolCVTElements     = 4096
 	defaultPoolStorageElements = 4096
-	maxPooledTwilightPoints    = 1024
+	maxPooledTwilightPoints    = 4096
 	maxPooledStorageElements   = 16384
 	maxPooledCVTElements       = 16384
 	maxPooledStackElements     = 16384
@@ -164,6 +168,7 @@ func (e *ExecutionEnv) Free() {
 	e.Instructions = nil
 	e.System = nil
 	e.VariationCoords = nil
+	e.DisallowFunctionDefs = false
 	e.pendingErr = nil
 	e.CallStack = e.CallStack[:0]
 	e.Zones[1] = Zone{}
@@ -236,6 +241,7 @@ func (e *ExecutionEnv) Reset(sys api.FreetypeSystem) {
 	e.InstructionBudget = defaultInstructionBudget
 	e.MaxCallDepth = defaultMaxCallDepth
 	e.MaxLoopCallRepeat = defaultLoopCallRepeat
+	e.DisallowFunctionDefs = false
 	e.UnitsPerEm = 0
 	e.XPPEM = 0
 	e.YPPEM = 0
@@ -285,7 +291,14 @@ func (e *ExecutionEnv) Reset(sys api.FreetypeSystem) {
 func (e *ExecutionEnv) Prepare(maxTwilightPoints, maxStorage, maxStack int, ppem int, pointSize int32) {
 	e.PPEM = ppem
 	e.PointSize = pointSize
-	if maxTwilightPoints > len(e.Zones[0].Points) {
+
+	maxTwilightPoints = sanitizeBoundedSize(maxTwilightPoints, maxTwilightPointsHardCap)
+	if maxTwilightPoints > cap(e.Zones[0].Points) ||
+		maxTwilightPoints > cap(e.Zones[0].OriginalPoints) ||
+		maxTwilightPoints > cap(e.Zones[0].UnscaledOriginalPoints) ||
+		maxTwilightPoints > cap(e.Zones[0].TouchedX) ||
+		maxTwilightPoints > cap(e.Zones[0].TouchedY) ||
+		maxTwilightPoints > cap(e.Zones[0].Tags) {
 		e.Zones[0].Points = make([]api.Vector, maxTwilightPoints)
 		e.Zones[0].OriginalPoints = make([]api.Vector, maxTwilightPoints)
 		e.Zones[0].UnscaledOriginalPoints = make([]api.Vector, maxTwilightPoints)
@@ -295,37 +308,44 @@ func (e *ExecutionEnv) Prepare(maxTwilightPoints, maxStorage, maxStack int, ppem
 	} else {
 		e.Zones[0].Points = e.Zones[0].Points[:maxTwilightPoints]
 		e.Zones[0].OriginalPoints = e.Zones[0].OriginalPoints[:maxTwilightPoints]
-		if len(e.Zones[0].UnscaledOriginalPoints) >= maxTwilightPoints {
-			e.Zones[0].UnscaledOriginalPoints = e.Zones[0].UnscaledOriginalPoints[:maxTwilightPoints]
-		} else {
-			e.Zones[0].UnscaledOriginalPoints = make([]api.Vector, maxTwilightPoints)
-		}
+		e.Zones[0].UnscaledOriginalPoints = e.Zones[0].UnscaledOriginalPoints[:maxTwilightPoints]
 		e.Zones[0].TouchedX = e.Zones[0].TouchedX[:maxTwilightPoints]
 		e.Zones[0].TouchedY = e.Zones[0].TouchedY[:maxTwilightPoints]
-		if len(e.Zones[0].Tags) >= maxTwilightPoints {
-			e.Zones[0].Tags = e.Zones[0].Tags[:maxTwilightPoints]
-		} else {
-			e.Zones[0].Tags = make([]byte, maxTwilightPoints)
-		}
+		e.Zones[0].Tags = e.Zones[0].Tags[:maxTwilightPoints]
+		clear(e.Zones[0].Points)
+		clear(e.Zones[0].OriginalPoints)
+		clear(e.Zones[0].UnscaledOriginalPoints)
+		clear(e.Zones[0].TouchedX)
+		clear(e.Zones[0].TouchedY)
+		clear(e.Zones[0].Tags)
 	}
 
-	if maxStorage > len(e.Storage) {
+	maxStorage = sanitizeBoundedSize(maxStorage, maxStorageElementsHardCap)
+	if maxStorage > cap(e.Storage) {
 		e.Storage = make([]int32, maxStorage)
 	} else {
 		e.Storage = e.Storage[:maxStorage]
-	}
-	// Storage should be cleared
-	for i := range e.Storage {
-		e.Storage[i] = 0
+		clear(e.Storage)
 	}
 
 	stackLimit := sanitizeMaxStack(maxStack)
-	if stackLimit > len(e.Stack) {
+	if stackLimit > cap(e.Stack) {
 		e.Stack = make([]int32, stackLimit)
 	} else {
 		e.Stack = e.Stack[:stackLimit]
+		clear(e.Stack)
 	}
 	e.StackTop = 0
+}
+
+func sanitizeBoundedSize(n, hardCap int) int {
+	if n < 0 {
+		return 0
+	}
+	if n > hardCap {
+		return hardCap
+	}
+	return n
 }
 
 func sanitizeMaxStack(maxStack int) int {

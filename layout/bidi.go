@@ -747,32 +747,41 @@ func applyExplicitLevels(items []bidiItem, paraLevel uint8) {
 	overflowEmbeddingCount := 0
 	validIsolateCount := 0
 
-	// Helper for FSI (X5c): find matching PDI and inspect interior strong type.
-	fsiDirection := func(start int) Direction {
-		depth := 0
-		for k := start + 1; k < len(items); k++ {
-			c := items[k].origClass
-			if isIsolateInitiator(c) {
-				depth++
-				continue
+	// Precompute FSI (X5c) interior strong directions in a single O(N) stack pass
+	// scoped to each paragraph (stopping at bidiB).
+	fsiDirs := make([]Direction, len(items))
+	fsiHasDir := make([]bool, len(items))
+	for i := range fsiDirs {
+		fsiDirs[i] = DirLTR
+	}
+	var openIsolates []int
+	for i := range items {
+		c := items[i].origClass
+		switch {
+		case c == bidiB:
+			openIsolates = openIsolates[:0]
+		case isIsolateInitiator(c):
+			openIsolates = append(openIsolates, i)
+		case c == bidiPDI:
+			if len(openIsolates) > 0 {
+				openIsolates = openIsolates[:len(openIsolates)-1]
 			}
-			if c == bidiPDI {
-				if depth == 0 {
-					break
-				}
-				depth--
-				continue
-			}
-			if depth == 0 {
-				if c == bidiL {
-					return DirLTR
-				}
-				if c == bidiR || c == bidiAL {
-					return DirRTL
+		case c == bidiL || c == bidiR || c == bidiAL:
+			if len(openIsolates) > 0 {
+				topIdx := openIsolates[len(openIsolates)-1]
+				if items[topIdx].origClass == bidiFSI && !fsiHasDir[topIdx] {
+					fsiHasDir[topIdx] = true
+					if c == bidiR || c == bidiAL {
+						fsiDirs[topIdx] = DirRTL
+					} else {
+						fsiDirs[topIdx] = DirLTR
+					}
 				}
 			}
 		}
-		return DirLTR
+	}
+	fsiDirection := func(start int) Direction {
+		return fsiDirs[start]
 	}
 
 	for i := range items {
@@ -894,11 +903,36 @@ func resolveIsolatingRunSequences(items []bidiItem, paraLevel uint8) {
 	}
 
 	// Match each isolate initiator at the end of a level run with its corresponding
-	// PDI at the start of a later level run at the same level.
+	// PDI at the start of a later level run at the same level in a single O(N) pass.
 	nextRun := make([]int, len(runs))
 	hasPrev := make([]bool, len(runs))
 	for i := range nextRun {
 		nextRun[i] = -1
+	}
+
+	itemRun := make([]int, len(items))
+	matchPDI := make([]int, len(items))
+	for i := range itemRun {
+		itemRun[i] = -1
+		matchPDI[i] = -1
+	}
+	var isoStack []int
+	for r := range runs {
+		for _, idx := range runs[r].indices {
+			itemRun[idx] = r
+			c := items[idx].origClass
+			if c == bidiB {
+				isoStack = isoStack[:0]
+			} else if isIsolateInitiator(c) {
+				isoStack = append(isoStack, idx)
+			} else if c == bidiPDI {
+				if len(isoStack) > 0 {
+					initIdx := isoStack[len(isoStack)-1]
+					isoStack = isoStack[:len(isoStack)-1]
+					matchPDI[initIdx] = idx
+				}
+			}
+		}
 	}
 
 	for r := 0; r < len(runs); r++ {
@@ -906,27 +940,14 @@ func resolveIsolatingRunSequences(items []bidiItem, paraLevel uint8) {
 		if !isIsolateInitiator(items[lastIdx].origClass) {
 			continue
 		}
-		depth := 1
-		for k := r + 1; k < len(runs); k++ {
-			firstIdx := runs[k].indices[0]
-			if runs[k].level == runs[r].level && items[firstIdx].origClass == bidiPDI {
-				depth--
-				if depth == 0 {
-					nextRun[r] = k
-					hasPrev[k] = true
-					break
-				}
-			}
-			// Track nested isolate initiators/PDIs inside intermediate runs.
-			for _, idx := range runs[k].indices {
-				if isIsolateInitiator(items[idx].origClass) {
-					depth++
-				} else if items[idx].origClass == bidiPDI && !(k == r+1 && idx == firstIdx && runs[k].level == runs[r].level) {
-					if depth > 0 {
-						depth--
-					}
-				}
-			}
+		pdiIdx := matchPDI[lastIdx]
+		if pdiIdx < 0 {
+			continue
+		}
+		k := itemRun[pdiIdx]
+		if k > r && runs[k].level == runs[r].level && runs[k].indices[0] == pdiIdx {
+			nextRun[r] = k
+			hasPrev[k] = true
 		}
 	}
 

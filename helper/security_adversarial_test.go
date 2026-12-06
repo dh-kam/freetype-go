@@ -3,6 +3,8 @@ package helper
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -95,10 +97,10 @@ func buildLargeTestWOFF2TransformedGlyf(t *testing.T, numGlyphs, pointsPerGlyph 
 	}
 
 	var out bytes.Buffer
-	binary.Write(&out, binary.BigEndian, uint16(0))            // reserved
-	binary.Write(&out, binary.BigEndian, uint16(0))            // optionFlags
-	binary.Write(&out, binary.BigEndian, uint16(numGlyphs))    // numGlyphs
-	binary.Write(&out, binary.BigEndian, uint16(1))            // indexFormat=1 (long loca)
+	binary.Write(&out, binary.BigEndian, uint16(0))         // reserved
+	binary.Write(&out, binary.BigEndian, uint16(0))         // optionFlags
+	binary.Write(&out, binary.BigEndian, uint16(numGlyphs)) // numGlyphs
+	binary.Write(&out, binary.BigEndian, uint16(1))         // indexFormat=1 (long loca)
 	binary.Write(&out, binary.BigEndian, uint32(nContour.Len()))
 	binary.Write(&out, binary.BigEndian, uint32(nPoints.Len()))
 	binary.Write(&out, binary.BigEndian, uint32(flags.Len()))
@@ -136,8 +138,8 @@ func TestExtractWindowsFNT_PETruncatedOptionalHeaderNoPanic(t *testing.T) {
 			buf[0], buf[1] = 'M', 'Z'
 			binary.LittleEndian.PutUint32(buf[0x3C:0x40], 64)
 			copy(buf[64:68], []byte{'P', 'E', 0, 0})
-			binary.LittleEndian.PutUint16(buf[70:72], 1)                 // numSections
-			binary.LittleEndian.PutUint16(buf[84:86], tc.optHeaderSize)  // optHeaderSize
+			binary.LittleEndian.PutUint16(buf[70:72], 1)                // numSections
+			binary.LittleEndian.PutUint16(buf[84:86], tc.optHeaderSize) // optHeaderSize
 			if tc.optHeaderSize >= 2 {
 				binary.LittleEndian.PutUint16(buf[88:90], tc.magic)
 			}
@@ -220,6 +222,185 @@ func TestExtractWindowsFNT_PERejects4GBAndCyclicAmplification(t *testing.T) {
 
 		if _, err := ExtractWindowsFNT(core.NewMemoryStream(data)); err == nil {
 			t.Fatal("expected extractPE to reject self-referencing type->lang directory")
+		}
+	})
+}
+
+func TestDecodeWOFF2_C10TableCapDuplicateTagsCollectionCapAndRepeatO1(t *testing.T) {
+	t.Run("numTables_cap", func(t *testing.T) {
+		buf := make([]byte, 48)
+		binary.BigEndian.PutUint32(buf[0:4], 0x774F4632) // "wOF2"
+		binary.BigEndian.PutUint32(buf[4:8], 0x00010000)
+		binary.BigEndian.PutUint32(buf[8:12], uint32(len(buf)))
+		binary.BigEndian.PutUint16(buf[12:14], maxWOFFTables+1)
+		if _, err := DecodeWOFF2(core.NewMemoryStream(buf)); err == nil || !strings.Contains(err.Error(), "too many tables") {
+			t.Fatalf("expected too many tables error, got: %v", err)
+		}
+	})
+
+	t.Run("duplicate_tags_rejected_during_directory_parse", func(t *testing.T) {
+		// Two identical 'head' table directory entries in non-collection WOFF2
+		// with bogus compressed payload (must reject duplicate before decompression).
+		var dir bytes.Buffer
+		dir.WriteByte(1) // tagHead
+		dir.Write(testBase128(54))
+		dir.WriteByte(1) // duplicate tagHead
+		dir.Write(testBase128(54))
+
+		buf := make([]byte, 48+dir.Len())
+		binary.BigEndian.PutUint32(buf[0:4], 0x774F4632)
+		binary.BigEndian.PutUint32(buf[4:8], 0x00010000)
+		binary.BigEndian.PutUint32(buf[8:12], uint32(len(buf)))
+		binary.BigEndian.PutUint16(buf[12:14], 2)
+		copy(buf[48:], dir.Bytes())
+
+		if _, err := DecodeWOFF2(core.NewMemoryStream(buf)); err == nil || !strings.Contains(err.Error(), "duplicate WOFF2 table") {
+			t.Fatalf("expected duplicate WOFF2 table error, got: %v", err)
+		}
+	})
+
+	t.Run("collection_numFonts_cap", func(t *testing.T) {
+		var dir bytes.Buffer
+		binary.Write(&dir, binary.BigEndian, uint32(0x00010000))
+		dir.Write(testUInt255(maxWOFF2CollectionFonts + 1))
+		if _, err := readWOFF2CollectionDirectory(&dir, 4); err == nil || !strings.Contains(err.Error(), "too many fonts") {
+			t.Fatalf("expected too many fonts error, got: %v", err)
+		}
+	})
+
+	t.Run("simple_glyph_flagRepeat_O1_validation", func(t *testing.T) {
+		// 1 contour, endPt=65534 (65535 points), 0 instructions.
+		// Repeat flag 0x38 (flagRepeat | flagThisXIsSame | flagThisYIsSame -> 0 coord bytes per point).
+		// 65535 = 256*255 + 255 -> 255 chunks of (0x38, 255) + 1 chunk of (0x38, 254) = 512 bytes.
+		var g bytes.Buffer
+		appendInt16(&g, 1)      // nContours
+		appendInt16(&g, 0)      // xMin
+		appendInt16(&g, 0)      // yMin
+		appendInt16(&g, 0)      // xMax
+		appendInt16(&g, 0)      // yMax
+		appendUint16(&g, 65534) // endPtsOfContours[0]
+		appendUint16(&g, 0)     // instructionLength
+		for i := 0; i < 255; i++ {
+			g.Write([]byte{0x38, 255}) // 256 points each
+		}
+		g.Write([]byte{0x38, 254}) // 255 points -> total 65535
+		if err := validateWOFF2SimpleGlyph(g.Bytes(), 1); err != nil {
+			t.Fatalf("valid repeated simple glyph failed: %v", err)
+		}
+
+		// Now claim 2 bytes per point via 0x08 (flagRepeat, 2-byte X + 2-byte Y = 4 bytes/pt) with no coords -> must fail fast.
+		var bad bytes.Buffer
+		appendInt16(&bad, 1)
+		appendInt16(&bad, 0)
+		appendInt16(&bad, 0)
+		appendInt16(&bad, 0)
+		appendInt16(&bad, 0)
+		appendUint16(&bad, 65534)
+		appendUint16(&bad, 0)
+		bad.Write([]byte{0x08, 255})
+		if err := validateWOFF2SimpleGlyph(bad.Bytes(), 1); err == nil {
+			t.Fatal("expected truncated repeat coordinates to fail")
+		}
+	})
+}
+
+func TestContainers_H14DirectoryEntryLimitsAndDedup(t *testing.T) {
+	t.Run("dfont_type_count_exceeds_limit", func(t *testing.T) {
+		const numTypes = maxContainerDirEntries + 2
+		typeListOff := 46 // mapOffset(16) + 30
+		buf := make([]byte, typeListOff+2+numTypes*8)
+		binary.BigEndian.PutUint32(buf[0:4], 16) // dataOffset
+		binary.BigEndian.PutUint32(buf[4:8], 16) // mapOffset
+		binary.BigEndian.PutUint16(buf[16+24:16+26], 30)
+		binary.BigEndian.PutUint16(buf[typeListOff:typeListOff+2], uint16(numTypes-1))
+		if _, err := ExtractMacDFONT(core.NewMemoryStream(buf)); err == nil || !strings.Contains(err.Error(), "entry limit") {
+			t.Fatalf("expected DFONT directory entry limit error, got: %v", err)
+		}
+	})
+
+	t.Run("ne_outer_type_loop_exceeds_limit", func(t *testing.T) {
+		const numTypes = maxContainerDirEntries + 2
+		// DOS(64) + NE(64) + alignShift(2) + numTypes*8 + terminator(2)
+		rsBase := 128
+		buf := make([]byte, rsBase+2+numTypes*8+2)
+		buf[0], buf[1] = 'M', 'Z'
+		binary.LittleEndian.PutUint32(buf[0x3C:0x40], 64)
+		buf[64], buf[65] = 'N', 'E'
+		binary.LittleEndian.PutUint16(buf[64+0x24:64+0x26], 64) // rsOffset = 64 -> rsBase = 128
+		// Write numTypes non-zero type records each with resCount=0
+		for i := 0; i < numTypes; i++ {
+			off := rsBase + 2 + i*8
+			binary.LittleEndian.PutUint16(buf[off:off+2], 0x8001) // non-font type, resCount=0
+		}
+		if _, err := ExtractWindowsFNT(core.NewMemoryStream(buf)); err == nil || !strings.Contains(err.Error(), "entry limit") {
+			t.Fatalf("expected NE outer loop directory entry limit error, got: %v", err)
+		}
+	})
+}
+
+type zeroProgressReader struct{}
+
+func (zeroProgressReader) Read([]byte) (int, error) { return 0, nil }
+
+func TestHelper_M06L06NilGuardsReadExactAndEmptyWOFF2Glyf(t *testing.T) {
+	t.Run("nil_stream_guards", func(t *testing.T) {
+		if _, err := NewGzipStream(nil); err == nil {
+			t.Fatal("NewGzipStream(nil) should fail")
+		}
+		if _, err := NewBzip2Stream(nil); err == nil {
+			t.Fatal("NewBzip2Stream(nil) should fail")
+		}
+		if _, err := NewZlibStream(nil); err == nil {
+			t.Fatal("NewZlibStream(nil) should fail")
+		}
+		if _, err := ExtractMacDFONT(nil); err == nil {
+			t.Fatal("ExtractMacDFONT(nil) should fail")
+		}
+		if _, err := ExtractWindowsFNT(nil); err == nil {
+			t.Fatal("ExtractWindowsFNT(nil) should fail")
+		}
+		if _, err := DecodeWOFF(nil); err == nil {
+			t.Fatal("DecodeWOFF(nil) should fail")
+		}
+		if _, err := DecodeWOFF2(nil); err == nil {
+			t.Fatal("DecodeWOFF2(nil) should fail")
+		}
+		if _, err := DecodeWOFFIfNeeded(nil); err == nil {
+			t.Fatal("DecodeWOFFIfNeeded(nil) should fail")
+		}
+	})
+
+	t.Run("readExactLimited_bounds_and_zero_reads", func(t *testing.T) {
+		if _, err := readExactLimited(bytes.NewReader(nil), maxDecodedFontSize+1); err == nil {
+			t.Fatal("expected readExactLimited > maxDecodedFontSize to fail")
+		}
+		if _, err := readExactLimited(zeroProgressReader{}, 16); !errors.Is(err, io.ErrNoProgress) {
+			t.Fatalf("expected io.ErrNoProgress for zero-progress reader, got: %v", err)
+		}
+		// Short reader claiming huge exactSize must not preallocate 64MB upfront.
+		got, err := readExactLimited(bytes.NewReader([]byte("abc")), maxDecodedFontSize)
+		if err != nil || string(got) != "abc" {
+			t.Fatalf("readExactLimited short = (%q, %v), want (\"abc\", nil)", got, err)
+		}
+	})
+
+	t.Run("empty_outline_woff2_reconstructs_non_nil_glyf", func(t *testing.T) {
+		transformed := testWOFF2TransformedGlyfFromStreams(
+			2,
+			[]byte{0, 0, 0, 0}, // 2 empty glyphs
+			nil, nil, nil, nil,
+			[]byte{0, 0, 0, 0}, // bbox bitmap
+			nil,
+		)
+		glyf, loca, err := reconstructWOFF2GlyfLocaWithBudget(transformed, 6, nil)
+		if err != nil {
+			t.Fatalf("reconstructWOFF2GlyfLocaWithBudget failed: %v", err)
+		}
+		if glyf == nil || len(glyf) != 0 {
+			t.Fatalf("expected non-nil empty glyf slice, got %#v", glyf)
+		}
+		if len(loca) != 6 {
+			t.Fatalf("loca len = %d, want 6", len(loca))
 		}
 	})
 }

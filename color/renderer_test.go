@@ -105,9 +105,9 @@ func assertPixelNear(t *testing.T, label string, got, want color.RGBA, tol int) 
 func TestRenderCOLRv0_MultiLayerForegroundAndPalettes(t *testing.T) {
 	cpal := makeCPAL(
 		[]color.RGBA{
-			{R: 255, G: 0, B: 0, A: 255},   // 0: red
-			{R: 0, G: 0, B: 255, A: 128},   // 1: ~50% blue
-			{R: 0, G: 255, B: 0, A: 255},   // 2: green
+			{R: 255, G: 0, B: 0, A: 255}, // 0: red
+			{R: 0, G: 0, B: 255, A: 128}, // 1: ~50% blue
+			{R: 0, G: 255, B: 0, A: 255}, // 2: green
 		},
 		[]color.RGBA{
 			{R: 255, G: 255, B: 0, A: 255}, // 0: yellow
@@ -364,7 +364,7 @@ func TestRenderCOLRv1_RadialGradient_ConcentricEccentricAndTangent(t *testing.T)
 					Paint: &color.PaintRadialGradient{
 						ColorLine: color.ColorLine{Extend: extend, ColorStops: stops},
 						X0:        x0, Y0: y0, R0: r0,
-						X1:        x1, Y1: y1, R1: r1,
+						X1: x1, Y1: y1, R1: r1,
 					},
 				},
 			},
@@ -503,71 +503,71 @@ func TestRenderCOLRv1_AllTransformPaints(t *testing.T) {
 	}
 
 	tests := []struct {
-		name      string
-		paint     color.Paint
-		insideX   int
-		insideY   int
-		outsideX  int
-		outsideY  int
+		name     string
+		paint    color.Paint
+		insideX  int
+		insideY  int
+		outsideX int
+		outsideY int
 	}{
 		{
-			name:     "PaintTranslate",
-			paint:    &color.PaintTranslate{Paint: solid, DX: 20, DY: 30},
-			insideX:  25, insideY: 35,
+			name:    "PaintTranslate",
+			paint:   &color.PaintTranslate{Paint: solid, DX: 20, DY: 30},
+			insideX: 25, insideY: 35,
 			outsideX: 5, outsideY: 5,
 		},
 		{
-			name:     "PaintScale",
-			paint:    &color.PaintScale{Paint: solid, ScaleX: 2, ScaleY: 3},
-			insideX:  15, insideY: 25,
+			name:    "PaintScale",
+			paint:   &color.PaintScale{Paint: solid, ScaleX: 2, ScaleY: 3},
+			insideX: 15, insideY: 25,
 			outsideX: 25, outsideY: 25,
 		},
 		{
-			name:     "PaintScaleAroundCenter",
-			paint:    &color.PaintScaleAroundCenter{Paint: solid, ScaleX: 2, ScaleY: 2, CenterX: 10, CenterY: 10},
+			name:  "PaintScaleAroundCenter",
+			paint: &color.PaintScaleAroundCenter{Paint: solid, ScaleX: 2, ScaleY: 2, CenterX: 10, CenterY: 10},
 			// [0,10] scaled 2x around 10 -> [-10, 10]
-			insideX:  -5, insideY: -5,
+			insideX: -5, insideY: -5,
 			outsideX: 15, outsideY: 15,
 		},
 		{
-			name:     "PaintScaleUniform",
-			paint:    &color.PaintScaleUniform{Paint: solid, Scale: 3},
-			insideX:  25, insideY: 25,
+			name:    "PaintScaleUniform",
+			paint:   &color.PaintScaleUniform{Paint: solid, Scale: 3},
+			insideX: 25, insideY: 25,
 			outsideX: 35, outsideY: 25,
 		},
 		{
-			name:     "PaintScaleUniformAroundCenter",
-			paint:    &color.PaintScaleUniformAroundCenter{Paint: solid, Scale: 2, CenterX: 5, CenterY: 5},
+			name:  "PaintScaleUniformAroundCenter",
+			paint: &color.PaintScaleUniformAroundCenter{Paint: solid, Scale: 2, CenterX: 5, CenterY: 5},
 			// [0,10] scaled 2x around 5 -> [-5, 15]
-			insideX:  -3, insideY: 13,
+			insideX: -3, insideY: 13,
 			outsideX: -8, outsideY: 5,
 		},
 		{
-			name:     "PaintRotate_90CCW",
-			paint:    &color.PaintRotate{Paint: solid, Angle: 0.5},
+			name:  "PaintRotate_90CCW",
+			paint: &color.PaintRotate{Paint: solid, Angle: 0.5},
 			// [0,10]x[0,10] rotated +90° CCW -> [-10,0]x[0,10]
-			insideX:  -5, insideY: 5,
+			insideX: -5, insideY: 5,
 			outsideX: 5, outsideY: 5,
 		},
 		{
-			name:     "PaintRotateAroundCenter_90CCW",
-			paint:    &color.PaintRotateAroundCenter{Paint: solid, Angle: 0.5, CenterX: 10, CenterY: 0},
+			name:  "PaintRotateAroundCenter_90CCW",
+			paint: &color.PaintRotateAroundCenter{Paint: solid, Angle: 0.5, CenterX: 10, CenterY: 0},
 			// (0,0)->(10,-10), (10,10)->(0,0) => [0,10]x[-10,0]
-			insideX:  5, insideY: -5,
+			insideX: 5, insideY: -5,
 			outsideX: 5, outsideY: 5,
 		},
 		{
-			name:     "PaintSkew_45deg",
-			paint:    &color.PaintSkew{Paint: solid, XSkewAngle: 0.25, YSkewAngle: 0},
+			name:  "PaintSkew_45deg",
+			paint: &color.PaintSkew{Paint: solid, XSkewAngle: 0.25, YSkewAngle: 0},
 			// x' = x + tan(-45°)*y = x - y: at y=8, x spans [-8, 2]
-			insideX:  -4, insideY: 8,
+			insideX: -4, insideY: 8,
 			outsideX: 8, outsideY: 8,
 		},
 		{
-			name:     "PaintSkewAroundCenter",
-			paint:    &color.PaintSkewAroundCenter{Paint: solid, XSkewAngle: 0, YSkewAngle: 0.25, CenterX: 0, CenterY: 0},
+			name:  "PaintSkewAroundCenter",
+			paint: &color.PaintSkewAroundCenter{Paint: solid, XSkewAngle: 0, YSkewAngle: 0.25, CenterX: 0, CenterY: 0},
 			// y' = y + tan(+45°)*x = y + x: at x=8, y spans [8, 18]
-			insideX:  8, insideY: 14,
+			insideX: 8, insideY: 14,
 			outsideX: 8, outsideY: 2,
 		},
 		{
@@ -577,14 +577,14 @@ func TestRenderCOLRv1_AllTransformPaints(t *testing.T) {
 				Transform: color.Affine2x3{XX: 2, XY: 0, YX: 0, YY: 2, DX: 30, DY: 10},
 			},
 			// [0,10]x[0,10] -> [30,50]x[10,30]
-			insideX:  40, insideY: 20,
+			insideX: 40, insideY: 20,
 			outsideX: 5, outsideY: 5,
 		},
 		{
-			name:     "PaintScale_NegativeMirror",
-			paint:    &color.PaintScale{Paint: solid, ScaleX: -1, ScaleY: 1},
+			name:  "PaintScale_NegativeMirror",
+			paint: &color.PaintScale{Paint: solid, ScaleX: -1, ScaleY: 1},
 			// [0,10]x[0,10] -> [-10,0]x[0,10]
-			insideX:  -5, insideY: 5,
+			insideX: -5, insideY: 5,
 			outsideX: 5, outsideY: 5,
 		},
 	}
@@ -681,8 +681,8 @@ func TestRenderCOLRv1_VariablePaintDeltas(t *testing.T) {
 				StartGlyphID: 2,
 				EndGlyphID:   2,
 				ClipBox: &color.ClipBox{
-					Format:       2,
-					XMin:         0, YMin: 0, XMax: 10, YMax: 10,
+					Format: 2,
+					XMin:   0, YMin: 0, XMax: 10, YMax: 10,
 					VarIndexBase: 1, // xMin+20, yMin+10, xMax+16384(clamped), yMax+... -> let's use exact deltas
 				},
 			},
@@ -716,15 +716,15 @@ func TestRenderCOLRv1_VariablePaintDeltas(t *testing.T) {
 	varPaints := []color.Paint{
 		&color.PaintVarLinearGradient{
 			ColorLine: color.ColorLine{ColorStops: []color.ColorStop{{StopOffset: 0, PaletteIndex: 0, Alpha: 1, VarIndexBase: color.NoVariationIndex}, {StopOffset: 1, PaletteIndex: 1, Alpha: 1, VarIndexBase: color.NoVariationIndex}}},
-			X0: 0, Y0: 0, X1: 20, Y1: 0, X2: 0, Y2: 20, VarIndexBase: color.NoVariationIndex,
+			X0:        0, Y0: 0, X1: 20, Y1: 0, X2: 0, Y2: 20, VarIndexBase: color.NoVariationIndex,
 		},
 		&color.PaintVarRadialGradient{
 			ColorLine: color.ColorLine{ColorStops: []color.ColorStop{{StopOffset: 0, PaletteIndex: 0, Alpha: 1, VarIndexBase: color.NoVariationIndex}, {StopOffset: 1, PaletteIndex: 1, Alpha: 1, VarIndexBase: color.NoVariationIndex}}},
-			X0: 20, Y0: 20, R0: 0, X1: 20, Y1: 20, R1: 20, VarIndexBase: color.NoVariationIndex,
+			X0:        20, Y0: 20, R0: 0, X1: 20, Y1: 20, R1: 20, VarIndexBase: color.NoVariationIndex,
 		},
 		&color.PaintVarSweepGradient{
 			ColorLine: color.ColorLine{ColorStops: []color.ColorStop{{StopOffset: 0, PaletteIndex: 0, Alpha: 1, VarIndexBase: color.NoVariationIndex}, {StopOffset: 1, PaletteIndex: 1, Alpha: 1, VarIndexBase: color.NoVariationIndex}}},
-			CenterX: 20, CenterY: 20, StartAngle: 0, EndAngle: 1, VarIndexBase: color.NoVariationIndex,
+			CenterX:   20, CenterY: 20, StartAngle: 0, EndAngle: 1, VarIndexBase: color.NoVariationIndex,
 		},
 		&color.PaintVarTransform{Paint: &color.PaintGlyph{GlyphID: 1, Paint: &color.PaintSolid{PaletteIndex: 0, Alpha: 1}}, Transform: color.Affine2x3{XX: 1, YY: 1}, VarIndexBase: 4},
 		&color.PaintVarScale{Paint: &color.PaintGlyph{GlyphID: 1, Paint: &color.PaintSolid{PaletteIndex: 0, Alpha: 1}}, ScaleX: 1, ScaleY: 1, VarIndexBase: color.NoVariationIndex},
@@ -811,7 +811,7 @@ func TestRenderCOLRv1_LayersColrGlyphAndClipBox(t *testing.T) {
 		GlyphID: 11,
 		Paint: &color.PaintGlyph{
 			GlyphID: 1, // [0,10]x[0,10]
-			Paint: &color.PaintColrLayers{FirstLayerIndex: 0, NumLayers: 2},
+			Paint:   &color.PaintColrLayers{FirstLayerIndex: 0, NumLayers: 2},
 		},
 	}
 	nested, err := colr.RenderGlyph(cpal, 11, color.RenderOptions{
@@ -1202,12 +1202,12 @@ func TestRenderCOLRv1_AdversarialDegeneratesExtremeTransformsAndOversizedClipBox
 		// Zero-area collinear linear gradient:
 		&color.PaintLinearGradient{
 			ColorLine: color.ColorLine{ColorStops: []color.ColorStop{{StopOffset: 0, PaletteIndex: 0, Alpha: 1}, {StopOffset: 1, PaletteIndex: 1, Alpha: 1}}},
-			X0: 0, Y0: 0, X1: 10, Y1: 10, X2: 20, Y2: 20,
+			X0:        0, Y0: 0, X1: 10, Y1: 10, X2: 20, Y2: 20,
 		},
 		// Zero-span sweep gradient with Repeat:
 		&color.PaintSweepGradient{
 			ColorLine: color.ColorLine{Extend: color.ExtendRepeat, ColorStops: []color.ColorStop{{StopOffset: 0, PaletteIndex: 0, Alpha: 1}, {StopOffset: 1, PaletteIndex: 1, Alpha: 1}}},
-			CenterX: 16, CenterY: 16, StartAngle: 0.25, EndAngle: 0.25,
+			CenterX:   16, CenterY: 16, StartAngle: 0.25, EndAngle: 0.25,
 		},
 		// Empty color line:
 		&color.PaintLinearGradient{X0: 0, Y0: 0, X1: 10, Y1: 0, X2: 0, Y2: 10},
@@ -1474,8 +1474,9 @@ func TestRenderCOLRv1_PaintCompositeSurfaceMemoryBudgetAndTightRegion(t *testing
 	}
 
 	// 3. Tight-region allocation: a 16x16 PaintGlyph wrapping an 8-deep PaintComposite
-	//    inside a 1024x1024 canvas MUST succeed under a strict 1 MiB budget because
-	//    both the glyph mask and every composite temp surface are sized to the 16x16 active region!
+	//    inside a 1024x1024 canvas MUST succeed under a 21 MiB budget (root dst 16 MiB +
+	//    output RGBA 4 MiB + tiny 16x16 glyph mask and composite temp surfaces ~32 KiB;
+	//    an untight composite surface would require >= 32 MiB and fail).
 	loader := mapLoader(map[uint16]api.Outline{
 		1: rectOutline(500, 500, 516, 516),
 	})
@@ -1495,10 +1496,10 @@ func TestRenderCOLRv1_PaintCompositeSurfaceMemoryBudgetAndTightRegion(t *testing
 		Canvas:                &largeCanvas,
 		OutlineLoader:         loader,
 		Rasterizer:            raster.NewSmoothRasterizer(),
-		MaxSurfaceMemoryBytes: 1 << 20,
+		MaxSurfaceMemoryBytes: 21 << 20,
 	})
 	if err != nil {
-		t.Fatalf("tight-region PaintGlyph+PaintComposite failed under 1 MiB budget: %v", err)
+		t.Fatalf("tight-region PaintGlyph+PaintComposite failed under 21 MiB budget: %v", err)
 	}
 	// Y-up (508, 508) -> top-down (508, 1024-1-508) = (508, 515) must be painted; (10, 10) empty.
 	if p := tightImg.At(508, 515); p.A != 255 {

@@ -32,10 +32,16 @@ const (
 	maxBDFBitmapDimension  = maxBitmapFontGlyphDim
 	maxBDFBitmapPixels     = maxBitmapFontGlyphBytes
 	maxBDFGlyphs           = 1 << 20
+	maxBDFProperties       = 4096
+	maxBDFNameBytes        = 4096
+	maxBDFStringBytes      = 4 << 20
 )
 
 // ParseBDF parses a BDF font from the provided reader.
 func ParseBDF(r io.Reader) (*BDF, error) {
+	if r == nil {
+		return nil, fmt.Errorf("nil BDF reader")
+	}
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 4096), maxBDFScannerLineBytes)
 	bdf := &BDF{
@@ -44,9 +50,20 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 	}
 
 	var currentGlyph *BDFGlyph
+	var hasBBX bool
+	var glyphBlocksParsed int
 	var totalBitmapBytes uint64
+	var totalStringBytes uint64
 	inBitmap := false
 	y := 0
+
+	addStringBytes := func(n int) error {
+		if n < 0 || uint64(n) > maxBDFStringBytes || totalStringBytes > maxBDFStringBytes-uint64(n) {
+			return fmt.Errorf("BDF cumulative string size exceeds limit %d", maxBDFStringBytes)
+		}
+		totalStringBytes += uint64(n)
+		return nil
+	}
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -62,6 +79,7 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 		if inBitmap {
 			if fields[0] == "ENDCHAR" {
 				inBitmap = false
+				hasBBX = false
 				if currentGlyph != nil {
 					bdf.Glyphs[currentGlyph.Encoding] = currentGlyph
 					currentGlyph = nil
@@ -77,16 +95,23 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 			if currentGlyph != nil && currentGlyph.Bitmap != nil {
 				buffer := currentGlyph.Bitmap.GetBuffer()
 				pitch := currentGlyph.Bitmap.GetPitch()
-				if y < currentGlyph.Bitmap.GetRows() {
+				if pitch > 0 && y >= 0 && y < currentGlyph.Bitmap.GetRows() {
 					width := currentGlyph.BBX[0]
+					if bmWidth := currentGlyph.Bitmap.GetWidth(); width > bmWidth {
+						width = bmWidth
+					}
 					for i := 0; i < width; i++ {
+						idx := y*pitch + i
+						if idx < 0 || idx >= len(buffer) {
+							break
+						}
 						byteIdx := i / 8
 						bitIdx := 7 - (i % 8)
 						if byteIdx < len(data) {
 							if (data[byteIdx] & (1 << bitIdx)) != 0 {
-								buffer[y*pitch+i] = 255
+								buffer[idx] = 255
 							} else {
-								buffer[y*pitch+i] = 0
+								buffer[idx] = 0
 							}
 						}
 					}
@@ -101,7 +126,14 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 			// skip
 		case "FONT":
 			if len(fields) > 1 {
-				bdf.Name = strings.Join(fields[1:], " ")
+				name := strings.Join(fields[1:], " ")
+				if len(name) > maxBDFNameBytes {
+					return nil, fmt.Errorf("BDF FONT name length %d exceeds limit %d", len(name), maxBDFNameBytes)
+				}
+				if err := addStringBytes(len(name)); err != nil {
+					return nil, err
+				}
+				bdf.Name = name
 			}
 		case "STARTPROPERTIES":
 			// Properties parsing could be more robust
@@ -110,11 +142,20 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 		case "CHARS":
 			// skip
 		case "STARTCHAR":
-			if len(bdf.Glyphs) >= maxBDFGlyphs {
+			if glyphBlocksParsed >= maxBDFGlyphs || len(bdf.Glyphs) >= maxBDFGlyphs {
 				return nil, fmt.Errorf("BDF glyph count exceeds limit %d", maxBDFGlyphs)
 			}
+			name := strings.Join(fields[1:], " ")
+			if len(name) > maxBDFNameBytes {
+				return nil, fmt.Errorf("BDF glyph name length %d exceeds limit %d", len(name), maxBDFNameBytes)
+			}
+			if err := addStringBytes(len(name)); err != nil {
+				return nil, err
+			}
+			glyphBlocksParsed++
+			hasBBX = false
 			currentGlyph = &BDFGlyph{
-				Name: strings.Join(fields[1:], " "),
+				Name: name,
 			}
 		case "ENCODING":
 			if currentGlyph == nil {
@@ -131,31 +172,37 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 			if currentGlyph == nil {
 				return nil, fmt.Errorf("BDF BBX outside STARTCHAR")
 			}
-			if len(fields) >= 5 {
-				for i := 0; i < 4; i++ {
-					val, err := strconv.Atoi(fields[i+1])
-					if err != nil {
-						return nil, fmt.Errorf("invalid BDF BBX value %q: %w", fields[i+1], err)
-					}
-					currentGlyph.BBX[i] = val
+			if hasBBX {
+				return nil, fmt.Errorf("duplicate BDF BBX in glyph %q", currentGlyph.Name)
+			}
+			if len(fields) < 5 {
+				return nil, fmt.Errorf("invalid BDF BBX entry")
+			}
+			for i := 0; i < 4; i++ {
+				val, err := strconv.Atoi(fields[i+1])
+				if err != nil {
+					return nil, fmt.Errorf("invalid BDF BBX value %q: %w", fields[i+1], err)
 				}
-				w, h := currentGlyph.BBX[0], currentGlyph.BBX[1]
-				if w < 0 || h < 0 || w > maxBDFBitmapDimension || h > maxBDFBitmapDimension {
-					return nil, fmt.Errorf("BDF BBX dimensions %dx%d out of bounds", w, h)
-				}
-				glyphBytes := uint64(w) * uint64(h)
-				if glyphBytes > maxBDFBitmapPixels {
-					return nil, fmt.Errorf("BDF BBX bitmap size %d exceeds per-glyph limit %d", glyphBytes, maxBDFBitmapPixels)
-				}
-				if glyphBytes > maxBitmapFontTotalBytes || totalBitmapBytes > maxBitmapFontTotalBytes-glyphBytes {
-					return nil, fmt.Errorf("BDF cumulative bitmap allocation exceeds limit %d", maxBitmapFontTotalBytes)
-				}
-				if w > 0 && h > 0 {
-					totalBitmapBytes += glyphBytes
-					bm := core.NewBitmap(w, h)
-					bm.SetPixelMode(api.MODE_MONO)
-					currentGlyph.Bitmap = bm
-				}
+				currentGlyph.BBX[i] = val
+			}
+			w, h := currentGlyph.BBX[0], currentGlyph.BBX[1]
+			if w < 0 || h < 0 || w > maxBDFBitmapDimension || h > maxBDFBitmapDimension {
+				return nil, fmt.Errorf("BDF BBX dimensions %dx%d out of bounds", w, h)
+			}
+			glyphBytes := uint64(w) * uint64(h)
+			if glyphBytes > maxBDFBitmapPixels {
+				return nil, fmt.Errorf("BDF BBX bitmap size %d exceeds per-glyph limit %d", glyphBytes, maxBDFBitmapPixels)
+			}
+			if glyphBytes > maxBitmapFontTotalBytes || totalBitmapBytes > maxBitmapFontTotalBytes-glyphBytes {
+				return nil, fmt.Errorf("BDF cumulative bitmap allocation exceeds limit %d", maxBitmapFontTotalBytes)
+			}
+			hasBBX = true
+			currentGlyph.Bitmap = nil
+			if w > 0 && h > 0 {
+				totalBitmapBytes += glyphBytes
+				bm := core.NewBitmap(w, h)
+				bm.SetPixelMode(api.MODE_MONO)
+				currentGlyph.Bitmap = bm
 			}
 		case "BITMAP":
 			if currentGlyph == nil {
@@ -168,11 +215,20 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 				bdf.Glyphs[currentGlyph.Encoding] = currentGlyph
 			}
 			currentGlyph = nil
+			hasBBX = false
 		case "ENDFONT":
 			return bdf, nil
 		default:
 			if len(fields) >= 2 {
-				bdf.Properties[fields[0]] = strings.Join(fields[1:], " ")
+				key := fields[0]
+				val := strings.Join(fields[1:], " ")
+				if _, exists := bdf.Properties[key]; !exists && len(bdf.Properties) >= maxBDFProperties {
+					return nil, fmt.Errorf("BDF property count exceeds limit %d", maxBDFProperties)
+				}
+				if err := addStringBytes(len(key) + len(val)); err != nil {
+					return nil, err
+				}
+				bdf.Properties[key] = val
 			}
 		}
 	}

@@ -255,6 +255,7 @@ func resolveExtensionLookup(data []byte, lookup *LookupTable, disallowedType uin
 	var resolvedOffsets []int
 	var resolvedOffsets16 []uint16
 	allFit16 := true
+	seenOffsets := make(map[int]struct{})
 
 	for _, off := range lookup.getSubtableOffsets() {
 		if !hasBytesAt(data, off, 8) {
@@ -279,6 +280,10 @@ func resolveExtensionLookup(data []byte, lookup *LookupTable, disallowedType uin
 		if !ok || !hasBytesAt(data, subtableOffset, 2) {
 			continue
 		}
+		if _, dup := seenOffsets[subtableOffset]; dup {
+			continue
+		}
+		seenOffsets[subtableOffset] = struct{}{}
 		resolvedOffsets = append(resolvedOffsets, subtableOffset)
 		if subtableOffset <= 0xffff {
 			resolvedOffsets16 = append(resolvedOffsets16, uint16(subtableOffset))
@@ -672,17 +677,29 @@ func ParseLookupList(data []byte, offset uint16) (*LookupList, error) {
 	if !hasTableBytes(data, offset, 2+int(count)*2) {
 		return nil, fmt.Errorf("lookup list too short")
 	}
+	const maxLookupListTotalSubtables = 1 << 18
 	lookups := make([]*LookupTable, int(count))
+	lookupCache := make(map[int]*LookupTable)
+	totalSubtables := 0
 	for i := 0; i < int(count); i++ {
 		off := binary.BigEndian.Uint16(d[2+i*2 : 4+i*2])
 		lookupOffset, ok := resolveOffset(int(offset), off)
 		if !ok {
 			return nil, fmt.Errorf("lookup table offset overflow")
 		}
+		if cached, ok := lookupCache[lookupOffset]; ok {
+			lookups[i] = cached
+			continue
+		}
 		lookup, err := parseLookupTableAt(data, lookupOffset)
 		if err != nil {
 			return nil, err
 		}
+		totalSubtables += len(lookup.subtableOffsets)
+		if totalSubtables > maxLookupListTotalSubtables {
+			return nil, fmt.Errorf("lookup list total subtables exceed limit %d", maxLookupListTotalSubtables)
+		}
+		lookupCache[lookupOffset] = lookup
 		lookups[i] = lookup
 	}
 	return &LookupList{Lookups: lookups}, nil
@@ -705,17 +722,31 @@ func parseLookupTableAt(data []byte, offset int) (*LookupTable, error) {
 	if !hasBytesAt(data, offset, 6+int(count)*2) {
 		return nil, fmt.Errorf("lookup table too short for subtables")
 	}
-	lt.SubtableOffsets = make([]uint16, int(count))
-	lt.subtableOffsets = make([]int, int(count))
-	for i := 0; i < int(count); i++ {
-		subtableOffset := binary.BigEndian.Uint16(d[6+i*2 : 8+i*2])
-		resolvedOffset, ok := resolveOffset(offset, subtableOffset)
-		if !ok {
-			return nil, fmt.Errorf("lookup subtable offset overflow")
+	if count > 0 {
+		lt.SubtableOffsets = make([]uint16, 0, int(count))
+		lt.subtableOffsets = make([]int, 0, int(count))
+		var seen map[int]struct{}
+		if count > 1 {
+			seen = make(map[int]struct{}, int(count))
 		}
-		lt.subtableOffsets[i] = resolvedOffset
-		if resolvedOffset <= 0xffff {
-			lt.SubtableOffsets[i] = uint16(resolvedOffset)
+		for i := 0; i < int(count); i++ {
+			subtableOffset := binary.BigEndian.Uint16(d[6+i*2 : 8+i*2])
+			resolvedOffset, ok := resolveOffset(offset, subtableOffset)
+			if !ok {
+				return nil, fmt.Errorf("lookup subtable offset overflow")
+			}
+			if seen != nil {
+				if _, dup := seen[resolvedOffset]; dup {
+					continue
+				}
+				seen[resolvedOffset] = struct{}{}
+			}
+			lt.subtableOffsets = append(lt.subtableOffsets, resolvedOffset)
+			if resolvedOffset <= 0xffff {
+				lt.SubtableOffsets = append(lt.SubtableOffsets, uint16(resolvedOffset))
+			} else {
+				lt.SubtableOffsets = append(lt.SubtableOffsets, 0)
+			}
 		}
 	}
 	if lt.Flag&lookupFlagUseMarkFilteringSet != 0 {
@@ -1034,6 +1065,10 @@ type parsedContextSubtable struct {
 }
 
 func (s *parsedContextSubtable) matchAt(gdef *GDEF, lookup *LookupTable, glyphs []int, index int, limit int) (*contextSubstRule, []int, bool) {
+	return s.matchAtBudgeted(gdef, lookup, glyphs, index, limit, nil)
+}
+
+func (s *parsedContextSubtable) matchAtBudgeted(gdef *GDEF, lookup *LookupTable, glyphs []int, index int, limit int, consumeOp func() bool) (*contextSubstRule, []int, bool) {
 	if !s.valid || index < 0 || index >= len(glyphs) {
 		return nil, nil, false
 	}
@@ -1049,6 +1084,9 @@ func (s *parsedContextSubtable) matchAt(gdef *GDEF, lookup *LookupTable, glyphs 
 		}
 		rules := s.ruleSets[covIdx]
 		for _, rule := range rules {
+			if consumeOp != nil && !consumeOp() {
+				return nil, nil, false
+			}
 			if inputIndexes, ok := rule.matchIndexes(gdef, lookup, glyphs, index, limit); ok {
 				return rule, inputIndexes, true
 			}
@@ -1067,12 +1105,18 @@ func (s *parsedContextSubtable) matchAt(gdef *GDEF, lookup *LookupTable, glyphs 
 		}
 		rules := s.ruleSets[cls]
 		for _, rule := range rules {
+			if consumeOp != nil && !consumeOp() {
+				return nil, nil, false
+			}
 			if inputIndexes, ok := rule.matchIndexes(gdef, lookup, glyphs, index, limit); ok {
 				return rule, inputIndexes, true
 			}
 		}
 		return nil, nil, false
 	case 3:
+		if consumeOp != nil && !consumeOp() {
+			return nil, nil, false
+		}
 		if inputIndexes, ok := s.format3Rule.matchIndexes(gdef, lookup, glyphs, index, limit); ok {
 			return &s.format3Rule, inputIndexes, true
 		}
@@ -1080,6 +1124,12 @@ func (s *parsedContextSubtable) matchAt(gdef *GDEF, lookup *LookupTable, glyphs 
 	default:
 		return nil, nil, false
 	}
+}
+
+// LayoutOpBudget returns the operation budget allocated for shaping a text of
+// totalLen glyphs across runs.
+func LayoutOpBudget(totalLen int) int {
+	return layoutOpBudget(totalLen)
 }
 
 func parseCoverageAtData(data []byte, base int, rel uint16) (CoverageTable, bool) {

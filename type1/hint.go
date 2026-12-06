@@ -147,6 +147,9 @@ func hintType1DesignOutline(outline *core.Outline, font *Font, result *CharStrin
 
 	blues := buildType1BlueZones(font, yScale16)
 	groups := type1HintGroupsForResult(result)
+	if len(groups) > maxType1HintGroups {
+		groups = groups[:maxType1HintGroups]
+	}
 	hmaps := make([]type1HintMap, len(groups))
 	for i, group := range groups {
 		var initial *type1HintMap
@@ -290,6 +293,18 @@ func newType1BlueZones(
 	blueShift, blueFuzz int,
 	yScale16 int64,
 ) type1BlueZones {
+	if len(blueValues) > maxType1BlueValues {
+		blueValues = blueValues[:maxType1BlueValues]
+	}
+	if len(otherBlues) > maxType1OtherBlues {
+		otherBlues = otherBlues[:maxType1OtherBlues]
+	}
+	if len(familyBlues) > maxType1BlueValues {
+		familyBlues = familyBlues[:maxType1BlueValues]
+	}
+	if len(familyOtherBlues) > maxType1OtherBlues {
+		familyOtherBlues = familyOtherBlues[:maxType1OtherBlues]
+	}
 	blueScale16 := type1FloatTo16Dot16(blueScale)
 	suppress := yScale16 < blueScale16
 	var boost int64
@@ -453,6 +468,9 @@ func buildType1HintMap(stems []CharStringStemHint, blues type1BlueZones, yScale1
 		ghostBot bool
 	}
 
+	if len(stems) > maxType1StemsPerGroup {
+		stems = stems[:maxType1StemsPerGroup]
+	}
 	recs := make([]stemRec, 0, len(stems))
 	for _, s := range stems {
 		if s.Orientation != CharStringStemHorizontal {
@@ -495,18 +513,22 @@ func buildType1HintMap(stems []CharStringStemHint, blues type1BlueZones, yScale1
 
 	var hm type1HintMap
 	insertPair := func(botCS, topCS, dsB, dsT int64, isGhost bool) {
-		for _, e := range hm.edges {
-			if botCS <= e.cs && e.cs <= topCS {
-				return
-			}
-		}
-		hm.edges = append(hm.edges, type1HintEdge{cs: botCS, ds: dsB})
-		if !isGhost && topCS > botCS {
-			hm.edges = append(hm.edges, type1HintEdge{cs: topCS, ds: dsT})
-		}
-		sort.Slice(hm.edges, func(i, j int) bool {
-			return hm.edges[i].cs < hm.edges[j].cs
+		idx := sort.Search(len(hm.edges), func(i int) bool {
+			return hm.edges[i].cs >= botCS
 		})
+		if idx < len(hm.edges) && hm.edges[idx].cs <= topCS {
+			return
+		}
+		if !isGhost && topCS > botCS {
+			hm.edges = append(hm.edges, type1HintEdge{}, type1HintEdge{})
+			copy(hm.edges[idx+2:], hm.edges[idx:])
+			hm.edges[idx] = type1HintEdge{cs: botCS, ds: dsB}
+			hm.edges[idx+1] = type1HintEdge{cs: topCS, ds: dsT}
+		} else {
+			hm.edges = append(hm.edges, type1HintEdge{})
+			copy(hm.edges[idx+1:], hm.edges[idx:])
+			hm.edges[idx] = type1HintEdge{cs: botCS, ds: dsB}
+		}
 	}
 
 	// Pass 1: blue-zone-locked stems establish the primary alignment anchors.
@@ -591,18 +613,22 @@ func (hm type1HintMap) mapY(cs, yScale16 int64) int64 {
 	if cs >= hm.edges[n-1].cs {
 		return hm.edges[n-1].ds + type1MulFix64(cs-hm.edges[n-1].cs, yScale16)
 	}
-	for i := 0; i < n-1; i++ {
-		e0 := hm.edges[i]
-		e1 := hm.edges[i+1]
-		if cs < e1.cs {
-			if cs == e0.cs || e1.cs == e0.cs {
-				return e0.ds
-			}
-			scale := type1DivFix64(e1.ds-e0.ds, e1.cs-e0.cs)
-			return e0.ds + type1MulFix64(cs-e0.cs, scale)
-		}
+	idx := sort.Search(n, func(i int) bool {
+		return hm.edges[i].cs > cs
+	})
+	if idx <= 0 {
+		return hm.edges[0].ds
 	}
-	return hm.edges[n-1].ds
+	if idx >= n {
+		return hm.edges[n-1].ds
+	}
+	e0 := hm.edges[idx-1]
+	e1 := hm.edges[idx]
+	if cs == e0.cs || e1.cs == e0.cs {
+		return e0.ds
+	}
+	scale := type1DivFix64(e1.ds-e0.ds, e1.cs-e0.cs)
+	return e0.ds + type1MulFix64(cs-e0.cs, scale)
 }
 
 func type1Scale26Dot6To16Dot16(scale int32) int64 {

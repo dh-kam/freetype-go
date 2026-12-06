@@ -1732,3 +1732,77 @@ func TestCorpusCompareSummaryTableExpectedUnexpectedAndStaleGaps(t *testing.T) {
 		t.Fatalf("expected STALE-GAP status in output:\n%s", stdout.String())
 	}
 }
+
+func TestConformanceHardeningInputValidationAndBounds(t *testing.T) {
+	// Negative face index rejected.
+	if _, err := parseDumpOptions("dump", []string{"-font", "a.ttf", "-face", "-1"}, os.Stderr); err == nil {
+		t.Fatal("parseDumpOptions accepted negative -face")
+	}
+
+	// Invalid / out-of-range Unicode codepoints rejected in parseRune.
+	for _, bad := range []string{"U+-1", "U+110000", "0x110000", "#110000", "-5", "1114112"} {
+		if r, err := parseRune(bad); err == nil {
+			t.Fatalf("parseRune(%q) succeeded with rune %U, want error", bad, r)
+		}
+	}
+	if r, err := parseRune("U+10FFFF"); err != nil || r != 0x10FFFF {
+		t.Fatalf("parseRune(U+10FFFF) = %U, %v; want U+10FFFF, nil", r, err)
+	}
+
+	// Glyph range cap enforced without OOM.
+	if _, err := parseGlyphList("0-100000"); err == nil {
+		t.Fatal("parseGlyphList accepted oversized range 0-100000")
+	}
+	var il intList
+	if err := json.Unmarshal([]byte(`["0-40000","0-40000"]`), &il); err == nil {
+		t.Fatal("intList.UnmarshalJSON accepted combined glyph count exceeding cap")
+	}
+
+	// Request JSON cannot write outside CWD via "out".
+	dir := t.TempDir()
+	for _, badOut := range []string{"/tmp/ftgo-escape.json", "../../../tmp/ftgo-escape.json"} {
+		reqPath := filepath.Join(dir, "bad-out.json")
+		if err := os.WriteFile(reqPath, []byte(fmt.Sprintf(`{"font":"a.ttf","out":%q}`, badOut)), 0o600); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+		if _, err := parseDumpOptions("dump", []string{"-request", reqPath}, os.Stderr); err == nil {
+			t.Fatalf("parseDumpOptions accepted unsafe request out=%q", badOut)
+		}
+		// Explicit -out CLI flag overrides request.OutputPath safely.
+		overrideOut := filepath.Join(dir, "explicit.json")
+		opts, err := parseDumpOptions("dump", []string{"-request", reqPath, "-out", overrideOut}, os.Stderr)
+		if err != nil {
+			t.Fatalf("explicit -out override failed: %v", err)
+		}
+		if opts.OutputPath != overrideOut {
+			t.Fatalf("OutputPath = %q, want %q", opts.OutputPath, overrideOut)
+		}
+	}
+
+	// Batch suffix rejects path separators and "..".
+	for _, badSuffix := range []string{"../evil.json", "sub/file.json", `sub\file.json`, ".."} {
+		if _, err := batchOutputPath(dir, "req.json", badSuffix); err == nil {
+			t.Fatalf("batchOutputPath accepted unsafe suffix %q", badSuffix)
+		}
+	}
+
+	// Bounded regular file reader rejects directory and oversized files.
+	if _, err := readBoundedRegularFile(dir, 1024); err == nil {
+		t.Fatal("readBoundedRegularFile accepted directory")
+	}
+	bigFile := filepath.Join(dir, "big.pfb")
+	if err := os.WriteFile(bigFile, bytes.Repeat([]byte("X"), 64), 0o600); err != nil {
+		t.Fatalf("write big file: %v", err)
+	}
+	if _, err := readBoundedRegularFile(bigFile, 32); err == nil {
+		t.Fatal("readBoundedRegularFile accepted file larger than limit")
+	}
+
+	// bitmapRowDiffSummaries bounds row iteration to actual buffer length and avoids overflow.
+	refBmp := BitmapRecord{Rows: 1_000_000_000, Pitch: 1_000_000_000}
+	candBmp := BitmapRecord{Rows: 1_000_000_000, Pitch: 1_000_000_000}
+	rows, diffRows, omitted := bitmapRowDiffSummaries(refBmp, candBmp, []byte{1, 2, 3, 4}, []byte{1, 2, 3, 5})
+	if diffRows != 1 || omitted != 0 || len(rows) != 1 || rows[0] != "row=0 count=1 first_col=3" {
+		t.Fatalf("bitmapRowDiffSummaries huge geometry = rows=%v diffRows=%d omitted=%d", rows, diffRows, omitted)
+	}
+}

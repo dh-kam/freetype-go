@@ -54,6 +54,7 @@ type PCFMetrics struct {
 
 const (
 	maxPCFTableCount      = 4096
+	maxPCFGlyphs          = 1 << 20
 	maxPCFBitmapDimension = maxBitmapFontGlyphDim
 	maxPCFBitmapPixels    = maxBitmapFontGlyphBytes
 )
@@ -88,6 +89,9 @@ func (p *PCF) streamSize() (int64, error) {
 }
 
 func ParsePCF(r io.ReadSeeker) (*PCF, error) {
+	if r == nil {
+		return nil, fmt.Errorf("nil PCF reader")
+	}
 	fileSize, err := r.Seek(0, io.SeekEnd)
 	if err != nil {
 		return nil, err
@@ -207,6 +211,9 @@ func (p *PCF) parseMetrics() error {
 		if err := binary.Read(p.reader, order, &count); err != nil {
 			return err
 		}
+		if count > maxPCFGlyphs {
+			return fmt.Errorf("PCF metrics count %d exceeds limit %d", count, maxPCFGlyphs)
+		}
 		if uint64(count)*12 > avail-8 {
 			return fmt.Errorf("PCF metrics count %d exceeds available bytes %d", count, avail)
 		}
@@ -270,6 +277,9 @@ func (p *PCF) GetBitmaps() ([]api.Bitmap, error) {
 		return nil, err
 	}
 
+	if glyphCount > maxPCFGlyphs {
+		return nil, fmt.Errorf("bitmap glyph count %d exceeds limit %d", glyphCount, maxPCFGlyphs)
+	}
 	if uint64(glyphCount) != uint64(len(p.Metrics)) {
 		return nil, fmt.Errorf("bitmap glyph count %d does not match metrics count %d", glyphCount, len(p.Metrics))
 	}

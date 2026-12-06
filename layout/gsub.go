@@ -208,8 +208,14 @@ func (g *GSUB) ensureCacheLocked() *gsubCache {
 	return g.cache
 }
 
+// GSUBGlyphLimit returns the maximum output glyph count allowed when shaping
+// totalLen input glyphs across runs.
+func GSUBGlyphLimit(totalLen int) int {
+	return gsubGlyphLimit(totalLen)
+}
+
 func (g *GSUB) Substitute(glyphs []int) []int {
-	if g.LookupList == nil {
+	if g == nil || g.LookupList == nil {
 		return glyphs
 	}
 	// If we have features, apply them. Otherwise apply all lookups for simple cases.
@@ -239,7 +245,7 @@ func (g *GSUB) SubstituteDefault(glyphs []int) []int {
 // SubstituteDefaultForScript applies default-on horizontal GSUB features selected
 // for scriptTag (falling back to DFLT/dflt when scriptTag is absent or 0).
 func (g *GSUB) SubstituteDefaultForScript(glyphs []int, scriptTag uint32) []int {
-	if g.LookupList == nil {
+	if g == nil || g.LookupList == nil {
 		return glyphs
 	}
 	if g.FeatureList != nil && len(g.FeatureList.Features) > 0 {
@@ -251,7 +257,7 @@ func (g *GSUB) SubstituteDefaultForScript(glyphs []int, scriptTag uint32) []int 
 }
 
 func (g *GSUB) SubstituteFeatures(glyphs []int, featureIndices []int) []int {
-	if g.LookupList == nil || g.FeatureList == nil {
+	if g == nil || g.LookupList == nil || g.FeatureList == nil {
 		return glyphs
 	}
 
@@ -317,6 +323,13 @@ func (g *GSUB) SubstituteRunInts(glyphs []int, scriptTag uint32, dir Direction, 
 // run and also returns per-glyph ligature component indices (-1 when unassigned)
 // for accurate Mark-to-Ligature GPOS attachment.
 func (g *GSUB) SubstituteRunDetailed(glyphs []int, scriptTag uint32, dir Direction, glyphFeatureMasks []uint32) ([]int, []int) {
+	return g.SubstituteRunDetailedWithBudget(glyphs, scriptTag, dir, glyphFeatureMasks, 0, nil)
+}
+
+// SubstituteRunDetailedWithBudget is like SubstituteRunDetailed, allowing
+// multi-run callers (such as BiDi/fallback shaping) to enforce a shared output
+// glyph cap and operation budget across all runs of a single text string.
+func (g *GSUB) SubstituteRunDetailedWithBudget(glyphs []int, scriptTag uint32, dir Direction, glyphFeatureMasks []uint32, maxOutputGlyphs int, opsBudget *int) ([]int, []int) {
 	if g == nil || g.LookupList == nil || len(glyphs) == 0 {
 		out := make([]int, len(glyphs))
 		copy(out, glyphs)
@@ -326,6 +339,29 @@ func (g *GSUB) SubstituteRunDetailed(glyphs []int, scriptTag uint32, dir Directi
 		out := make([]int, len(glyphs))
 		copy(out, glyphs)
 		return out, nil
+	}
+
+	makeSession := func() *gsubSession {
+		session := newGSUBSession(len(glyphs))
+		if maxOutputGlyphs > 0 && maxOutputGlyphs < session.maxGlyphs {
+			session.maxGlyphs = maxOutputGlyphs
+		}
+		if len(glyphs) > session.maxGlyphs {
+			session.maxGlyphs = len(glyphs)
+		}
+		if opsBudget != nil {
+			if *opsBudget <= 0 {
+				session.opsLeft = 0
+			} else if *opsBudget < session.opsLeft {
+				session.opsLeft = *opsBudget
+			}
+		}
+		return session
+	}
+	syncOps := func(session *gsubSession) {
+		if opsBudget != nil {
+			*opsBudget = session.opsLeft
+		}
 	}
 
 	if scriptTag != TagScriptArab && len(glyphFeatureMasks) == 0 {
@@ -349,7 +385,7 @@ func (g *GSUB) SubstituteRunDetailed(glyphs []int, scriptTag uint32, dir Directi
 				}
 			}
 		}
-		session := newGSUBSession(len(glyphs))
+		session := makeSession()
 		session.initLigComp(len(glyphs))
 		for i, lookup := range g.LookupList.Lookups {
 			if activeLookups[i] {
@@ -359,6 +395,7 @@ func (g *GSUB) SubstituteRunDetailed(glyphs []int, scriptTag uint32, dir Directi
 				out = g.applyLookupSession(lookup, out, session)
 			}
 		}
+		syncOps(session)
 		return out, session.ligComp
 	}
 
@@ -385,7 +422,7 @@ func (g *GSUB) SubstituteRunDetailed(glyphs []int, scriptTag uint32, dir Directi
 
 	out := make([]int, len(glyphs))
 	copy(out, glyphs)
-	session := newGSUBSession(len(glyphs))
+	session := makeSession()
 	session.masks = masks
 	session.initLigComp(len(glyphs))
 
@@ -465,6 +502,7 @@ func (g *GSUB) SubstituteRunDetailed(glyphs []int, scriptTag uint32, dir Directi
 		TagFeatMset: FeatureMaskGlobal,
 	})
 
+	syncOps(session)
 	return out, session.ligComp
 }
 
@@ -659,8 +697,15 @@ func (g *GSUB) applyContextSubtablesAt(
 		return lookupApplyResult{glyphs: glyphs}
 	}
 
+	var consume func() bool
+	if session != nil {
+		consume = session.consumeOp
+	}
 	for si := range subtables {
-		rule, inputIndexes, ok := subtables[si].matchAt(g.GDEF, lookup, glyphs, index, limit)
+		if si > 0 && !session.consumeOp() {
+			break
+		}
+		rule, inputIndexes, ok := subtables[si].matchAtBudgeted(g.GDEF, lookup, glyphs, index, limit, consume)
 		if !ok {
 			continue
 		}
@@ -809,7 +854,7 @@ func (g *GSUB) applyContextLookupAt(lookup *LookupTable, glyphs []int, index int
 		}
 	case 4:
 		subtables := g.getLigatureSubstSubtables(lookup)
-		match, ok := g.firstLigatureSubstitutionFrom(lookup, subtables, glyphs, index, limit)
+		match, ok := g.firstLigatureSubstitutionFrom(lookup, subtables, glyphs, index, limit, session)
 		if !ok {
 			return lookupApplyResult{glyphs: glyphs}
 		}
@@ -838,7 +883,7 @@ func (g *GSUB) applyContextLookupAt(lookup *LookupTable, glyphs []int, index int
 		return g.applyContextSubtablesAt(lookup, subtables, glyphs, index, limit, depth, session)
 	case 8:
 		subtables := g.getReverseChainSubtables(lookup)
-		if subst, ok := applyReverseChainSubtablesAt(g.GDEF, lookup, subtables, glyphs, index); ok {
+		if subst, ok := applyReverseChainSubtablesAt(g.GDEF, lookup, subtables, glyphs, index, session); ok {
 			glyphs[index] = subst
 			return lookupApplyResult{
 				glyphs:      glyphs,
@@ -1330,7 +1375,7 @@ func (g *GSUB) applyLigatureSubstSession(lookup *LookupTable, glyphs []int, sess
 			break
 		}
 		if session.glyphMatchesMask(i) {
-			match, ok := g.firstLigatureSubstitutionFrom(lookup, subtables, glyphs, i, len(glyphs))
+			match, ok := g.firstLigatureSubstitutionFrom(lookup, subtables, glyphs, i, len(glyphs), session)
 			if ok {
 				newGlyphs = append(newGlyphs, match.replacement...)
 				newGlyphs = appendSkippedLigatureGlyphs(newGlyphs, glyphs, match.componentIndexes)
@@ -1411,14 +1456,22 @@ func appendSkippedLigatureGlyphs(out []int, glyphs []int, componentIndexes []int
 	return out
 }
 
-func (g *GSUB) firstLigatureSubstitutionFrom(lookup *LookupTable, subtables []parsedLigatureSubstSubtable, glyphs []int, start int, limit int) (ligatureSubstitutionMatch, bool) {
+func (g *GSUB) firstLigatureSubstitutionFrom(lookup *LookupTable, subtables []parsedLigatureSubstSubtable, glyphs []int, start int, limit int, session *gsubSession) (ligatureSubstitutionMatch, bool) {
 	if lookup == nil || start < 0 || start >= len(glyphs) || lookupIgnoresGlyph(g.GDEF, lookup, glyphs[start]) {
 		return ligatureSubstitutionMatch{}, false
 	}
 	if limit > len(glyphs) {
 		limit = len(glyphs)
 	}
+	avail := limit - start
+	if avail <= 0 {
+		return ligatureSubstitutionMatch{}, false
+	}
+	var stackIndexes [16]int
 	for si := range subtables {
+		if si > 0 && !session.consumeOp() {
+			return ligatureSubstitutionMatch{}, false
+		}
 		st := &subtables[si]
 		covIdx := st.coverage.GetIndex(glyphs[start])
 		if covIdx < 0 || covIdx >= int(st.ligSetCount) {
@@ -1437,6 +1490,9 @@ func (g *GSUB) firstLigatureSubstitutionFrom(lookup *LookupTable, subtables []pa
 		}
 
 		for i := 0; i < int(ligCount); i++ {
+			if i > 0 && !session.consumeOp() {
+				return ligatureSubstitutionMatch{}, false
+			}
 			ligRel := binary.BigEndian.Uint16(ligSetData[2+i*2 : 4+i*2])
 			ligOffset, ok := resolveOffset(ligSetOffset, ligRel)
 			if !ok || !hasBytesAt(g.Data, ligOffset, 4) {
@@ -1444,28 +1500,35 @@ func (g *GSUB) firstLigatureSubstitutionFrom(lookup *LookupTable, subtables []pa
 			}
 			ligData := g.Data[ligOffset:]
 			ligGlyph := binary.BigEndian.Uint16(ligData[0:2])
-			compCount := binary.BigEndian.Uint16(ligData[2:4])
-			if compCount == 0 {
+			compCount := int(binary.BigEndian.Uint16(ligData[2:4]))
+			if compCount == 0 || compCount > avail {
 				continue
 			}
-			if !hasBytesAt(g.Data, ligOffset, 4+(int(compCount)-1)*2) {
+			if !hasBytesAt(g.Data, ligOffset, 4+(compCount-1)*2) {
 				continue
 			}
 
 			match := true
-			componentIndexes := make([]int, int(compCount))
-			componentIndexes[0] = start
+			var compBuf []int
+			if compCount <= len(stackIndexes) {
+				compBuf = stackIndexes[:compCount]
+			} else {
+				compBuf = make([]int, compCount)
+			}
+			compBuf[0] = start
 			componentIndex := start
-			for j := 1; j < int(compCount); j++ {
+			for j := 1; j < compCount; j++ {
 				componentGlyph := binary.BigEndian.Uint16(ligData[4+(j-1)*2 : 6+(j-1)*2])
 				componentIndex = nextLookupGlyphIndex(g.GDEF, lookup, glyphs, componentIndex+1)
 				if componentIndex < 0 || componentIndex >= limit || glyphs[componentIndex] != int(componentGlyph) {
 					match = false
 					break
 				}
-				componentIndexes[j] = componentIndex
+				compBuf[j] = componentIndex
 			}
 			if match {
+				componentIndexes := make([]int, compCount)
+				copy(componentIndexes, compBuf)
 				return ligatureSubstitutionMatch{
 					replacement:      []int{int(ligGlyph)},
 					componentIndexes: componentIndexes,
@@ -1529,11 +1592,12 @@ func (g *GSUB) parseReverseChainSubtableAt(off int) parsedReverseChainSubtable {
 	}
 
 	curr := off + 4
-	backtrack, ok := g.readCoverageMatchers(off, &curr)
+	covCache := make(map[uint16]CoverageTable)
+	backtrack, ok := g.readCoverageMatchers(off, &curr, covCache)
 	if !ok {
 		return parsedReverseChainSubtable{}
 	}
-	lookahead, ok := g.readCoverageMatchers(off, &curr)
+	lookahead, ok := g.readCoverageMatchers(off, &curr, covCache)
 	if !ok || !hasBytesAt(g.Data, curr, 2) {
 		return parsedReverseChainSubtable{}
 	}
@@ -1556,11 +1620,14 @@ func (g *GSUB) parseReverseChainSubtableAt(off int) parsedReverseChainSubtable {
 	}
 }
 
-func applyReverseChainSubtablesAt(gdef *GDEF, lookup *LookupTable, subtables []parsedReverseChainSubtable, glyphs []int, index int) (int, bool) {
+func applyReverseChainSubtablesAt(gdef *GDEF, lookup *LookupTable, subtables []parsedReverseChainSubtable, glyphs []int, index int, session *gsubSession) (int, bool) {
 	if index < 0 || index >= len(glyphs) || lookupIgnoresGlyph(gdef, lookup, glyphs[index]) {
 		return 0, false
 	}
 	for si := range subtables {
+		if si > 0 && !session.consumeOp() {
+			return 0, false
+		}
 		st := &subtables[si]
 		coverageIndex := st.coverage.GetIndex(glyphs[index])
 		if coverageIndex < 0 || coverageIndex >= len(st.substitutes) {
@@ -1596,7 +1663,7 @@ func (g *GSUB) applyReverseChainingContextSingleSubstSession(lookup *LookupTable
 		if !session.glyphMatchesMask(i) {
 			continue
 		}
-		if subst, ok := applyReverseChainSubtablesAt(g.GDEF, lookup, subtables, out, i); ok {
+		if subst, ok := applyReverseChainSubtablesAt(g.GDEF, lookup, subtables, out, i, session); ok {
 			out[i] = subst
 		}
 	}
@@ -1604,7 +1671,7 @@ func (g *GSUB) applyReverseChainingContextSingleSubstSession(lookup *LookupTable
 	return out
 }
 
-func (g *GSUB) readCoverageMatchers(base int, curr *int) ([]glyphMatcher, bool) {
+func (g *GSUB) readCoverageMatchers(base int, curr *int, covCache map[uint16]CoverageTable) ([]glyphMatcher, bool) {
 	if !hasBytesAt(g.Data, *curr, 2) {
 		return nil, false
 	}
@@ -1616,9 +1683,14 @@ func (g *GSUB) readCoverageMatchers(base int, curr *int) ([]glyphMatcher, bool) 
 	matchers := make([]glyphMatcher, int(count))
 	for i := 0; i < int(count); i++ {
 		coverageRel := binary.BigEndian.Uint16(g.Data[*curr+i*2 : *curr+i*2+2])
-		coverage, ok := parseCoverageAtData(g.Data, base, coverageRel)
-		if !ok {
-			return nil, false
+		coverage, cached := covCache[coverageRel]
+		if !cached {
+			var ok bool
+			coverage, ok = parseCoverageAtData(g.Data, base, coverageRel)
+			if !ok {
+				return nil, false
+			}
+			covCache[coverageRel] = coverage
 		}
 		matchers[i] = coverageGlyphMatcher{coverage: coverage}
 	}
@@ -1719,28 +1791,48 @@ func (g *GSUB) CollectOutputGlyphsForScripts(scriptTags []uint32) []int {
 		}
 	}
 
-	seenGlyphs := make(map[int]struct{})
+	const maxCollectSteps = 262144
+	var seenGlyphs [65536]bool
+	seenCount := 0
+	stepsLeft := maxCollectSteps
 	addGlyph := func(gid int) {
-		if gid >= 0 {
-			seenGlyphs[gid] = struct{}{}
+		if gid >= 0 && gid < len(seenGlyphs) && !seenGlyphs[gid] {
+			seenGlyphs[gid] = true
+			seenCount++
 		}
+	}
+	consumeStep := func() bool {
+		if seenCount >= len(seenGlyphs) || stepsLeft <= 0 {
+			return false
+		}
+		stepsLeft--
+		return true
 	}
 	forEachCoverageGlyph := func(cov CoverageTable, fn func(gid int)) {
 		switch c := cov.(type) {
 		case *CoverageFormat1:
 			for _, g16 := range c.Glyphs {
+				if !consumeStep() {
+					return
+				}
 				fn(int(g16))
 			}
 		case *CoverageFormat2:
 			for _, rng := range c.Ranges {
+				if !consumeStep() {
+					return
+				}
 				for g32 := uint32(rng.Start); g32 <= uint32(rng.End); g32++ {
+					if !consumeStep() {
+						return
+					}
 					fn(int(g32))
 				}
 			}
 		}
 	}
 
-	for head := 0; head < len(queue); head++ {
+	for head := 0; head < len(queue) && stepsLeft > 0 && seenCount < len(seenGlyphs); head++ {
 		lookup := g.LookupList.Lookups[queue[head]]
 		if lookup == nil {
 			continue
@@ -1755,19 +1847,32 @@ func (g *GSUB) CollectOutputGlyphsForScripts(scriptTags []uint32) []int {
 		switch lookup.Type {
 		case 1: // SingleSubst
 			for _, st := range g.getSingleSubstSubtables(lookup) {
+				if !consumeStep() {
+					break
+				}
 				if st.format == 1 {
 					forEachCoverageGlyph(st.coverage, func(gid int) {
 						addGlyph(int(uint16(int32(gid) + int32(st.delta))))
 					})
 				} else {
 					for _, sub := range st.substitutes {
+						if !consumeStep() {
+							break
+						}
 						addGlyph(int(sub))
 					}
 				}
 			}
 		case 2: // MultipleSubst
+			seenSeq := make(map[int]struct{})
 			for _, st := range g.getMultipleSubstSubtables(lookup) {
+				if !consumeStep() {
+					break
+				}
 				for i := 0; i < int(st.sequenceCount); i++ {
+					if !consumeStep() {
+						break
+					}
 					if !hasBytesAt(g.Data, st.off+6+i*2, 2) {
 						continue
 					}
@@ -1776,18 +1881,32 @@ func (g *GSUB) CollectOutputGlyphsForScripts(scriptTags []uint32) []int {
 					if !ok || !hasBytesAt(g.Data, seqOff, 2) {
 						continue
 					}
+					if _, dup := seenSeq[seqOff]; dup {
+						continue
+					}
+					seenSeq[seqOff] = struct{}{}
 					cnt := int(binary.BigEndian.Uint16(g.Data[seqOff : seqOff+2]))
 					if !hasBytesAt(g.Data, seqOff, 2+cnt*2) {
 						continue
 					}
 					for k := 0; k < cnt; k++ {
+						if !consumeStep() {
+							break
+						}
 						addGlyph(int(binary.BigEndian.Uint16(g.Data[seqOff+2+k*2 : seqOff+4+k*2])))
 					}
 				}
 			}
 		case 3: // AlternateSubst
+			seenAlt := make(map[int]struct{})
 			for _, st := range g.getAlternateSubstSubtables(lookup) {
+				if !consumeStep() {
+					break
+				}
 				for i := 0; i < int(st.alternateSetCount); i++ {
+					if !consumeStep() {
+						break
+					}
 					if !hasBytesAt(g.Data, st.off+6+i*2, 2) {
 						continue
 					}
@@ -1796,18 +1915,33 @@ func (g *GSUB) CollectOutputGlyphsForScripts(scriptTags []uint32) []int {
 					if !ok || !hasBytesAt(g.Data, altOff, 2) {
 						continue
 					}
+					if _, dup := seenAlt[altOff]; dup {
+						continue
+					}
+					seenAlt[altOff] = struct{}{}
 					cnt := int(binary.BigEndian.Uint16(g.Data[altOff : altOff+2]))
 					if !hasBytesAt(g.Data, altOff, 2+cnt*2) {
 						continue
 					}
 					for k := 0; k < cnt; k++ {
+						if !consumeStep() {
+							break
+						}
 						addGlyph(int(binary.BigEndian.Uint16(g.Data[altOff+2+k*2 : altOff+4+k*2])))
 					}
 				}
 			}
 		case 4: // LigatureSubst
+			seenSet := make(map[int]struct{})
+			seenLig := make(map[int]struct{})
 			for _, st := range g.getLigatureSubstSubtables(lookup) {
+				if !consumeStep() {
+					break
+				}
 				for i := 0; i < int(st.ligSetCount); i++ {
+					if !consumeStep() {
+						break
+					}
 					if !hasBytesAt(g.Data, st.off+6+i*2, 2) {
 						continue
 					}
@@ -1816,29 +1950,49 @@ func (g *GSUB) CollectOutputGlyphsForScripts(scriptTags []uint32) []int {
 					if !ok || !hasBytesAt(g.Data, setOff, 2) {
 						continue
 					}
+					if _, dup := seenSet[setOff]; dup {
+						continue
+					}
+					seenSet[setOff] = struct{}{}
 					ligCount := int(binary.BigEndian.Uint16(g.Data[setOff : setOff+2]))
 					if !hasBytesAt(g.Data, setOff, 2+ligCount*2) {
 						continue
 					}
 					for k := 0; k < ligCount; k++ {
+						if !consumeStep() {
+							break
+						}
 						ligRel := binary.BigEndian.Uint16(g.Data[setOff+2+k*2 : setOff+4+k*2])
 						ligOff, ok := resolveOffset(setOff, ligRel)
 						if !ok || !hasBytesAt(g.Data, ligOff, 2) {
 							continue
 						}
+						if _, dup := seenLig[ligOff]; dup {
+							continue
+						}
+						seenLig[ligOff] = struct{}{}
 						addGlyph(int(binary.BigEndian.Uint16(g.Data[ligOff : ligOff+2])))
 					}
 				}
 			}
 		case 5, 6: // Contextual / Chaining Contextual Subst
 			for _, st := range g.getContextualSubtables(lookup, lookup.Type == 6) {
+				if !consumeStep() {
+					break
+				}
 				if st.format == 3 {
 					for _, rec := range st.format3Rule.substRecords {
+						if !consumeStep() {
+							break
+						}
 						enqueueLookup(int(rec.lookupIndex))
 					}
 				} else {
 					for _, rules := range st.ruleSets {
 						for _, rule := range rules {
+							if !consumeStep() {
+								break
+							}
 							if rule == nil {
 								continue
 							}
@@ -1851,19 +2005,27 @@ func (g *GSUB) CollectOutputGlyphsForScripts(scriptTags []uint32) []int {
 			}
 		case 8: // ReverseChainingContextSingleSubst
 			for _, st := range g.getReverseChainSubtables(lookup) {
+				if !consumeStep() {
+					break
+				}
 				for _, sub := range st.substitutes {
+					if !consumeStep() {
+						break
+					}
 					addGlyph(int(sub))
 				}
 			}
 		}
 	}
 
-	if len(seenGlyphs) == 0 {
+	if seenCount == 0 {
 		return nil
 	}
-	out := make([]int, 0, len(seenGlyphs))
-	for gid := range seenGlyphs {
-		out = append(out, gid)
+	out := make([]int, 0, seenCount)
+	for gid, ok := range seenGlyphs {
+		if ok {
+			out = append(out, gid)
+		}
 	}
 	return out
 }

@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -262,4 +265,207 @@ func TestFace_GetUnitsPerEmConcurrentRaceSafe(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = ' '
+	}
+	return len(p), nil
+}
+
+func TestCompanionMetrics_SizeBoundsStemValidationAndSymlinkRejection(t *testing.T) {
+	t.Run("oversized_afm_and_pfm_readers", func(t *testing.T) {
+		if _, err := ReadAFM(io.LimitReader(zeroReader{}, maxAFMBytes+10)); err == nil {
+			t.Fatal("expected oversized AFM reader to fail")
+		}
+		if _, err := ReadPFM(io.LimitReader(zeroReader{}, maxPFMBytes+10)); err == nil {
+			t.Fatal("expected oversized PFM reader to fail")
+		}
+	})
+
+	t.Run("empty_stem_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, bad := range []string{"", ".pfb", filepath.Join(dir, ".pfb"), dir + string(os.PathSeparator), ".."} {
+			if _, _, err := DiscoverCompanionMetricsFiles(bad); err == nil {
+				t.Fatalf("expected DiscoverCompanionMetricsFiles(%q) to fail", bad)
+			}
+			if _, err := ReadCompanionMetricsForFont(bad, [256]string{}); err == nil {
+				t.Fatalf("expected ReadCompanionMetricsForFont(%q) to fail", bad)
+			}
+		}
+	})
+
+	t.Run("symlink_escape_ignored", func(t *testing.T) {
+		fontDir := t.TempDir()
+		outsideDir := t.TempDir()
+		secretAFM := filepath.Join(outsideDir, "secret.afm")
+		if err := os.WriteFile(secretAFM, []byte("StartFontMetrics 4.1\nFontName Secret\nEndFontMetrics\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile secret AFM failed: %v", err)
+		}
+		fontPath := filepath.Join(fontDir, "Demo.pfb")
+		if err := os.WriteFile(fontPath, []byte("font"), 0o600); err != nil {
+			t.Fatalf("WriteFile font failed: %v", err)
+		}
+		symlinkAFM := filepath.Join(fontDir, "Demo.afm")
+		if err := os.Symlink(secretAFM, symlinkAFM); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+
+		gotAFM, gotPFM, err := DiscoverCompanionMetricsFiles(fontPath)
+		if err != nil {
+			t.Fatalf("DiscoverCompanionMetricsFiles failed: %v", err)
+		}
+		if gotAFM != "" || gotPFM != "" {
+			t.Fatalf("expected symlinked companion to be ignored, got afm=%q pfm=%q", gotAFM, gotPFM)
+		}
+
+		metrics, err := ReadCompanionMetricsForFont(fontPath, [256]string{})
+		if err != nil {
+			t.Fatalf("ReadCompanionMetricsForFont failed: %v", err)
+		}
+		if metrics.AFM != nil || metrics.PFM != nil {
+			t.Fatalf("expected symlinked companion metrics not to be loaded, got %+v", metrics)
+		}
+	})
+
+	t.Run("explicit_non_regular_file_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := ReadCompanionMetricsFiles(dir, "", [256]string{}); err == nil {
+			t.Fatal("expected directory path to fail ReadCompanionMetricsFiles")
+		}
+	})
+}
+
+func TestType1_HintCapsAndBinarySearchMap(t *testing.T) {
+	t.Run("private_hint_array_caps", func(t *testing.T) {
+		// 16 BlueValues (>14), 12 OtherBlues (>10), 14 StemSnapH (>12) must be rejected.
+		priv := []byte(`
+/BlueValues [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15] def
+/OtherBlues [0 1 2 3 4 5 6 7 8 9 10 11] def
+/StemSnapH [1 2 3 4 5 6 7 8 9 10 11 12 13 14] def
+/StemSnapV [10 20] def
+`)
+		font := &Font{}
+		parseType1PrivateHints(priv, font)
+		if font.BlueValues != nil {
+			t.Fatalf("expected oversized BlueValues to be rejected, got len=%d", len(font.BlueValues))
+		}
+		if font.OtherBlues != nil {
+			t.Fatalf("expected oversized OtherBlues to be rejected, got len=%d", len(font.OtherBlues))
+		}
+		if font.StemSnapH != nil {
+			t.Fatalf("expected oversized StemSnapH to be rejected, got len=%d", len(font.StemSnapH))
+		}
+		if len(font.StemSnapV) != 2 {
+			t.Fatalf("valid StemSnapV len = %d, want 2", len(font.StemSnapV))
+		}
+	})
+
+	t.Run("charstring_stem_per_group_cap", func(t *testing.T) {
+		var cs []byte
+		for i := 0; i < maxType1StemsPerGroup+1; i++ {
+			cs = append(cs, t1nums(i*10, 4)...)
+			cs = append(cs, 1) // hstem
+		}
+		cs = append(cs, 14) // endchar
+		if _, err := DecodeCharString(cs, nil); err == nil {
+			t.Fatal("expected >96 stems in a single hint group to fail")
+		}
+	})
+
+	t.Run("charstring_hint_group_cap", func(t *testing.T) {
+		var cs []byte
+		// Initial group + 256 hint replacements -> 257 groups > 256
+		cs = append(cs, t1nums(0, 10)...)
+		cs = append(cs, 1) // hstem (group 0)
+		for i := 0; i < maxType1HintGroups; i++ {
+			// 0 1 3 callothersubr pop (hint replacement), then hstem
+			cs = append(cs, t1nums(0, 1, 3)...)
+			cs = append(cs, 12, 16, 12, 17) // callothersubr, pop
+			// pop pushes 0 on stack, push width 10 and emit hstem
+			cs = append(cs, t1nums(10)...)
+			cs = append(cs, 1)
+		}
+		cs = append(cs, 14)
+		if _, err := DecodeCharString(cs, nil); err == nil {
+			t.Fatal("expected >256 hint groups to fail")
+		}
+	})
+
+	t.Run("hint_map_binary_search_monotonic", func(t *testing.T) {
+		stems := make([]CharStringStemHint, 0, 20)
+		// Insert out of order to exercise binary search + in-order insertion.
+		for _, pos := range []float64{300, 100, 500, 200, 400, 50} {
+			stems = append(stems, CharStringStemHint{
+				Orientation: CharStringStemHorizontal,
+				Position:    pos,
+				Width:       20,
+			})
+		}
+		blues := newType1BlueZones([]float64{0, 20, 500, 520}, nil, nil, nil, defaultType1BlueScale, defaultType1BlueShift, defaultType1BlueFuzz, 1024)
+		hm := buildType1HintMap(stems, blues, 1024, nil)
+		if len(hm.edges) != 12 {
+			t.Fatalf("edge count = %d, want 12", len(hm.edges))
+		}
+		for i := 1; i < len(hm.edges); i++ {
+			if hm.edges[i].cs <= hm.edges[i-1].cs {
+				t.Fatalf("edges not strictly sorted at %d: %v", i, hm.edges)
+			}
+		}
+		// Spot-check mapping at exact edge and midpoints.
+		for _, e := range hm.edges {
+			if got := hm.mapY(e.cs, 1024); got != e.ds {
+				t.Fatalf("mapY(%d) = %d, want %d", e.cs, got, e.ds)
+			}
+		}
+	})
+}
+
+func TestMultipleMasters_ExactMatchClearsPreviousWeightsAndRejectsOverflow(t *testing.T) {
+	// Non-hypercube 2-axis MM font (intermediate master at [0.5, 0.5]).
+	mm := &MultipleMasters{
+		NumDesigns: 3,
+		NumAxes:    2,
+		DesignPositions: [][]float64{
+			{0, 0},
+			{0.5, 0.5},
+			{1, 1},
+		},
+	}
+	weights, err := mm.WeightsForNormalizedCoords([]float64{0.5, 0.5})
+	if err != nil {
+		t.Fatalf("WeightsForNormalizedCoords failed: %v", err)
+	}
+	if weights[0] != 0 || weights[1] != 1 || weights[2] != 0 {
+		t.Fatalf("weights = %v, want [0 1 0]", weights)
+	}
+
+	// Overflowing master distances where 1/dist2 underflows to 0 -> sum == 0 must fail.
+	badMM := &MultipleMasters{
+		NumDesigns: 2,
+		NumAxes:    2,
+		DesignPositions: [][]float64{
+			{1e200, 1e200},
+			{-1e200, -1e200},
+		},
+	}
+	if _, err := badMM.WeightsForNormalizedCoords([]float64{0.5, 0.5}); err == nil {
+		t.Fatal("expected error for non-convergent inverse-distance weights")
+	}
+}
+
+func TestType1Face_PixelSizeBoundaryAndNilGlyphSlot(t *testing.T) {
+	loaded, err := NewLoader(nil).LoadFace(type1TestStream{data: testType1FacePFA()})
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	face := loaded.(*Face)
+	if err := face.SetPixelSizes(1<<25, 1<<25); err == nil {
+		t.Fatal("expected SetPixelSizes(1<<25, 1<<25) to fail")
+	}
+	var nilSlot *GlyphSlot
+	nilSlot.SetOutline(nil) // must not panic
 }

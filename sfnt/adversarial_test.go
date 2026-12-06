@@ -550,7 +550,7 @@ func TestCompositePointMatchingUnsignedAndNegativeGuard(t *testing.T) {
 func TestSimpleGlyphRejectsNonMonotonicEndPts(t *testing.T) {
 	// 2 contours with endPts = [5, 2] (non-monotonic).
 	g0 := make([]byte, 32)
-	binary.BigEndian.PutUint16(g0[0:2], 2)  // 2 contours
+	binary.BigEndian.PutUint16(g0[0:2], 2)   // 2 contours
 	binary.BigEndian.PutUint16(g0[10:12], 5) // endPts[0] = 5
 	binary.BigEndian.PutUint16(g0[12:14], 2) // endPts[1] = 2 < 5!
 	binary.BigEndian.PutUint16(g0[14:16], 0) // instrLen = 0
@@ -578,9 +578,9 @@ func TestCompositeGlyphPointExplosionCap(t *testing.T) {
 	// Simple glyph 0 with 1000 points (compact via repeat flags + same-X/same-Y bits).
 	numPts := 1000
 	g0 := make([]byte, 10+2+2+8)
-	binary.BigEndian.PutUint16(g0[0:2], 1)                 // 1 contour
+	binary.BigEndian.PutUint16(g0[0:2], 1)                  // 1 contour
 	binary.BigEndian.PutUint16(g0[10:12], uint16(numPts-1)) // endPts[0] = 999
-	binary.BigEndian.PutUint16(g0[12:14], 0)               // instrLen = 0
+	binary.BigEndian.PutUint16(g0[12:14], 0)                // instrLen = 0
 	// Flags: 0x39 = on-curve | repeat | X-same | Y-same (zero coordinate bytes!)
 	// 4 repeats of 250 = 4 * (1 + 249) = 1000 points!
 	for i := 0; i < 4; i++ {
@@ -659,5 +659,117 @@ func TestCompositeMetricsGlyphIndexDepthCap(t *testing.T) {
 	}
 	if got == n {
 		t.Fatalf("compositeMetricsGlyphIndex traversed full depth %d past maxCompositeGlyphDepth %d", n, maxCompositeGlyphDepth)
+	}
+}
+
+func TestParseVDMX_RejectsOverlappingGroups(t *testing.T) {
+	// 2 ratio entries pointing to staggered overlapping offsets (20 and 22) where the first group claims 10 records (64 bytes).
+	buf := make([]byte, 128)
+	binary.BigEndian.PutUint16(buf[0:2], 0) // version
+	binary.BigEndian.PutUint16(buf[2:4], 2) // numRecs (NumVDMXGroups)
+	binary.BigEndian.PutUint16(buf[4:6], 2) // numRatios
+	// Ratio entries at 6..14 (2 * 4 = 8 bytes), offsets at 14..18 (2 * 2 = 4 bytes) -> groupDataMinOffset = 18.
+	binary.BigEndian.PutUint16(buf[14:16], 20)
+	binary.BigEndian.PutUint16(buf[16:18], 22)
+	binary.BigEndian.PutUint16(buf[20:22], 10) // 10 records -> ends at 20+4+60 = 84 > 22
+	binary.BigEndian.PutUint16(buf[22:24], 10)
+
+	if _, err := parseVDMX(&mockStream{data: buf}); err == nil {
+		t.Fatal("expected parseVDMX to reject overlapping VDMX groups")
+	}
+}
+
+func TestParseCMap_MemoizesAliasedSubtables(t *testing.T) {
+	f4 := makeCMapFormat4Range('A', 'Z', -int16('A')+1)
+	const numRecords = 2000
+	subOff := uint32(4 + numRecords*8)
+	buf := make([]byte, int(subOff)+len(f4))
+	binary.BigEndian.PutUint16(buf[2:4], numRecords)
+	for i := 0; i < numRecords; i++ {
+		off := 4 + i*8
+		binary.BigEndian.PutUint16(buf[off:off+2], 3)
+		binary.BigEndian.PutUint16(buf[off+2:off+4], 1)
+		binary.BigEndian.PutUint32(buf[off+4:off+8], subOff)
+	}
+	copy(buf[subOff:], f4)
+
+	cm, err := parseCMap(&mockStream{data: buf})
+	if err != nil {
+		t.Fatalf("parseCMap with aliased offsets failed: %v", err)
+	}
+	if gid := cm.Lookup('A'); gid != 1 {
+		t.Fatalf("Lookup('A') = %d, want 1", gid)
+	}
+}
+
+func TestGlyphCache_ByteBudgetEvictionAndNonComparableIdentity(t *testing.T) {
+	c := NewGlyphCache(256)
+	c.maxBytes = 4096
+	for i := 0; i < 10; i++ {
+		entry := &cachedGlyphEntry{
+			bitmap: &core.Bitmap{Width: 32, Rows: 32, Pitch: 32, Buffer: make([]byte, 1024)},
+		}
+		c.put(glyphCacheKey{glyphIndex: i}, entry)
+	}
+	if c.currentBytes > c.maxBytes {
+		t.Fatalf("GlyphCache currentBytes = %d exceeds maxBytes = %d", c.currentBytes, c.maxBytes)
+	}
+
+	// Struct holding non-comparable dynamic value in an interface field must not panic sameCacheIdentity.
+	type holder struct{ v any }
+	if sameCacheIdentity(holder{v: []int{1}}, holder{v: []int{1}}) {
+		t.Fatal("expected non-comparable dynamic interface holder to return false")
+	}
+}
+
+func TestSetPixelSizes_RejectsOneShift25Overflow(t *testing.T) {
+	data := buildAdversarialTTF(nil)
+	loader := NewLoader(core.NewSystem())
+	face, err := loader.LoadFace(&mockStream{data: data})
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	if err := face.SetPixelSizes(1<<25, 1<<25); err == nil {
+		t.Fatal("expected SetPixelSizes(1<<25, 1<<25) to fail")
+	}
+}
+
+func TestFace_GlyphProgramCannotMutateFpgmFunctions(t *testing.T) {
+	// Glyph program attempting PUSHB 99, FDEF, ENDF must fail in pedantic mode and never mutate face.funcs.
+	data := buildAdversarialTTF([]byte{0xB0, 99, 0x2C, 0x2D})
+	loader := NewLoader(core.NewSystem())
+	loaded, err := loader.LoadFace(&mockStream{data: data})
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	face := loaded.(*Face)
+	if err := face.SetPixelSizes(16, 16); err != nil {
+		t.Fatalf("SetPixelSizes failed: %v", err)
+	}
+	if _, err := face.LoadGlyph(1, api.LoadPedantic); err == nil {
+		t.Fatal("expected LoadPedantic to reject FDEF inside glyph program")
+	}
+	if _, exists := face.funcs[99]; exists {
+		t.Fatal("glyph program mutated persistent face.funcs table")
+	}
+}
+
+func TestCountCompositeGlyphComponentsBytes_EnforcesLimit(t *testing.T) {
+	// 5 chained composite component records (each 6 bytes with MORE_COMPONENTS except last).
+	var buf []byte
+	for i := 0; i < 5; i++ {
+		flags := uint16(0)
+		if i < 4 {
+			flags = MORE_COMPONENTS
+		}
+		buf = binary.BigEndian.AppendUint16(buf, flags)
+		buf = binary.BigEndian.AppendUint16(buf, uint16(i+1))
+		buf = append(buf, 0, 0) // byte args
+	}
+	if n, err := countCompositeGlyphComponentsBytes(buf, 0, 5); err != nil || n != 5 {
+		t.Fatalf("countCompositeGlyphComponentsBytes(max=5) = (%d, %v), want (5, nil)", n, err)
+	}
+	if _, err := countCompositeGlyphComponentsBytes(buf, 0, 3); err == nil {
+		t.Fatal("expected countCompositeGlyphComponentsBytes(max=3) to reject 5 components")
 	}
 }

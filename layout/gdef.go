@@ -86,6 +86,7 @@ func parseMarkGlyphSets(data []byte, offset int) ([]CoverageTable, error) {
 	}
 
 	sets := make([]CoverageTable, int(count))
+	covCache := make(map[int]CoverageTable)
 	for i := 0; i < int(count); i++ {
 		rel := binary.BigEndian.Uint32(data[offset+4+i*4 : offset+8+i*4])
 		coverageOffset64 := uint64(offset) + uint64(rel)
@@ -93,10 +94,16 @@ func parseMarkGlyphSets(data []byte, offset int) ([]CoverageTable, error) {
 		if coverageOffset64 > maxInt {
 			return nil, fmt.Errorf("GDEF MarkGlyphSets coverage offset overflow")
 		}
-		coverage, err := parseCoverage(data, int(coverageOffset64))
+		covOff := int(coverageOffset64)
+		if cached, ok := covCache[covOff]; ok {
+			sets[i] = cached
+			continue
+		}
+		coverage, err := parseCoverage(data, covOff)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse GDEF MarkGlyphSets coverage: %v", err)
 		}
+		covCache[covOff] = coverage
 		sets[i] = coverage
 	}
 

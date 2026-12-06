@@ -39,12 +39,22 @@ type GlyphRequest struct {
 type Size struct {
 	Request SizeRequest
 	Face    api.Face
+	manager *Manager
 }
 
 // Activate applies this Size's pixel dimensions to its underlying Face.
 func (s *Size) Activate() error {
 	if s == nil || s.Face == nil {
 		return ErrNilFace
+	}
+	if s.manager != nil {
+		s.manager.opMu.Lock()
+		defer s.manager.opMu.Unlock()
+		if err := s.Face.SetPixelSizes(s.Request.Width, s.Request.Height); err != nil {
+			return err
+		}
+		s.manager.recordActiveSize(s.Face, s.Request)
+		return nil
 	}
 	return s.Face.SetPixelSizes(s.Request.Width, s.Request.Height)
 }
@@ -82,8 +92,20 @@ func isComparableKey(k interface{}) bool {
 	if k == nil {
 		return true
 	}
-	t := reflect.TypeOf(k)
-	return t != nil && t.Comparable()
+	return reflect.ValueOf(k).Comparable()
+}
+
+func valuesEqual(a, b interface{}) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if !isComparableKey(a) || !isComparableKey(b) {
+		return false
+	}
+	return a == b
 }
 
 // Cache is a generic LRU cache.
@@ -109,24 +131,27 @@ func NewCache(capacity int) *Cache {
 }
 
 // SetOnEvict registers a callback invoked whenever an entry is evicted due to
-// capacity, removed via Remove, or cleared via Clear. The callback is invoked
-// without holding the cache's internal mutex.
+// capacity, overwritten with a different value, removed via Remove, or cleared
+// via Clear. The callback is invoked without holding the cache's internal mutex.
 func (c *Cache) SetOnEvict(fn func(key, value interface{})) {
 	if c == nil {
 		return
 	}
 	c.lock.Lock()
+	defer c.lock.Unlock()
 	c.onEvict = fn
-	c.lock.Unlock()
 }
 
 func (c *Cache) Get(key interface{}) (interface{}, bool) {
-	if !isComparableKey(key) {
+	if c == nil || !isComparableKey(key) {
 		return nil, false
 	}
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
+	if c.items == nil || c.list == nil {
+		return nil, false
+	}
 	if elem, ok := c.items[key]; ok {
 		c.list.MoveToFront(elem)
 		return elem.Value.(*entry).value, true
@@ -135,25 +160,42 @@ func (c *Cache) Get(key interface{}) (interface{}, bool) {
 }
 
 func (c *Cache) Add(key interface{}, value interface{}) {
-	if !isComparableKey(key) {
+	if c == nil || !isComparableKey(key) {
 		return
 	}
-	var evicted *entry
-	var cb func(key, value interface{})
+	evicted, cb := c.addLocked(key, value)
+	if evicted != nil && cb != nil {
+		cb(evicted.key, evicted.value)
+	}
+}
 
+func (c *Cache) addLocked(key, value interface{}) (*entry, func(key, value interface{})) {
 	c.lock.Lock()
+	defer c.lock.Unlock()
+
 	if c.capacity <= 0 {
-		c.lock.Unlock()
-		return
+		return nil, nil
+	}
+	if c.list == nil {
+		c.list = list.New()
+	}
+	if c.items == nil {
+		c.items = make(map[interface{}]*list.Element)
 	}
 
 	if elem, ok := c.items[key]; ok {
 		c.list.MoveToFront(elem)
-		elem.Value.(*entry).value = value
-		c.lock.Unlock()
-		return
+		ent := elem.Value.(*entry)
+		oldVal := ent.value
+		ent.value = value
+		if !valuesEqual(oldVal, value) {
+			return &entry{key: key, value: oldVal}, c.onEvict
+		}
+		return nil, nil
 	}
 
+	var evicted *entry
+	var cb func(key, value interface{})
 	if c.list.Len() >= c.capacity {
 		evicted = c.removeOldest()
 		cb = c.onEvict
@@ -162,11 +204,7 @@ func (c *Cache) Add(key interface{}, value interface{}) {
 	ent := &entry{key, value}
 	elem := c.list.PushFront(ent)
 	c.items[key] = elem
-	c.lock.Unlock()
-
-	if evicted != nil && cb != nil {
-		cb(evicted.key, evicted.value)
-	}
+	return evicted, cb
 }
 
 func (c *Cache) removeOldest() *entry {
@@ -181,49 +219,49 @@ func (c *Cache) removeOldest() *entry {
 }
 
 func (c *Cache) Remove(key interface{}) {
-	if !isComparableKey(key) {
+	if c == nil || !isComparableKey(key) {
 		return
 	}
-	var evicted *entry
-	var cb func(key, value interface{})
-
-	c.lock.Lock()
-	if elem, ok := c.items[key]; ok {
-		c.list.Remove(elem)
-		evicted = elem.Value.(*entry)
-		delete(c.items, key)
-		cb = c.onEvict
-	}
-	c.lock.Unlock()
-
+	evicted, cb := c.removeLocked(key)
 	if evicted != nil && cb != nil {
 		cb(evicted.key, evicted.value)
 	}
 }
 
-func (c *Cache) Len() int {
+func (c *Cache) removeLocked(key interface{}) (*entry, func(key, value interface{})) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
+
+	if c.items == nil || c.list == nil {
+		return nil, nil
+	}
+	if elem, ok := c.items[key]; ok {
+		c.list.Remove(elem)
+		evicted := elem.Value.(*entry)
+		delete(c.items, key)
+		return evicted, c.onEvict
+	}
+	return nil, nil
+}
+
+func (c *Cache) Len() int {
+	if c == nil {
+		return 0
+	}
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if c.list == nil {
+		return 0
+	}
 	return c.list.Len()
 }
 
 // Clear removes all entries from the cache.
 func (c *Cache) Clear() {
-	var evicted []entry
-	var cb func(key, value interface{})
-
-	c.lock.Lock()
-	cb = c.onEvict
-	if cb != nil && c.list.Len() > 0 {
-		evicted = make([]entry, 0, c.list.Len())
-		for elem := c.list.Front(); elem != nil; elem = elem.Next() {
-			evicted = append(evicted, *elem.Value.(*entry))
-		}
+	if c == nil {
+		return
 	}
-	c.list.Init()
-	clear(c.items)
-	c.lock.Unlock()
-
+	evicted, cb := c.clearLocked()
 	if cb != nil {
 		for _, ent := range evicted {
 			cb(ent.key, ent.value)
@@ -231,60 +269,183 @@ func (c *Cache) Clear() {
 	}
 }
 
+func (c *Cache) clearLocked() ([]entry, func(key, value interface{})) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	cb := c.onEvict
+	var evicted []entry
+	if cb != nil && c.list != nil && c.list.Len() > 0 {
+		evicted = make([]entry, 0, c.list.Len())
+		for elem := c.list.Front(); elem != nil; elem = elem.Next() {
+			evicted = append(evicted, *elem.Value.(*entry))
+		}
+	}
+	if c.list != nil {
+		c.list.Init()
+	}
+	if c.items != nil {
+		clear(c.items)
+	}
+	return evicted, cb
+}
+
 // Manager manages multiple caches for faces, sizes, and glyphs.
 type Manager struct {
-	faceCache     *Cache
-	sizeCache     *Cache
-	glyphCache    *Cache
-	opMu          sync.Mutex
-	activeSizesMu sync.Mutex
-	activeSizes   map[api.Face]SizeRequest
+	faceCache        *Cache
+	sizeCache        *Cache
+	glyphCache       *Cache
+	opMu             sync.Mutex
+	activeSizesMu    sync.Mutex
+	activeSizes      map[api.Face]SizeRequest
+	activeSizesLRU   *list.List
+	activeSizesIndex map[api.Face]*list.Element
 }
 
 func NewManager(faceCap, sizeCap, glyphCap int) *Manager {
 	m := &Manager{
-		faceCache:   NewCache(faceCap),
-		sizeCache:   NewCache(sizeCap),
-		glyphCache:  NewCache(glyphCap),
-		activeSizes: make(map[api.Face]SizeRequest),
+		faceCache:        NewCache(faceCap),
+		sizeCache:        NewCache(sizeCap),
+		glyphCache:       NewCache(glyphCap),
+		activeSizes:      make(map[api.Face]SizeRequest),
+		activeSizesLRU:   list.New(),
+		activeSizesIndex: make(map[api.Face]*list.Element),
 	}
 	m.faceCache.SetOnEvict(func(_ interface{}, value interface{}) {
 		face, ok := value.(api.Face)
 		if !ok || face == nil || !isComparableKey(face) {
 			return
 		}
-		m.activeSizesMu.Lock()
-		delete(m.activeSizes, face)
-		m.activeSizesMu.Unlock()
+		m.deleteActiveSize(face, nil)
 	})
 	m.sizeCache.SetOnEvict(func(_ interface{}, value interface{}) {
 		sz, ok := value.(*Size)
 		if !ok || sz == nil || sz.Face == nil || !isComparableKey(sz.Face) {
 			return
 		}
-		m.activeSizesMu.Lock()
-		if active, exists := m.activeSizes[sz.Face]; exists && active == sz.Request {
-			delete(m.activeSizes, sz.Face)
-		}
-		m.activeSizesMu.Unlock()
+		req := sz.Request
+		m.deleteActiveSize(sz.Face, &req)
 	})
 	return m
 }
 
+func (m *Manager) maxActiveSizes() int {
+	if m == nil {
+		return 0
+	}
+	maxCap := 0
+	if m.faceCache != nil && m.faceCache.capacity > maxCap {
+		maxCap = m.faceCache.capacity
+	}
+	if m.sizeCache != nil && m.sizeCache.capacity > maxCap {
+		maxCap = m.sizeCache.capacity
+	}
+	return maxCap
+}
+
+func (m *Manager) getActiveSize(face api.Face) (SizeRequest, bool) {
+	if m == nil || face == nil || !isComparableKey(face) {
+		return SizeRequest{}, false
+	}
+	m.activeSizesMu.Lock()
+	defer m.activeSizesMu.Unlock()
+	active, ok := m.activeSizes[face]
+	return active, ok
+}
+
+func (m *Manager) recordActiveSize(face api.Face, req SizeRequest) {
+	if m == nil || face == nil || !isComparableKey(face) {
+		return
+	}
+	maxCap := m.maxActiveSizes()
+	if maxCap <= 0 {
+		return
+	}
+	m.activeSizesMu.Lock()
+	defer m.activeSizesMu.Unlock()
+
+	if m.activeSizes == nil {
+		m.activeSizes = make(map[api.Face]SizeRequest)
+	}
+	if m.activeSizesLRU == nil {
+		m.activeSizesLRU = list.New()
+	}
+	if m.activeSizesIndex == nil {
+		m.activeSizesIndex = make(map[api.Face]*list.Element)
+	}
+
+	if elem, ok := m.activeSizesIndex[face]; ok {
+		m.activeSizesLRU.MoveToFront(elem)
+		m.activeSizes[face] = req
+		return
+	}
+	for len(m.activeSizes) >= maxCap {
+		back := m.activeSizesLRU.Back()
+		if back == nil {
+			for k := range m.activeSizes {
+				delete(m.activeSizes, k)
+				break
+			}
+			continue
+		}
+		oldFace := back.Value.(api.Face)
+		m.activeSizesLRU.Remove(back)
+		delete(m.activeSizesIndex, oldFace)
+		delete(m.activeSizes, oldFace)
+	}
+	elem := m.activeSizesLRU.PushFront(face)
+	m.activeSizesIndex[face] = elem
+	m.activeSizes[face] = req
+}
+
+func (m *Manager) deleteActiveSize(face api.Face, matchReq *SizeRequest) {
+	if m == nil || face == nil || !isComparableKey(face) {
+		return
+	}
+	m.activeSizesMu.Lock()
+	defer m.activeSizesMu.Unlock()
+	if matchReq != nil {
+		active, exists := m.activeSizes[face]
+		if !exists || !valuesEqual(active, *matchReq) {
+			return
+		}
+	}
+	delete(m.activeSizes, face)
+	if elem, ok := m.activeSizesIndex[face]; ok {
+		if m.activeSizesLRU != nil {
+			m.activeSizesLRU.Remove(elem)
+		}
+		delete(m.activeSizesIndex, face)
+	}
+}
+
 func (m *Manager) LookupFace(id FaceID) (api.Face, bool) {
+	if m == nil {
+		return nil, false
+	}
 	val, ok := m.faceCache.Get(id)
 	if !ok {
 		return nil, false
 	}
-	return val.(api.Face), true
+	face, ok := val.(api.Face)
+	if !ok || face == nil {
+		return nil, false
+	}
+	return face, true
 }
 
 func (m *Manager) AddFace(id FaceID, face api.Face) {
+	if m == nil || face == nil {
+		return
+	}
 	m.faceCache.Add(id, face)
 }
 
 // LookupFaceOrLoad returns a cached face or loads and caches it through requester.
 func (m *Manager) LookupFaceOrLoad(id FaceID, requester FaceRequester) (api.Face, error) {
+	if m == nil {
+		return nil, ErrNilFace
+	}
 	if face, ok := m.LookupFace(id); ok {
 		return face, nil
 	}
@@ -300,20 +461,36 @@ func (m *Manager) LookupFaceOrLoad(id FaceID, requester FaceRequester) (api.Face
 	if err != nil {
 		return nil, err
 	}
+	if face == nil {
+		return nil, ErrNilFace
+	}
 	m.AddFace(id, face)
 	return face, nil
 }
 
 func (m *Manager) LookupSize(req SizeRequest) (*Size, bool) {
+	if m == nil {
+		return nil, false
+	}
 	val, ok := m.sizeCache.Get(req)
 	if !ok {
 		return nil, false
 	}
-	return val.(*Size), true
+	sz, ok := val.(*Size)
+	if !ok || sz == nil {
+		return nil, false
+	}
+	cp := *sz
+	return &cp, true
 }
 
 func (m *Manager) AddSize(req SizeRequest, size *Size) {
-	m.sizeCache.Add(req, size)
+	if m == nil || size == nil || size.Face == nil {
+		return
+	}
+	cp := *size
+	cp.manager = m
+	m.sizeCache.Add(req, &cp)
 }
 
 func (m *Manager) ensureFaceSizeLocked(face api.Face, req SizeRequest) error {
@@ -322,10 +499,7 @@ func (m *Manager) ensureFaceSizeLocked(face api.Face, req SizeRequest) error {
 	}
 	comparableFace := isComparableKey(face)
 	if comparableFace {
-		m.activeSizesMu.Lock()
-		active, ok := m.activeSizes[face]
-		m.activeSizesMu.Unlock()
-		if ok && active.Width == req.Width && active.Height == req.Height {
+		if active, ok := m.getActiveSize(face); ok && active.Width == req.Width && active.Height == req.Height {
 			return nil
 		}
 	}
@@ -333,12 +507,7 @@ func (m *Manager) ensureFaceSizeLocked(face api.Face, req SizeRequest) error {
 		return err
 	}
 	if comparableFace {
-		m.activeSizesMu.Lock()
-		if m.activeSizes == nil {
-			m.activeSizes = make(map[api.Face]SizeRequest)
-		}
-		m.activeSizes[face] = req
-		m.activeSizesMu.Unlock()
+		m.recordActiveSize(face, req)
 	}
 	return nil
 }
@@ -347,6 +516,9 @@ func (m *Manager) ensureFaceSizeLocked(face api.Face, req SizeRequest) error {
 // If another size was activated on the same face since the entry was cached,
 // LookupSizeOrCreate re-applies req's pixel dimensions automatically.
 func (m *Manager) LookupSizeOrCreate(req SizeRequest, face api.Face) (*Size, error) {
+	if m == nil {
+		return nil, ErrNilSize
+	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
@@ -368,20 +540,32 @@ func (m *Manager) LookupSizeOrCreate(req SizeRequest, face api.Face) (*Size, err
 	size := &Size{
 		Request: req,
 		Face:    face,
+		manager: m,
 	}
 	m.AddSize(req, size)
-	return size, nil
+	cp := *size
+	return &cp, nil
 }
 
 func (m *Manager) LookupGlyph(req GlyphRequest) (*Glyph, bool) {
+	if m == nil {
+		return nil, false
+	}
 	val, ok := m.glyphCache.Get(req)
 	if !ok {
 		return nil, false
 	}
-	return val.(*Glyph).Clone(), true
+	glyph, ok := val.(*Glyph)
+	if !ok || glyph == nil {
+		return nil, false
+	}
+	return glyph.Clone(), true
 }
 
 func (m *Manager) AddGlyph(req GlyphRequest, glyph *Glyph) {
+	if m == nil || glyph == nil {
+		return
+	}
 	m.glyphCache.Add(req, glyph.Clone())
 }
 
@@ -424,7 +608,7 @@ func (m *Manager) resolveSizeForGlyphLocked(sizeID interface{}, fallbackFace api
 // LookupGlyphForSize loads or returns a cached glyph for a specific cached Size,
 // guaranteeing that the Size's pixel dimensions are active on its Face before loading.
 func (m *Manager) LookupGlyphForSize(size *Size, glyphIndex int, loadFlags int) (*Glyph, error) {
-	if size == nil || size.Face == nil {
+	if m == nil || size == nil || size.Face == nil {
 		return nil, ErrNilSize
 	}
 	return m.LookupGlyphOrLoad(GlyphRequest{
@@ -436,6 +620,9 @@ func (m *Manager) LookupGlyphForSize(size *Size, glyphIndex int, loadFlags int) 
 
 // LookupGlyphOrLoad returns a cached glyph or loads it from face and caches the slot data.
 func (m *Manager) LookupGlyphOrLoad(req GlyphRequest, face api.Face) (*Glyph, error) {
+	if m == nil {
+		return nil, ErrNilFace
+	}
 	if glyph, ok := m.LookupGlyph(req); ok {
 		return glyph, nil
 	}
@@ -471,9 +658,17 @@ func cloneOutline(outline api.Outline) api.Outline {
 		return nil
 	}
 	if co, ok := outline.(*core.Outline); ok {
+		if co == nil {
+			return nil
+		}
 		return co.Clone()
 	}
-	return outline
+	return &core.Outline{
+		Points:   append([]api.Vector(nil), outline.GetPoints()...),
+		Tags:     append([]byte(nil), outline.GetTags()...),
+		Contours: append([]int(nil), outline.GetContours()...),
+		Flags:    core.OutlineFlags(outline),
+	}
 }
 
 func cloneBitmap(bitmap api.Bitmap) api.Bitmap {
@@ -481,9 +676,22 @@ func cloneBitmap(bitmap api.Bitmap) api.Bitmap {
 		return nil
 	}
 	if cb, ok := bitmap.(*core.Bitmap); ok {
+		if cb == nil {
+			return nil
+		}
 		return cb.Clone()
 	}
-	return bitmap
+	cp := &core.Bitmap{
+		Rows:      bitmap.GetRows(),
+		Width:     bitmap.GetWidth(),
+		Pitch:     bitmap.GetPitch(),
+		Buffer:    append([]byte(nil), bitmap.GetBuffer()...),
+		PixelMode: bitmap.GetPixelMode(),
+	}
+	if left, top, ok := api.GetBitmapPlacement(bitmap); ok {
+		cp.SetPlacement(left, top)
+	}
+	return cp
 }
 
 func cloneImage(img *api.Image) *api.Image {

@@ -2,8 +2,14 @@ package autofit
 
 import (
 	"math"
+	"sort"
 
 	"github.com/dh-kam/freetype-go/api"
+)
+
+const (
+	maxAutofitEdges = 1000
+	maxAutofitStems = 4000
 )
 
 // Edge represents a collection of segments sharing a similar coordinate.
@@ -49,6 +55,9 @@ func NewAutoHinter(sys api.FreetypeSystem) api.Hinter {
 }
 
 func abs(x int32) int32 {
+	if x == math.MinInt32 {
+		return math.MaxInt32
+	}
 	if x < 0 {
 		return -x
 	}
@@ -98,7 +107,9 @@ func (h *AutoHinter) detectEdges(points []api.Vector, tags []byte, contours []in
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= len(points) {
-			start = end + 1
+			if end >= 0 && end < len(points) {
+				start = end + 1
+			}
 			continue
 		}
 		for i := start; i <= end; i++ {
@@ -135,11 +146,17 @@ func (h *AutoHinter) addEdge(edges *[]Edge, pos int32, p1, p2 int) {
 			return
 		}
 	}
+	if len(*edges) >= maxAutofitEdges {
+		return
+	}
 	*edges = append(*edges, Edge{Pos: pos, Points: []int{p1, p2}})
 }
 
 // detectStems identifies pairs of parallel edges that are likely to be stems.
 func (h *AutoHinter) detectStems(edges []Edge) []Stem {
+	if len(edges) > maxAutofitEdges {
+		edges = edges[:maxAutofitEdges]
+	}
 	var stems []Stem
 	for i := 0; i < len(edges); i++ {
 		for j := i + 1; j < len(edges); j++ {
@@ -147,6 +164,9 @@ func (h *AutoHinter) detectStems(edges []Edge) []Stem {
 			// Heuristic: stems are usually between 0.5 and 4 pixels wide (32 to 256 units)
 			if width >= 32 && width <= 256 {
 				stems = append(stems, Stem{E1: i, E2: j, Width: width})
+				if len(stems) >= maxAutofitStems {
+					return stems
+				}
 			}
 		}
 	}
@@ -246,7 +266,9 @@ func (h *AutoHinter) applySnapping(points []api.Vector, origPoints []api.Vector,
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= len(points) {
-			start = end + 1
+			if end >= 0 && end < len(points) {
+				start = end + 1
+			}
 			continue
 		}
 		var touched []int
@@ -284,6 +306,10 @@ func (h *AutoHinter) applySnapping(points []api.Vector, origPoints []api.Vector,
 		minOrig := getCoord(origPoints[minTIdx])
 		maxOrig := getCoord(origPoints[maxTIdx])
 
+		sort.SliceStable(touched, func(i, j int) bool {
+			return getCoord(origPoints[touched[i]]) < getCoord(origPoints[touched[j]])
+		})
+
 		for idx := start; idx <= end; idx++ {
 			if pointMoved[idx] {
 				continue
@@ -300,16 +326,18 @@ func (h *AutoHinter) applySnapping(points []api.Vector, origPoints []api.Vector,
 				continue
 			}
 
-			loIdx := minTIdx
-			hiIdx := maxTIdx
-			for _, tIdx := range touched {
-				tc := getCoord(origPoints[tIdx])
-				if tc <= u && tc >= getCoord(origPoints[loIdx]) {
-					loIdx = tIdx
-				}
-				if tc >= u && tc <= getCoord(origPoints[hiIdx]) {
-					hiIdx = tIdx
-				}
+			// Binary search sorted touched points for bounding orig coordinates in O(log T).
+			pos := sort.Search(len(touched), func(k int) bool {
+				return getCoord(origPoints[touched[k]]) > u
+			})
+			loIdx := touched[pos-1]
+			hiIdx := loIdx
+			if getCoord(origPoints[loIdx]) < u {
+				hiOrig := getCoord(origPoints[touched[pos]])
+				hiPos := sort.Search(len(touched), func(k int) bool {
+					return getCoord(origPoints[touched[k]]) > hiOrig
+				}) - 1
+				hiIdx = touched[hiPos]
 			}
 			origLo := getCoord(origPoints[loIdx])
 			origHi := getCoord(origPoints[hiIdx])

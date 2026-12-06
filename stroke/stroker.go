@@ -7,6 +7,12 @@ import (
 	"github.com/dh-kam/freetype-go/api"
 )
 
+const (
+	maxStrokeClipEdges         = 2048
+	maxStrokeClipIntersections = 16384
+	maxStrokeClipSubSegments   = 32768
+)
+
 type LineCap int
 
 const (
@@ -96,7 +102,9 @@ func (s *Stroker) Stroke(outline api.Outline, radius int32) (*Outline, error) {
 	startIdx := 0
 	for _, endIdx := range contours {
 		if endIdx < startIdx || endIdx >= len(points) {
-			startIdx = endIdx + 1
+			if endIdx >= 0 && endIdx < len(points) {
+				startIdx = endIdx + 1
+			}
 			continue
 		}
 		cPoints := points[startIdx : endIdx+1]
@@ -321,19 +329,33 @@ func flattenContour(points []api.Vector, tags []byte, defaultClosed bool) []api.
 	return out
 }
 
+func clampInt32(v int64) int32 {
+	if v < math.MinInt32 {
+		return math.MinInt32
+	}
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(v)
+}
+
 func clipOutline(outline *Outline, radius int32) *Outline {
 	if len(outline.Points) < 3 {
 		return outline
 	}
 
 	type Edge struct {
-		p1, p2 api.Vector
+		p1, p2                 api.Vector
+		minX, maxX, minY, maxY int32
 	}
 	var edges []Edge
 
 	startIdx := 0
 	for _, endIdx := range outline.Contours {
-		if endIdx < startIdx {
+		if endIdx < startIdx || endIdx >= len(outline.Points) {
+			if endIdx >= 0 && endIdx < len(outline.Points) {
+				startIdx = endIdx + 1
+			}
 			continue
 		}
 		for i := startIdx; i <= endIdx; i++ {
@@ -343,7 +365,18 @@ func clipOutline(outline *Outline, radius int32) *Outline {
 				p2 = outline.Points[i+1]
 			}
 			if p1 != p2 {
-				edges = append(edges, Edge{p1, p2})
+				minX, maxX := p1.X, p2.X
+				if minX > maxX {
+					minX, maxX = maxX, minX
+				}
+				minY, maxY := p1.Y, p2.Y
+				if minY > maxY {
+					minY, maxY = maxY, minY
+				}
+				edges = append(edges, Edge{p1: p1, p2: p2, minX: minX, maxX: maxX, minY: minY, maxY: maxY})
+				if len(edges) > maxStrokeClipEdges {
+					return outline
+				}
 			}
 		}
 		startIdx = endIdx + 1
@@ -363,29 +396,39 @@ func clipOutline(outline *Outline, radius int32) *Outline {
 		edgeInts[i] = append(edgeInts[i], IntPoint{1.0, edges[i].p2})
 	}
 
+	intersections := 0
 	for i := 0; i < len(edges); i++ {
+		e1 := edges[i]
+		eX := int64(e1.p2.X) - int64(e1.p1.X)
+		eY := int64(e1.p2.Y) - int64(e1.p1.Y)
 		for j := i + 1; j < len(edges); j++ {
-			e1 := edges[i]
 			e2 := edges[j]
+			if e1.maxX < e2.minX || e2.maxX < e1.minX || e1.maxY < e2.minY || e2.maxY < e1.minY {
+				continue
+			}
 
-			P := e1.p1
-			E := api.Vector{X: e1.p2.X - e1.p1.X, Y: e1.p2.Y - e1.p1.Y}
-			Q := e2.p1
-			F := api.Vector{X: e2.p2.X - e2.p1.X, Y: e2.p2.Y - e2.p1.Y}
+			fX := int64(e2.p2.X) - int64(e2.p1.X)
+			fY := int64(e2.p2.Y) - int64(e2.p1.Y)
+			qpX := int64(e2.p1.X) - int64(e1.p1.X)
+			qpY := int64(e2.p1.Y) - int64(e1.p1.Y)
 
-			denom := int64(E.Y)*int64(F.X) - int64(E.X)*int64(F.Y)
+			denom := float64(eY)*float64(fX) - float64(eX)*float64(fY)
 			if denom == 0 {
 				continue
 			}
-			tNum := int64(Q.Y-P.Y)*int64(F.X) - int64(Q.X-P.X)*int64(F.Y)
-			uNum := int64(Q.Y-P.Y)*int64(E.X) - int64(Q.X-P.X)*int64(E.Y)
+			tNum := float64(qpY)*float64(fX) - float64(qpX)*float64(fY)
+			uNum := float64(qpY)*float64(eX) - float64(qpX)*float64(eY)
 
-			t := float64(tNum) / float64(denom)
-			u := float64(uNum) / float64(denom)
+			t := tNum / denom
+			u := uNum / denom
 
 			if t > 1e-5 && t < 1.0-1e-5 && u > 1e-5 && u < 1.0-1e-5 {
-				ix := P.X + int32(math.Round(float64(E.X)*t))
-				iy := P.Y + int32(math.Round(float64(E.Y)*t))
+				intersections++
+				if intersections > maxStrokeClipIntersections {
+					return outline
+				}
+				ix := clampInt32(int64(e1.p1.X) + int64(math.Round(float64(eX)*t)))
+				iy := clampInt32(int64(e1.p1.Y) + int64(math.Round(float64(eY)*t)))
 				pt := api.Vector{X: ix, Y: iy}
 				edgeInts[i] = append(edgeInts[i], IntPoint{t, pt})
 				edgeInts[j] = append(edgeInts[j], IntPoint{u, pt})
@@ -424,14 +467,17 @@ func clipOutline(outline *Outline, radius int32) *Outline {
 		}
 		for k := 0; k < len(pIDs)-1; k++ {
 			subSegments = append(subSegments, SubSegment{pIDs[k], pIDs[k+1]})
+			if len(subSegments) > maxStrokeClipSubSegments {
+				return outline
+			}
 		}
 	}
 
-	isLeft := func(p1, p2 api.Vector, x, y int32) int64 {
-		dx1 := int64(p2.X - p1.X)
-		dy1 := int64(y - p1.Y)
-		dx2 := int64(x - p1.X)
-		dy2 := int64(p2.Y - p1.Y)
+	isLeft := func(p1, p2 api.Vector, x, y int32) float64 {
+		dx1 := float64(int64(p2.X) - int64(p1.X))
+		dy1 := float64(int64(y) - int64(p1.Y))
+		dx2 := float64(int64(x) - int64(p1.X))
+		dy2 := float64(int64(p2.Y) - int64(p1.Y))
 		return dx1*dy1 - dx2*dy2
 	}
 
@@ -467,11 +513,11 @@ func clipOutline(outline *Outline, radius int32) *Outline {
 		p1 := allPoints[seg.p1]
 		p2 := allPoints[seg.p2]
 
-		midX := (p1.X + p2.X) / 2
-		midY := (p1.Y + p2.Y) / 2
+		midX := (int64(p1.X) + int64(p2.X)) / 2
+		midY := (int64(p1.Y) + int64(p2.Y)) / 2
 
-		dx := p2.X - p1.X
-		dy := p2.Y - p1.Y
+		dx := int64(p2.X) - int64(p1.X)
+		dy := int64(p2.Y) - int64(p1.Y)
 		l := math.Hypot(float64(dx), float64(dy))
 		if l == 0 {
 			continue
@@ -479,10 +525,10 @@ func clipOutline(outline *Outline, radius int32) *Outline {
 		nx := -float64(dy) / l
 		ny := float64(dx) / l
 
-		pLeftX := midX + int32(math.Round(nx*eps))
-		pLeftY := midY + int32(math.Round(ny*eps))
-		pRightX := midX - int32(math.Round(nx*eps))
-		pRightY := midY - int32(math.Round(ny*eps))
+		pLeftX := clampInt32(midX + int64(math.Round(nx*eps)))
+		pLeftY := clampInt32(midY + int64(math.Round(ny*eps)))
+		pRightX := clampInt32(midX - int64(math.Round(nx*eps)))
+		pRightY := clampInt32(midY - int64(math.Round(ny*eps)))
 
 		wLeft := calcWinding(pLeftX, pLeftY)
 		wRight := calcWinding(pRightX, pRightY)
@@ -496,17 +542,29 @@ func clipOutline(outline *Outline, radius int32) *Outline {
 
 	result := &Outline{}
 	used := make([]bool, len(validSegments))
-
-	for {
-		startSeg := -1
-		for i, u := range used {
-			if !u {
-				startSeg = i
-				break
-			}
+	adj := make(map[int][]int, len(validSegments))
+	for i, seg := range validSegments {
+		adj[seg.p1] = append(adj[seg.p1], i)
+	}
+	adjCursor := make(map[int]int, len(adj))
+	nextUnusedFrom := func(ptID int) int {
+		list := adj[ptID]
+		cur := adjCursor[ptID]
+		for cur < len(list) && used[list[cur]] {
+			cur++
 		}
-		if startSeg == -1 {
-			break
+		if cur >= len(list) {
+			adjCursor[ptID] = cur
+			return -1
+		}
+		segIdx := list[cur]
+		adjCursor[ptID] = cur + 1
+		return segIdx
+	}
+
+	for startSeg := 0; startSeg < len(validSegments); startSeg++ {
+		if used[startSeg] {
+			continue
 		}
 
 		currSeg := startSeg
@@ -517,13 +575,7 @@ func clipOutline(outline *Outline, radius int32) *Outline {
 		contourPoints := []api.Vector{allPoints[startID]}
 
 		for {
-			nextSeg := -1
-			for i, u := range used {
-				if !u && validSegments[i].p1 == currID {
-					nextSeg = i
-					break
-				}
-			}
+			nextSeg := nextUnusedFrom(currID)
 			if nextSeg == -1 {
 				break
 			}
@@ -567,7 +619,7 @@ func (s *Stroker) strokeContour(points []api.Vector, result *Outline) {
 	var segments []segment
 	for i := 0; i < len(points)-1; i++ {
 		p1, p2 := points[i], points[i+1]
-		dx, dy := float64(p2.X-p1.X), float64(p2.Y-p1.Y)
+		dx, dy := float64(int64(p2.X)-int64(p1.X)), float64(int64(p2.Y)-int64(p1.Y))
 		l := math.Hypot(dx, dy)
 		if l == 0 {
 			continue

@@ -76,13 +76,13 @@ func readExactAt(s api.Stream, p []byte, off int64) error {
 		return nil
 	}
 	n, err := s.ReadAt(p, off)
+	if n == len(p) && (err == nil || err == io.EOF) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if n != len(p) {
-		return io.ErrUnexpectedEOF
-	}
-	return nil
+	return io.ErrUnexpectedEOF
 }
 
 func readStreamData(s api.Stream) ([]byte, error) {
@@ -141,7 +141,7 @@ func stringToTag(s string) uint32 {
 func readUint16(s api.Stream, off int64) (uint16, error) {
 	if bs, ok := s.(bytesStream); ok {
 		if data := bs.Bytes(); data != nil {
-			if off < 0 || off+2 > int64(len(data)) {
+			if off < 0 || int64(len(data)) < 2 || off > int64(len(data))-2 {
 				return 0, io.EOF
 			}
 			return binary.BigEndian.Uint16(data[off : off+2]), nil
@@ -157,7 +157,7 @@ func readUint16(s api.Stream, off int64) (uint16, error) {
 func readUint32(s api.Stream, off int64) (uint32, error) {
 	if bs, ok := s.(bytesStream); ok {
 		if data := bs.Bytes(); data != nil {
-			if off < 0 || off+4 > int64(len(data)) {
+			if off < 0 || int64(len(data)) < 4 || off > int64(len(data))-4 {
 				return 0, io.EOF
 			}
 			return binary.BigEndian.Uint32(data[off : off+4]), nil
@@ -199,7 +199,7 @@ func readByte(s api.Stream, off int64) (byte, error) {
 func readUint64(s api.Stream, off int64) (uint64, error) {
 	if bs, ok := s.(bytesStream); ok {
 		if data := bs.Bytes(); data != nil {
-			if off < 0 || off+8 > int64(len(data)) {
+			if off < 0 || int64(len(data)) < 8 || off > int64(len(data))-8 {
 				return 0, io.EOF
 			}
 			return binary.BigEndian.Uint64(data[off : off+8]), nil

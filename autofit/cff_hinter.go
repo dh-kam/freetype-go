@@ -7,6 +7,12 @@ import (
 	"github.com/dh-kam/freetype-go/api"
 )
 
+const (
+	cf2MaxHints         = 96   // OpenType CFF / FreeType CF2_MAX_HINTS
+	cf2MaxHintMaskSpans = 1024 // defensive cap on hintmask span rebuilds
+	cf2MaxBlueZones     = 64   // defensive cap on blue alignment zones
+)
+
 // HintCFFOutline applies Adobe CFF / Type 2 vertical-only hinting to outline
 // in-place using font-level BlueValues/OtherBlues alignment zones and
 // glyph-level hstem/hstemhm/hintmask hints in 26.6 fixed-point pixels.
@@ -22,10 +28,15 @@ func HintCFFOutline(outline api.Outline, hints *api.CFFHintData) error {
 
 	zones := prepareCFFBlueZones(hints)
 
+	hStems := hints.HStems
+	if len(hStems) > cf2MaxHints {
+		hStems = hStems[:cf2MaxHints]
+	}
+
 	// If no hintmasks are present, all declared horizontal stems apply to the
 	// entire glyph outline.
 	if len(hints.HintMasks) == 0 {
-		snapped := buildCFFHintMap(hints.HStems, nil, zones, hints)
+		snapped := buildCFFHintMap(hStems, nil, zones, hints)
 		if len(snapped) == 0 {
 			return nil
 		}
@@ -40,12 +51,13 @@ func HintCFFOutline(outline api.Outline, hints *api.CFFHintData) error {
 		firstStart = len(points)
 	}
 	if firstStart > 0 {
-		snapped := buildCFFHintMap(hints.HStems, nil, zones, hints)
+		snapped := buildCFFHintMap(hStems, nil, zones, hints)
 		if len(snapped) > 0 {
 			applyLightYInterpolationRange(points, 0, firstStart, snapped)
 		}
 	}
 
+	builtMaps := 0
 	for i, span := range spans {
 		start := span.PointStart
 		if start < 0 {
@@ -55,17 +67,20 @@ func HintCFFOutline(outline api.Outline, hints *api.CFFHintData) error {
 			break
 		}
 		end := len(points)
-		if i+1 < len(spans) && spans[i+1].PointStart < end {
+		if builtMaps+1 < cf2MaxHintMaskSpans && i+1 < len(spans) && spans[i+1].PointStart < end {
 			end = spans[i+1].PointStart
 		}
 		if end <= start {
 			continue
 		}
-		snapped := buildCFFHintMap(hints.HStems, span.Mask, zones, hints)
-		if len(snapped) == 0 {
-			continue
+		snapped := buildCFFHintMap(hStems, span.Mask, zones, hints)
+		builtMaps++
+		if len(snapped) > 0 {
+			applyLightYInterpolationRange(points, start, end, snapped)
 		}
-		applyLightYInterpolationRange(points, start, end, snapped)
+		if builtMaps >= cf2MaxHintMaskSpans {
+			break
+		}
 	}
 	return nil
 }
@@ -88,8 +103,12 @@ func prepareCFFBlueZones(hints *api.CFFHintData) []preparedBlueZone {
 	if fuzz < 0 {
 		fuzz = 0
 	}
-	zones := make([]preparedBlueZone, 0, len(hints.BlueZones))
-	for _, z := range hints.BlueZones {
+	rawZones := hints.BlueZones
+	if len(rawZones) > cf2MaxBlueZones {
+		rawZones = rawZones[:cf2MaxBlueZones]
+	}
+	zones := make([]preparedBlueZone, 0, len(rawZones))
+	for _, z := range rawZones {
 		flatDS := round26Dot6(z.Flat26)
 		overshootDS := flatDS
 		if !hints.SuppressOvershoot {
@@ -161,6 +180,9 @@ type cffEdgePair struct {
 }
 
 func buildCFFHintMap(stems []api.CFFHStem, mask []byte, zones []preparedBlueZone, hints *api.CFFHintData) []snappedYEdge {
+	if len(stems) > cf2MaxHints {
+		stems = stems[:cf2MaxHints]
+	}
 	pairs := make([]cffEdgePair, 0, len(stems))
 	for i, st := range stems {
 		if !hintBitActive(mask, i) {
@@ -329,10 +351,10 @@ type CFFHintParams struct {
 }
 
 const (
-	cf2FixedOne      int32 = 1 << 16
-	cf2FixedHalf     int32 = 1 << 15
-	cf2BoostMax      int32 = 0x7FFF // just under 0.5px per FreeType psblues.c
-	cf2EmBoxFracMax  int32 = 0x7333 // 0.45px inner-edge snap threshold for CJK em-box stems
+	cf2FixedOne     int32 = 1 << 16
+	cf2FixedHalf    int32 = 1 << 15
+	cf2BoostMax     int32 = 0x7FFF // just under 0.5px per FreeType psblues.c
+	cf2EmBoxFracMax int32 = 0x7333 // 0.45px inner-edge snap threshold for CJK em-box stems
 )
 
 func cf2DivFix(a, b int32) int32 {
@@ -497,8 +519,12 @@ func ScaleAndHintCFFOutline(outline api.Outline, params *CFFHintParams) error {
 		return nil
 	}
 
-	stems := make([]cf2Stem16, 0, len(params.HStems))
-	for _, hs := range params.HStems {
+	rawHStems := params.HStems
+	if len(rawHStems) > cf2MaxHints {
+		rawHStems = rawHStems[:cf2MaxHints]
+	}
+	stems := make([]cf2Stem16, 0, len(rawHStems))
+	for _, hs := range rawHStems {
 		var ghostKind int8
 		if hs.DY == -20 {
 			ghostKind = -20
@@ -533,6 +559,7 @@ func ScaleAndHintCFFOutline(outline api.Outline, params *CFFHintParams) error {
 		applyCF2HintMapRange(points, yCS, 0, firstStart, hmap, yScale16)
 	}
 
+	builtMaps := 0
 	for i, span := range spans {
 		start := span.PointStart
 		if start < 0 {
@@ -542,7 +569,7 @@ func ScaleAndHintCFFOutline(outline api.Outline, params *CFFHintParams) error {
 			break
 		}
 		end := len(points)
-		if i+1 < len(spans) && spans[i+1].PointStart < end {
+		if builtMaps+1 < cf2MaxHintMaskSpans && i+1 < len(spans) && spans[i+1].PointStart < end {
 			end = spans[i+1].PointStart
 		}
 		if end <= start {
@@ -550,6 +577,10 @@ func ScaleAndHintCFFOutline(outline api.Outline, params *CFFHintParams) error {
 		}
 		hmap := buildCF2HintMap16(stems, span.Mask, &blues, yScale16)
 		applyCF2HintMapRange(points, yCS, start, end, hmap, yScale16)
+		builtMaps++
+		if builtMaps >= cf2MaxHintMaskSpans {
+			break
+		}
 	}
 	return nil
 }
@@ -605,7 +636,7 @@ func prepareCF2Blues16(params *CFFHintParams, yScale16 int32) cf2Blues16 {
 
 	appendZones := func(vals []float64, allBottom bool) {
 		var cur float64
-		for i := 0; i+1 < len(vals); i += 2 {
+		for i := 0; i+1 < len(vals) && len(blues.zones) < cf2MaxBlueZones; i += 2 {
 			cur += vals[i]
 			loFU := cur
 			cur += vals[i+1]
@@ -719,6 +750,9 @@ func (b *cf2Blues16) captureEmBox(bCS, tCS int32, widthFU float64) (bDS, tDS int
 }
 
 func buildCF2HintMap16(stems []cf2Stem16, mask []byte, blues *cf2Blues16, yScale16 int32) []cf2HintEdge16 {
+	if len(stems) > cf2MaxHints {
+		stems = stems[:cf2MaxHints]
+	}
 	type pendingStem struct {
 		ghostKind int8
 		bCS       int32

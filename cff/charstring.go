@@ -13,6 +13,9 @@ const (
 	maxCFF1ArgumentStack = 48
 	maxCFF2ArgumentStack = 513
 	maxCharStringSteps   = 100000
+	maxCFFStemHints      = 96
+	maxCFFHintMasks      = 1024
+	maxCFFOutlinePoints  = 65536
 )
 
 type charStringContext struct {
@@ -180,6 +183,10 @@ func (c *charStringContext) consumeStemHints(op string, allowEmpty bool) error {
 	if operands%2 != 0 {
 		return fmt.Errorf("invalid operand count in %s", op)
 	}
+	stemCount := operands / 2
+	if c.hintCount+stemCount > maxCFFStemHints {
+		return fmt.Errorf("charstring stem hint count %d exceeds maximum %d in %s", c.hintCount+stemCount, maxCFFStemHints, op)
+	}
 	if op == "hstem" || op == "hstemhm" {
 		y := c.hStemCursor
 		for j := 0; j+1 < operands; j += 2 {
@@ -190,7 +197,7 @@ func (c *charStringContext) consumeStemHints(op string, allowEmpty bool) error {
 		}
 		c.hStemCursor = y
 	}
-	c.hintCount += operands / 2
+	c.hintCount += stemCount
 	c.stack = c.stack[:0]
 	return nil
 }
@@ -369,19 +376,25 @@ func (c *charStringContext) interpret(data []byte) error {
 				if err := c.consumeFixedArgs(2, "rmoveto"); err != nil {
 					return err
 				}
-				c.rmoveto(c.stack[0], c.stack[1])
+				if err := c.rmoveto(c.stack[0], c.stack[1]); err != nil {
+					return err
+				}
 				c.stack = c.stack[:0]
 			case 22: // hmoveto
 				if err := c.consumeFixedArgs(1, "hmoveto"); err != nil {
 					return err
 				}
-				c.rmoveto(c.stack[0], 0)
+				if err := c.rmoveto(c.stack[0], 0); err != nil {
+					return err
+				}
 				c.stack = c.stack[:0]
 			case 4: // vmoveto
 				if err := c.consumeFixedArgs(1, "vmoveto"); err != nil {
 					return err
 				}
-				c.rmoveto(0, c.stack[0])
+				if err := c.rmoveto(0, c.stack[0]); err != nil {
+					return err
+				}
 				c.stack = c.stack[:0]
 			case 5: // lineto
 				if len(c.stack) == 0 || len(c.stack)%2 != 0 {
@@ -389,7 +402,9 @@ func (c *charStringContext) interpret(data []byte) error {
 				}
 				c.markWidthParsed()
 				for j := 0; j < len(c.stack); j += 2 {
-					c.rlineto(c.stack[j], c.stack[j+1])
+					if err := c.rlineto(c.stack[j], c.stack[j+1]); err != nil {
+						return err
+					}
 				}
 				c.stack = c.stack[:0]
 			case 6: // hlineto
@@ -399,9 +414,13 @@ func (c *charStringContext) interpret(data []byte) error {
 				c.markWidthParsed()
 				for j, v := range c.stack {
 					if j%2 == 0 {
-						c.rlineto(v, 0)
+						if err := c.rlineto(v, 0); err != nil {
+							return err
+						}
 					} else {
-						c.rlineto(0, v)
+						if err := c.rlineto(0, v); err != nil {
+							return err
+						}
 					}
 				}
 				c.stack = c.stack[:0]
@@ -412,9 +431,13 @@ func (c *charStringContext) interpret(data []byte) error {
 				c.markWidthParsed()
 				for j, v := range c.stack {
 					if j%2 == 0 {
-						c.rlineto(0, v)
+						if err := c.rlineto(0, v); err != nil {
+							return err
+						}
 					} else {
-						c.rlineto(v, 0)
+						if err := c.rlineto(v, 0); err != nil {
+							return err
+						}
 					}
 				}
 				c.stack = c.stack[:0]
@@ -427,7 +450,9 @@ func (c *charStringContext) interpret(data []byte) error {
 					dx1, dy1 := c.stack[j], c.stack[j+1]
 					dx2, dy2 := c.stack[j+2], c.stack[j+3]
 					dx3, dy3 := c.stack[j+4], c.stack[j+5]
-					c.rrcurveto(dx1, dy1, dx2, dy2, dx3, dy3)
+					if err := c.rrcurveto(dx1, dy1, dx2, dy2, dx3, dy3); err != nil {
+						return err
+					}
 				}
 				c.stack = c.stack[:0]
 			case 10: // callsubr
@@ -518,6 +543,9 @@ func (c *charStringContext) interpret(data []byte) error {
 					return fmt.Errorf("unexpected EOF reading %s", maskOp)
 				}
 				if op == 19 && maskBytes > 0 {
+					if len(c.hintMasks) >= maxCFFHintMasks {
+						return fmt.Errorf("charstring hintmask count exceeds maximum %d", maxCFFHintMasks)
+					}
 					maskCopy := make([]byte, maskBytes)
 					copy(maskCopy, data[i:i+maskBytes])
 					c.hintMasks = append(c.hintMasks, HintMaskSpan{
@@ -959,8 +987,18 @@ func (c *charStringContext) consumeEndcharArgs() error {
 	return nil
 }
 
-func (c *charStringContext) rmoveto(dx, dy float64) {
+func (c *charStringContext) reserveOutlinePoints(n int) error {
+	if len(c.outline.Points)+n > maxCFFOutlinePoints {
+		return fmt.Errorf("charstring outline point count exceeds maximum %d", maxCFFOutlinePoints)
+	}
+	return nil
+}
+
+func (c *charStringContext) rmoveto(dx, dy float64) error {
 	c.closeCurrentContour()
+	if err := c.reserveOutlinePoints(1); err != nil {
+		return err
+	}
 	c.x += dx
 	c.y += dy
 	to := charStringPoint(c.x, c.y)
@@ -970,9 +1008,13 @@ func (c *charStringContext) rmoveto(dx, dy float64) {
 		kind: charStringMoveSegment,
 		to:   to,
 	})
+	return nil
 }
 
-func (c *charStringContext) rlineto(dx, dy float64) {
+func (c *charStringContext) rlineto(dx, dy float64) error {
+	if err := c.reserveOutlinePoints(1); err != nil {
+		return err
+	}
 	from := charStringPoint(c.x, c.y)
 	c.x += dx
 	c.y += dy
@@ -984,6 +1026,7 @@ func (c *charStringContext) rlineto(dx, dy float64) {
 		from: from,
 		to:   to,
 	})
+	return nil
 }
 
 func (c *charStringContext) rcurveline() error {
@@ -993,9 +1036,13 @@ func (c *charStringContext) rcurveline() error {
 	c.markWidthParsed()
 	curveEnd := len(c.stack) - 2
 	for j := 0; j < curveEnd; j += 6 {
-		c.rrcurveto(c.stack[j], c.stack[j+1], c.stack[j+2], c.stack[j+3], c.stack[j+4], c.stack[j+5])
+		if err := c.rrcurveto(c.stack[j], c.stack[j+1], c.stack[j+2], c.stack[j+3], c.stack[j+4], c.stack[j+5]); err != nil {
+			return err
+		}
 	}
-	c.rlineto(c.stack[curveEnd], c.stack[curveEnd+1])
+	if err := c.rlineto(c.stack[curveEnd], c.stack[curveEnd+1]); err != nil {
+		return err
+	}
 	c.stack = c.stack[:0]
 	return nil
 }
@@ -1007,13 +1054,17 @@ func (c *charStringContext) rlinecurve() error {
 	c.markWidthParsed()
 	curveStart := len(c.stack) - 6
 	for j := 0; j < curveStart; j += 2 {
-		c.rlineto(c.stack[j], c.stack[j+1])
+		if err := c.rlineto(c.stack[j], c.stack[j+1]); err != nil {
+			return err
+		}
 	}
-	c.rrcurveto(
+	if err := c.rrcurveto(
 		c.stack[curveStart], c.stack[curveStart+1],
 		c.stack[curveStart+2], c.stack[curveStart+3],
 		c.stack[curveStart+4], c.stack[curveStart+5],
-	)
+	); err != nil {
+		return err
+	}
 	c.stack = c.stack[:0]
 	return nil
 }
@@ -1036,7 +1087,9 @@ func (c *charStringContext) vvcurveto() error {
 		dy1 := c.stack[j]
 		dx2, dy2 := c.stack[j+1], c.stack[j+2]
 		dy3 := c.stack[j+3]
-		c.rrcurveto(dx1, dy1, dx2, dy2, 0, dy3)
+		if err := c.rrcurveto(dx1, dy1, dx2, dy2, 0, dy3); err != nil {
+			return err
+		}
 		dx1 = 0
 		j += 4
 	}
@@ -1062,7 +1115,9 @@ func (c *charStringContext) hhcurveto() error {
 		dx1 := c.stack[j]
 		dx2, dy2 := c.stack[j+1], c.stack[j+2]
 		dx3 := c.stack[j+3]
-		c.rrcurveto(dx1, dy1, dx2, dy2, dx3, 0)
+		if err := c.rrcurveto(dx1, dy1, dx2, dy2, dx3, 0); err != nil {
+			return err
+		}
 		dy1 = 0
 		j += 4
 	}
@@ -1092,7 +1147,9 @@ func (c *charStringContext) alternatingCurve(horizontal bool, op string) error {
 				dx3 = c.stack[j]
 				j++
 			}
-			c.rrcurveto(dx1, 0, dx2, dy2, dx3, dy3)
+			if err := c.rrcurveto(dx1, 0, dx2, dy2, dx3, dy3); err != nil {
+				return err
+			}
 		} else {
 			dy1 := c.stack[j]
 			dx2, dy2 := c.stack[j+1], c.stack[j+2]
@@ -1102,7 +1159,9 @@ func (c *charStringContext) alternatingCurve(horizontal bool, op string) error {
 				dy3 = c.stack[j]
 				j++
 			}
-			c.rrcurveto(0, dy1, dx2, dy2, dx3, dy3)
+			if err := c.rrcurveto(0, dy1, dx2, dy2, dx3, dy3); err != nil {
+				return err
+			}
 		}
 		horizontal = !horizontal
 	}
@@ -1115,8 +1174,12 @@ func (c *charStringContext) hflex() error {
 		return errors.New("invalid operand count in hflex")
 	}
 	c.markWidthParsed()
-	c.rrcurveto(c.stack[0], 0, c.stack[1], c.stack[2], c.stack[3], 0)
-	c.rrcurveto(c.stack[4], 0, c.stack[5], -c.stack[2], c.stack[6], 0)
+	if err := c.rrcurveto(c.stack[0], 0, c.stack[1], c.stack[2], c.stack[3], 0); err != nil {
+		return err
+	}
+	if err := c.rrcurveto(c.stack[4], 0, c.stack[5], -c.stack[2], c.stack[6], 0); err != nil {
+		return err
+	}
 	c.stack = c.stack[:0]
 	return nil
 }
@@ -1126,8 +1189,12 @@ func (c *charStringContext) flex() error {
 		return errors.New("invalid operand count in flex")
 	}
 	c.markWidthParsed()
-	c.rrcurveto(c.stack[0], c.stack[1], c.stack[2], c.stack[3], c.stack[4], c.stack[5])
-	c.rrcurveto(c.stack[6], c.stack[7], c.stack[8], c.stack[9], c.stack[10], c.stack[11])
+	if err := c.rrcurveto(c.stack[0], c.stack[1], c.stack[2], c.stack[3], c.stack[4], c.stack[5]); err != nil {
+		return err
+	}
+	if err := c.rrcurveto(c.stack[6], c.stack[7], c.stack[8], c.stack[9], c.stack[10], c.stack[11]); err != nil {
+		return err
+	}
 	c.stack = c.stack[:0]
 	return nil
 }
@@ -1138,8 +1205,12 @@ func (c *charStringContext) hflex1() error {
 	}
 	c.markWidthParsed()
 	dy6 := -(c.stack[1] + c.stack[3] + c.stack[7])
-	c.rrcurveto(c.stack[0], c.stack[1], c.stack[2], c.stack[3], c.stack[4], 0)
-	c.rrcurveto(c.stack[5], 0, c.stack[6], c.stack[7], c.stack[8], dy6)
+	if err := c.rrcurveto(c.stack[0], c.stack[1], c.stack[2], c.stack[3], c.stack[4], 0); err != nil {
+		return err
+	}
+	if err := c.rrcurveto(c.stack[5], 0, c.stack[6], c.stack[7], c.stack[8], dy6); err != nil {
+		return err
+	}
 	c.stack = c.stack[:0]
 	return nil
 }
@@ -1155,8 +1226,12 @@ func (c *charStringContext) flex1() error {
 	if absFloat64(dx) > absFloat64(dy) {
 		dx6, dy6 = c.stack[10], -dy
 	}
-	c.rrcurveto(c.stack[0], c.stack[1], c.stack[2], c.stack[3], c.stack[4], c.stack[5])
-	c.rrcurveto(c.stack[6], c.stack[7], c.stack[8], c.stack[9], dx6, dy6)
+	if err := c.rrcurveto(c.stack[0], c.stack[1], c.stack[2], c.stack[3], c.stack[4], c.stack[5]); err != nil {
+		return err
+	}
+	if err := c.rrcurveto(c.stack[6], c.stack[7], c.stack[8], c.stack[9], dx6, dy6); err != nil {
+		return err
+	}
 	c.stack = c.stack[:0]
 	return nil
 }
@@ -1168,7 +1243,10 @@ func absFloat64(v float64) float64 {
 	return v
 }
 
-func (c *charStringContext) rrcurveto(dx1, dy1, dx2, dy2, dx3, dy3 float64) {
+func (c *charStringContext) rrcurveto(dx1, dy1, dx2, dy2, dx3, dy3 float64) error {
+	if err := c.reserveOutlinePoints(3); err != nil {
+		return err
+	}
 	x0, y0 := c.x, c.y
 	x1, y1 := x0+dx1, y0+dy1
 	x2, y2 := x1+dx2, y1+dy2
@@ -1188,6 +1266,7 @@ func (c *charStringContext) rrcurveto(dx1, dy1, dx2, dy2, dx3, dy3 float64) {
 	)
 	c.outline.Tags = append(c.outline.Tags, 2, 2, 1)
 	c.x, c.y = x3, y3
+	return nil
 }
 
 func charStringPoint(x, y float64) api.Vector {

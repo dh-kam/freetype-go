@@ -1,5 +1,10 @@
 package layout
 
+import (
+	"cmp"
+	"slices"
+)
+
 import "unicode"
 
 // JoiningType classifies characters per Unicode ArabicShaping.txt.
@@ -395,16 +400,22 @@ func ReorderCombiningMarks(runes []rune) {
 		for j < n && modifiedCombiningClass(runes[j]) != 0 {
 			j++
 		}
-		// Insertion sort (stable) over runes[i:j].
-		for a := i + 1; a < j; a++ {
-			cur := runes[a]
-			curCC := modifiedCombiningClass(cur)
-			b := a - 1
-			for b >= i && modifiedCombiningClass(runes[b]) > curCC {
-				runes[b+1] = runes[b]
-				b--
+		if j-i <= 16 {
+			// Insertion sort (stable) over runes[i:j].
+			for a := i + 1; a < j; a++ {
+				cur := runes[a]
+				curCC := modifiedCombiningClass(cur)
+				b := a - 1
+				for b >= i && modifiedCombiningClass(runes[b]) > curCC {
+					runes[b+1] = runes[b]
+					b--
+				}
+				runes[b+1] = cur
 			}
-			runes[b+1] = cur
+		} else {
+			slices.SortStableFunc(runes[i:j], func(a, b rune) int {
+				return cmp.Compare(modifiedCombiningClass(a), modifiedCombiningClass(b))
+			})
 		}
 		i = j
 	}

@@ -5,9 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"sync"
 
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
+)
+
+const (
+	maxCFFVariationStoreEntries uint64 = 1 << 20
+	maxCFFFDArrayCount                 = 4096
+	maxCFFPrivateTotalBytes     int64  = 16 << 20
 )
 
 // Index represents a CFF INDEX structure.
@@ -20,8 +28,11 @@ type Index struct {
 
 // Get returns the i-th object in the INDEX.
 func (idx *Index) Get(i int) ([]byte, error) {
-	if i < 0 || i >= int(idx.Count) {
+	if i < 0 || i >= int(idx.Count) || i+1 >= len(idx.Offsets) {
 		return nil, errors.New("index out of range")
+	}
+	if idx.Offsets[i] == 0 || idx.Offsets[i+1] == 0 {
+		return nil, errors.New("invalid offset in index")
 	}
 	start := idx.Offsets[i] - 1
 	end := idx.Offsets[i+1] - 1
@@ -64,7 +75,10 @@ type CFF struct {
 	VariationStore *VariationStore
 	Stream         api.Stream
 
+	varMu           sync.RWMutex
 	variationCoords []float64
+	stringPool      string
+	stringPoolPtr   *byte
 }
 
 // FontDict represents a CFF/CFF2 Font DICT and its corresponding Private DICT.
@@ -253,6 +267,7 @@ func ParseCFF(stream api.Stream, offset int64) (*CFF, error) {
 		return nil, fmt.Errorf("failed to parse String INDEX: %v", err)
 	}
 	cff.StringIndex = *stringIndex
+	cff.initStringPool()
 	curr = next
 
 	// Global Subr INDEX
@@ -293,7 +308,8 @@ func ParseCFF(stream api.Stream, offset int64) (*CFF, error) {
 				return nil, err
 			}
 		} else if priv, ok := topDict[opPrivate]; ok && len(priv) >= 2 {
-			privateDict, err := parsePrivateDict(stream, offset, priv, 2, nil)
+			cache := newPrivateDictCache()
+			privateDict, err := parsePrivateDictCached(stream, offset, priv, 2, nil, cache)
 			if err != nil {
 				return nil, err
 			}
@@ -314,15 +330,23 @@ func (c *CFF) parseCFF1FDArrayAndSelect(stream api.Stream, offset int64, topDict
 	if err != nil {
 		return err
 	}
-	fdArray, _, err := parseIndex(stream, offset+fdArrayOffset)
+	fdArrayAbs, err := addOffset(offset, fdArrayOffset)
+	if err != nil {
+		return err
+	}
+	fdArray, _, err := parseIndex(stream, fdArrayAbs)
 	if err != nil {
 		return fmt.Errorf("failed to parse CFF FDArray INDEX: %v", err)
 	}
 	if fdArray.Count == 0 {
 		return errors.New("CFF FDArray INDEX is empty")
 	}
+	if int(fdArray.Count) > maxCFFFDArrayCount {
+		return fmt.Errorf("CFF FDArray count %d exceeds maximum %d", fdArray.Count, maxCFFFDArrayCount)
+	}
 	c.FDArrayIndex = *fdArray
 	c.FontDicts = make([]FontDict, fdArray.Count)
+	cache := newPrivateDictCache()
 	for i := 0; i < int(fdArray.Count); i++ {
 		fdData, err := fdArray.Get(i)
 		if err != nil {
@@ -334,7 +358,7 @@ func (c *CFF) parseCFF1FDArrayAndSelect(stream api.Stream, offset int64, topDict
 		}
 		fontDict := FontDict{Dict: fdDict}
 		if priv, ok := fdDict[opPrivate]; ok && len(priv) >= 2 {
-			privateDict, err := parsePrivateDict(stream, offset, priv, 2, nil)
+			privateDict, err := parsePrivateDictCached(stream, offset, priv, 2, nil, cache)
 			if err != nil {
 				return fmt.Errorf("failed to parse CFF Private DICT %d: %v", i, err)
 			}
@@ -413,7 +437,11 @@ func parseCFF2(stream api.Stream, offset int64, cff *CFF) (*CFF, error) {
 	if err != nil {
 		return nil, err
 	}
-	fdArray, _, err := parseIndex32(stream, offset+fdArrayOffset)
+	fdArrayAbs, err := addOffset(offset, fdArrayOffset)
+	if err != nil {
+		return nil, err
+	}
+	fdArray, _, err := parseIndex32(stream, fdArrayAbs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse CFF2 FDArray INDEX: %v", err)
 	}
@@ -421,8 +449,12 @@ func parseCFF2(stream api.Stream, offset int64, cff *CFF) (*CFF, error) {
 	if fdArray.Count == 0 {
 		return nil, errors.New("CFF2 FDArray INDEX is empty")
 	}
+	if int(fdArray.Count) > maxCFFFDArrayCount {
+		return nil, fmt.Errorf("CFF2 FDArray count %d exceeds maximum %d", fdArray.Count, maxCFFFDArrayCount)
+	}
 
 	cff.FontDicts = make([]FontDict, fdArray.Count)
+	cache := newPrivateDictCache()
 	for i := 0; i < int(fdArray.Count); i++ {
 		fdData, err := fdArray.Get(i)
 		if err != nil {
@@ -436,7 +468,7 @@ func parseCFF2(stream api.Stream, offset int64, cff *CFF) (*CFF, error) {
 		if !ok {
 			return nil, fmt.Errorf("CFF2 Font DICT %d missing Private DICT", i)
 		}
-		privateDict, err := parsePrivateDict(stream, offset, priv, 4, cff.VariationStore)
+		privateDict, err := parsePrivateDictCached(stream, offset, priv, 4, cff.VariationStore, cache)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse CFF2 Private DICT %d: %v", i, err)
 		}
@@ -463,7 +495,44 @@ func parseCFF2(stream api.Stream, offset int64, cff *CFF) (*CFF, error) {
 	return cff, nil
 }
 
+type privateDictKey struct {
+	offset int64
+	size   int64
+}
+
+type privateDictCache struct {
+	privateDicts map[privateDictKey]PrivateDict
+	localSubrs   map[int64]Index
+	totalBytes   int64
+}
+
+func newPrivateDictCache() *privateDictCache {
+	return &privateDictCache{
+		privateDicts: make(map[privateDictKey]PrivateDict),
+		localSubrs:   make(map[int64]Index),
+	}
+}
+
+func (pc *privateDictCache) reserve(n int64) error {
+	if n < 0 || n > maxCFFPrivateTotalBytes-pc.totalBytes {
+		return fmt.Errorf("CFF Private DICT and Local Subr data exceeds maximum size %d", maxCFFPrivateTotalBytes)
+	}
+	pc.totalBytes += n
+	return nil
+}
+
+func addOffset(base, delta int64) (int64, error) {
+	if base < 0 || delta < 0 || delta > math.MaxInt64-base {
+		return 0, errors.New("CFF offset overflow")
+	}
+	return base + delta, nil
+}
+
 func parsePrivateDict(stream api.Stream, tableOffset int64, operands []float64, indexCountSize int, varStore *VariationStore) (PrivateDict, error) {
+	return parsePrivateDictCached(stream, tableOffset, operands, indexCountSize, varStore, newPrivateDictCache())
+}
+
+func parsePrivateDictCached(stream api.Stream, tableOffset int64, operands []float64, indexCountSize int, varStore *VariationStore, cache *privateDictCache) (PrivateDict, error) {
 	privSize, err := dictUint(operands, 0, "Private DICT size")
 	if err != nil {
 		return PrivateDict{}, err
@@ -477,8 +546,21 @@ func parsePrivateDict(stream api.Stream, tableOffset int64, operands []float64, 
 		privateDict.Dict = map[int][]float64{}
 		return privateDict, nil
 	}
+	absPrivOff, err := addOffset(tableOffset, privOff)
+	if err != nil {
+		return PrivateDict{}, err
+	}
+	key := privateDictKey{offset: absPrivOff, size: privSize}
+	if cache != nil {
+		if cached, ok := cache.privateDicts[key]; ok {
+			return cached, nil
+		}
+		if err := cache.reserve(privSize); err != nil {
+			return PrivateDict{}, err
+		}
+	}
 
-	privData, err := readData(stream, tableOffset+privOff, privSize)
+	privData, err := readData(stream, absPrivOff, privSize)
 	if err != nil {
 		return PrivateDict{}, fmt.Errorf("failed to read Private DICT: %v", err)
 	}
@@ -504,27 +586,76 @@ func parsePrivateDict(stream api.Stream, tableOffset int64, operands []float64, 
 		if err != nil {
 			return PrivateDict{}, err
 		}
-		lsIdx, _, err := parseIndexWithCountSize(stream, tableOffset+privOff+localSubrOffset, indexCountSize)
+		subrAbsOff, err := addOffset(absPrivOff, localSubrOffset)
 		if err != nil {
-			return PrivateDict{}, fmt.Errorf("failed to parse Local Subr INDEX: %v", err)
+			return PrivateDict{}, err
 		}
-		privateDict.LocalSubrIndex = *lsIdx
+		if cache != nil {
+			if cachedSubrs, ok := cache.localSubrs[subrAbsOff]; ok {
+				privateDict.LocalSubrIndex = cachedSubrs
+			} else {
+				lsIdx, _, err := parseIndexWithCountSize(stream, subrAbsOff, indexCountSize)
+				if err != nil {
+					return PrivateDict{}, fmt.Errorf("failed to parse Local Subr INDEX: %v", err)
+				}
+				subrBytes := int64(len(lsIdx.Data)) + int64(len(lsIdx.Offsets))*4
+				if err := cache.reserve(subrBytes); err != nil {
+					return PrivateDict{}, err
+				}
+				cache.localSubrs[subrAbsOff] = *lsIdx
+				privateDict.LocalSubrIndex = *lsIdx
+			}
+		} else {
+			lsIdx, _, err := parseIndexWithCountSize(stream, subrAbsOff, indexCountSize)
+			if err != nil {
+				return PrivateDict{}, fmt.Errorf("failed to parse Local Subr INDEX: %v", err)
+			}
+			privateDict.LocalSubrIndex = *lsIdx
+		}
 	}
 
+	if cache != nil {
+		cache.privateDicts[key] = privateDict
+	}
 	return privateDict, nil
+}
+
+type rawSliceKey struct {
+	ptr    *byte
+	length int
 }
 
 // SetVariationCoordinates sets normalized variation coordinates for CFF2 glyph loading.
 func (c *CFF) SetVariationCoordinates(coords []float64) {
-	c.variationCoords = append(c.variationCoords[:0], coords...)
+	if c == nil {
+		return
+	}
+	nextCoords := append([]float64(nil), coords...)
+	c.varMu.Lock()
+	defer c.varMu.Unlock()
+	c.variationCoords = nextCoords
 	if c.Major == 2 && c.VariationStore != nil {
+		var reparsed map[rawSliceKey]map[int][]float64
+		if len(c.FontDicts) > 1 {
+			reparsed = make(map[rawSliceKey]map[int][]float64)
+		}
 		for i := range c.FontDicts {
 			raw := c.FontDicts[i].PrivateDict.rawData
 			if len(raw) == 0 {
 				continue
 			}
-			if updated, err := parseDict(raw, c.VariationStore, c.variationCoords); err == nil {
+			key := rawSliceKey{ptr: &raw[0], length: len(raw)}
+			if reparsed != nil {
+				if cached, ok := reparsed[key]; ok {
+					c.FontDicts[i].PrivateDict.Dict = cached
+					continue
+				}
+			}
+			if updated, err := parseDict(raw, c.VariationStore, nextCoords); err == nil {
 				c.FontDicts[i].PrivateDict.Dict = updated
+				if reparsed != nil {
+					reparsed[key] = updated
+				}
 			}
 		}
 	}
@@ -532,7 +663,13 @@ func (c *CFF) SetVariationCoordinates(coords []float64) {
 
 // VariationCoordinates returns the normalized variation coordinates used by LoadGlyphOutline.
 func (c *CFF) VariationCoordinates() []float64 {
-	return append([]float64(nil), c.variationCoords...)
+	if c == nil {
+		return nil
+	}
+	c.varMu.RLock()
+	coords := append([]float64(nil), c.variationCoords...)
+	c.varMu.RUnlock()
+	return coords
 }
 
 // LoadGlyphOutlineAt loads a glyph outline at normalized variation coordinates.
@@ -548,7 +685,10 @@ func (c *CFF) LoadGlyphOutlineWithHintsAt(glyphIndex int, coords []float64) (*co
 }
 
 func (c *CFF) LoadGlyphOutline(glyphIndex int) (*core.Outline, error) {
-	outline, _, err := c.loadGlyphOutlineWithHints(glyphIndex, c.variationCoords)
+	c.varMu.RLock()
+	coords := c.variationCoords
+	c.varMu.RUnlock()
+	outline, _, err := c.loadGlyphOutlineWithHints(glyphIndex, coords)
 	return outline, err
 }
 
@@ -572,14 +712,18 @@ func (c *CFF) loadGlyphOutlineWithHints(glyphIndex int, variationCoords []float6
 				return nil, GlyphHints{}, err
 			}
 		}
+		c.varMu.RLock()
 		if fdIndex < 0 || fdIndex >= len(c.FontDicts) {
+			c.varMu.RUnlock()
 			return nil, GlyphHints{}, fmt.Errorf("CFF2 FD index %d out of range", fdIndex)
 		}
 		privateDict := &c.FontDicts[fdIndex].PrivateDict
-		opts.localSubrs = &privateDict.LocalSubrIndex
+		subrsCopy := privateDict.LocalSubrIndex
+		opts.localSubrs = &subrsCopy
 		opts.defaultVSIndex = privateDict.VSIndex
 		opts.variationStore = c.VariationStore
 		opts.variationCoords = variationCoords
+		c.varMu.RUnlock()
 	} else if c.FDArrayIndex.Count > 0 {
 		fdIndex := 0
 		if c.FDSelect != nil {
@@ -718,59 +862,90 @@ func parseVariationStore(stream api.Stream, offset int64) (*VariationStore, erro
 
 func parseItemVariationStore(vs *VariationStore) error {
 	data := vs.Data
-	if len(data) < 8 {
+	dataLen := uint64(len(data))
+	if dataLen < 8 {
 		return io.ErrUnexpectedEOF
 	}
 	format := binary.BigEndian.Uint16(data[0:2])
 	if format != 1 {
 		return fmt.Errorf("unsupported ItemVariationStore format %d", format)
 	}
-	regionListOffset := int(binary.BigEndian.Uint32(data[2:6]))
-	itemVariationDataCount := int(binary.BigEndian.Uint16(data[6:8]))
-	itemOffsetsEnd := 8 + itemVariationDataCount*4
-	if itemOffsetsEnd > len(data) {
+	regionListOffset := uint64(binary.BigEndian.Uint32(data[2:6]))
+	itemVariationDataCount := uint64(binary.BigEndian.Uint16(data[6:8]))
+	itemOffsetsEnd := uint64(8) + itemVariationDataCount*4
+	if itemOffsetsEnd > dataLen {
 		return io.ErrUnexpectedEOF
 	}
-	if regionListOffset+4 > len(data) {
+	if regionListOffset > dataLen || dataLen-regionListOffset < 4 {
 		return io.ErrUnexpectedEOF
 	}
 
-	axisCount := int(binary.BigEndian.Uint16(data[regionListOffset : regionListOffset+2]))
-	regionCount := int(binary.BigEndian.Uint16(data[regionListOffset+2 : regionListOffset+4]))
-	regionListEnd := regionListOffset + 4 + axisCount*regionCount*6
-	if regionListEnd > len(data) {
+	regOff := int(regionListOffset)
+	axisCount := uint64(binary.BigEndian.Uint16(data[regOff : regOff+2]))
+	regionCount := uint64(binary.BigEndian.Uint16(data[regOff+2 : regOff+4]))
+	regionBytes := axisCount * regionCount * 6
+	if regionBytes > dataLen-regionListOffset-4 {
 		return io.ErrUnexpectedEOF
 	}
+
+	regionEntries := uint64(1) + regionCount + axisCount*regionCount
+	if regionEntries > maxCFFVariationStoreEntries {
+		return fmt.Errorf("VariationStore region list exceeds maximum size")
+	}
+	totalEntries := regionEntries
+	if itemVariationDataCount > maxCFFVariationStoreEntries-totalEntries {
+		return fmt.Errorf("VariationStore item list exceeds maximum size")
+	}
+	totalEntries += itemVariationDataCount
+
 	vs.AxisCount = uint16(axisCount)
 	vs.RegionCount = uint16(regionCount)
-	vs.Regions = make([]VariationRegion, regionCount)
-	p := regionListOffset + 4
-	for i := 0; i < regionCount; i++ {
-		region := VariationRegion{Axes: make([]VariationRegionAxis, axisCount)}
-		for j := 0; j < axisCount; j++ {
-			region.Axes[j] = VariationRegionAxis{
-				Start: f2Dot14(data[p : p+2]),
-				Peak:  f2Dot14(data[p+2 : p+4]),
-				End:   f2Dot14(data[p+4 : p+6]),
+	vs.Regions = nil
+	if regionCount > 0 && axisCount > 0 {
+		vs.Regions = make([]VariationRegion, int(regionCount))
+		p := regOff + 4
+		for i := 0; i < int(regionCount); i++ {
+			region := VariationRegion{Axes: make([]VariationRegionAxis, int(axisCount))}
+			for j := 0; j < int(axisCount); j++ {
+				region.Axes[j] = VariationRegionAxis{
+					Start: f2Dot14(data[p : p+2]),
+					Peak:  f2Dot14(data[p+2 : p+4]),
+					End:   f2Dot14(data[p+4 : p+6]),
+				}
+				p += 6
 			}
-			p += 6
+			vs.Regions[i] = region
 		}
-		vs.Regions[i] = region
 	}
 
-	vs.ItemVariationData = make([]ItemVariationData, itemVariationDataCount)
-	vs.ItemVariationRegionCounts = make([]uint16, itemVariationDataCount)
-	for i := 0; i < itemVariationDataCount; i++ {
-		itemOffset := int(binary.BigEndian.Uint32(data[8+i*4 : 12+i*4]))
+	vs.ItemVariationData = make([]ItemVariationData, int(itemVariationDataCount))
+	vs.ItemVariationRegionCounts = make([]uint16, int(itemVariationDataCount))
+	var parsedCache map[uint64]ItemVariationData
+	if itemVariationDataCount > 1 {
+		parsedCache = make(map[uint64]ItemVariationData)
+	}
+	for i := 0; i < int(itemVariationDataCount); i++ {
+		itemOffset := uint64(binary.BigEndian.Uint32(data[8+i*4 : 12+i*4]))
 		if itemOffset == 0 {
 			continue
 		}
-		if itemOffset+6 > len(data) {
+		if parsedCache != nil {
+			if cached, ok := parsedCache[itemOffset]; ok {
+				vs.ItemVariationData[i] = cached
+				vs.ItemVariationRegionCounts[i] = uint16(len(cached.RegionIndexes))
+				continue
+			}
+		}
+		if itemOffset > dataLen || dataLen-itemOffset < 6 {
 			return io.ErrUnexpectedEOF
 		}
-		itemData, err := parseItemVariationData(data[itemOffset:], regionCount)
+		itemData, entries, err := parseItemVariationData(data[int(itemOffset):], regionCount, maxCFFVariationStoreEntries-totalEntries)
 		if err != nil {
 			return fmt.Errorf("failed to parse ItemVariationData %d: %v", i, err)
+		}
+		totalEntries += entries
+		if parsedCache != nil {
+			parsedCache[itemOffset] = itemData
 		}
 		vs.ItemVariationData[i] = itemData
 		vs.ItemVariationRegionCounts[i] = uint16(len(itemData.RegionIndexes))
@@ -778,76 +953,90 @@ func parseItemVariationStore(vs *VariationStore) error {
 	return nil
 }
 
-func parseItemVariationData(data []byte, regionCount int) (ItemVariationData, error) {
-	if len(data) < 6 {
-		return ItemVariationData{}, io.ErrUnexpectedEOF
+func parseItemVariationData(data []byte, regionCount uint64, remainingBudget uint64) (ItemVariationData, uint64, error) {
+	dataLen := uint64(len(data))
+	if dataLen < 6 {
+		return ItemVariationData{}, 0, io.ErrUnexpectedEOF
 	}
-	itemCount := int(binary.BigEndian.Uint16(data[0:2]))
+	itemCount := uint64(binary.BigEndian.Uint16(data[0:2]))
 	wordDeltaPacked := binary.BigEndian.Uint16(data[2:4])
-	regionIndexCount := int(binary.BigEndian.Uint16(data[4:6]))
+	regionIndexCount := uint64(binary.BigEndian.Uint16(data[4:6]))
 	longWords := wordDeltaPacked&0x8000 != 0
-	wordDeltaCount := int(wordDeltaPacked & 0x7fff)
+	wordDeltaCount := uint64(wordDeltaPacked & 0x7fff)
 	if wordDeltaCount > regionIndexCount {
-		return ItemVariationData{}, fmt.Errorf("wordDeltaCount %d exceeds regionIndexCount %d", wordDeltaCount, regionIndexCount)
+		return ItemVariationData{}, 0, fmt.Errorf("wordDeltaCount %d exceeds regionIndexCount %d", wordDeltaCount, regionIndexCount)
 	}
 
-	regionIndexesEnd := 6 + regionIndexCount*2
-	if regionIndexesEnd > len(data) {
-		return ItemVariationData{}, io.ErrUnexpectedEOF
-	}
-	itemData := ItemVariationData{
-		ItemCount:      uint16(itemCount),
-		LongWords:      longWords,
-		WordDeltaCount: uint16(wordDeltaCount),
-		RegionIndexes:  make([]uint16, regionIndexCount),
-	}
-	for j := 0; j < regionIndexCount; j++ {
-		regionIndex := binary.BigEndian.Uint16(data[6+j*2 : 8+j*2])
-		if int(regionIndex) >= regionCount {
-			return ItemVariationData{}, fmt.Errorf("VariationStore region index %d out of range", regionIndex)
-		}
-		itemData.RegionIndexes[j] = regionIndex
+	regionIndexesEnd := uint64(6) + regionIndexCount*2
+	if regionIndexesEnd > dataLen {
+		return ItemVariationData{}, 0, io.ErrUnexpectedEOF
 	}
 
-	wordBytes := 2
-	shortBytes := 1
+	entries := uint64(1) + regionIndexCount + itemCount + itemCount*regionIndexCount
+	if entries > remainingBudget {
+		return ItemVariationData{}, 0, fmt.Errorf("VariationStore item data exceeds maximum size")
+	}
+
+	wordBytes := uint64(2)
+	shortBytes := uint64(1)
 	if longWords {
 		wordBytes = 4
 		shortBytes = 2
 	}
 	rowSize := wordDeltaCount*wordBytes + (regionIndexCount-wordDeltaCount)*shortBytes
-	deltaDataEnd := regionIndexesEnd + itemCount*rowSize
-	if deltaDataEnd > len(data) {
-		return ItemVariationData{}, io.ErrUnexpectedEOF
+	deltaBytes := itemCount * rowSize
+	if deltaBytes > dataLen-regionIndexesEnd {
+		return ItemVariationData{}, 0, io.ErrUnexpectedEOF
 	}
 
-	p := regionIndexesEnd
-	itemData.DeltaSets = make([][]int32, itemCount)
-	for row := 0; row < itemCount; row++ {
-		deltas := make([]int32, regionIndexCount)
-		for col := 0; col < regionIndexCount; col++ {
-			if col < wordDeltaCount {
-				if longWords {
-					deltas[col] = int32(binary.BigEndian.Uint32(data[p : p+4]))
-					p += 4
+	itemData := ItemVariationData{
+		ItemCount:      uint16(itemCount),
+		LongWords:      longWords,
+		WordDeltaCount: uint16(wordDeltaCount),
+	}
+	if regionIndexCount > 0 {
+		itemData.RegionIndexes = make([]uint16, int(regionIndexCount))
+		for j := 0; j < int(regionIndexCount); j++ {
+			regionIndex := binary.BigEndian.Uint16(data[6+j*2 : 8+j*2])
+			if uint64(regionIndex) >= regionCount {
+				return ItemVariationData{}, 0, fmt.Errorf("VariationStore region index %d out of range", regionIndex)
+			}
+			itemData.RegionIndexes[j] = regionIndex
+		}
+	}
+
+	if itemCount > 0 && regionIndexCount > 0 {
+		p := int(regionIndexesEnd)
+		flat := make([]int32, int(itemCount*regionIndexCount))
+		itemData.DeltaSets = make([][]int32, int(itemCount))
+		rCount := int(regionIndexCount)
+		wCount := int(wordDeltaCount)
+		for row := 0; row < int(itemCount); row++ {
+			deltas := flat[row*rCount : (row+1)*rCount]
+			for col := 0; col < rCount; col++ {
+				if col < wCount {
+					if longWords {
+						deltas[col] = int32(binary.BigEndian.Uint32(data[p : p+4]))
+						p += 4
+					} else {
+						deltas[col] = int32(int16(binary.BigEndian.Uint16(data[p : p+2])))
+						p += 2
+					}
 				} else {
-					deltas[col] = int32(int16(binary.BigEndian.Uint16(data[p : p+2])))
-					p += 2
-				}
-			} else {
-				if longWords {
-					deltas[col] = int32(int16(binary.BigEndian.Uint16(data[p : p+2])))
-					p += 2
-				} else {
-					deltas[col] = int32(int8(data[p]))
-					p++
+					if longWords {
+						deltas[col] = int32(int16(binary.BigEndian.Uint16(data[p : p+2])))
+						p += 2
+					} else {
+						deltas[col] = int32(int8(data[p]))
+						p++
+					}
 				}
 			}
+			itemData.DeltaSets[row] = deltas
 		}
-		itemData.DeltaSets[row] = deltas
 	}
 
-	return itemData, nil
+	return itemData, entries, nil
 }
 
 func variationRegionScalar(region VariationRegion, coords []float64) float64 {

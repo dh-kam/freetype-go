@@ -605,6 +605,17 @@ func parseCMap(s api.Stream) (CMap, error) {
 		return nil, err
 	}
 
+	if s.Size() < 4+int64(numTables)*8 {
+		return nil, errors.New("cmap table too short for encoding records")
+	}
+
+	type cachedCMapSubtable struct {
+		cmap CMap
+		err  error
+	}
+	parsedByOffset := make(map[uint32]cachedCMapSubtable)
+	const maxUniqueParsedCMapSubtables = 64
+
 	var bestCMap CMap
 	bestScore := -1
 	var bestVariation *CMapFormat14
@@ -626,8 +637,22 @@ func parseCMap(s api.Stream) (CMap, error) {
 		}
 
 		score := cmapSubtableScore(platformID, encodingID)
+		isFormat14Candidate := platformID == 0 && encodingID == 5
+		isFormat2Candidate := score < 0 && isCMapFormat2Encoding(platformID, encodingID)
+		if !isFormat14Candidate && !isFormat2Candidate && score <= bestScore {
+			continue
+		}
 
-		cmap, err := parseCMapSubtable(s, int64(offset))
+		var cmap CMap
+		if cached, ok := parsedByOffset[offset]; ok {
+			cmap, err = cached.cmap, cached.err
+		} else {
+			if len(parsedByOffset) >= maxUniqueParsedCMapSubtables {
+				continue
+			}
+			cmap, err = parseCMapSubtable(s, int64(offset))
+			parsedByOffset[offset] = cachedCMapSubtable{cmap: cmap, err: err}
+		}
 		if err != nil {
 			continue
 		}
@@ -3242,8 +3267,10 @@ func parseVDMX(s api.Stream) (VDMXTable, error) {
 		}
 	}
 
+	const maxVDMXTotalRecords = 65536
 	t.GroupOffsets = make([]uint16, ratioCount)
 	seenGroupOffsets := make(map[uint16]bool, ratioCount)
+	uniqueOffsets := make([]uint16, 0, int(t.NumVDMXGroups))
 	for i := 0; i < ratioCount; i++ {
 		groupOffset, err := readUint16(s, groupOffsetsOffset+int64(i*2))
 		if err != nil {
@@ -3257,9 +3284,44 @@ func parseVDMX(s api.Stream) (VDMXTable, error) {
 		if int64(groupOffset) < groupDataMinOffset {
 			return t, errors.New("VDMX group offset points into header")
 		}
-		if len(t.Groups) >= int(t.NumVDMXGroups) {
+		if len(uniqueOffsets) >= int(t.NumVDMXGroups) {
 			return t, errors.New("VDMX table has more group offsets than declared groups")
 		}
+		uniqueOffsets = append(uniqueOffsets, groupOffset)
+	}
+
+	// Verify unique VDMX group byte ranges do not overlap and stay within a
+	// cumulative record budget before allocating records.
+	sortedOffsets := make([]uint16, len(uniqueOffsets))
+	copy(sortedOffsets, uniqueOffsets)
+	sort.Slice(sortedOffsets, func(i, j int) bool {
+		return sortedOffsets[i] < sortedOffsets[j]
+	})
+	var totalRecords int64
+	for idx, off16 := range sortedOffsets {
+		off := int64(off16)
+		if s.Size() < off+4 {
+			return t, errors.New("VDMX group too short")
+		}
+		numRecords, err := readUint16(s, off)
+		if err != nil {
+			return t, err
+		}
+		groupEnd := off + 4 + int64(numRecords)*6
+		if groupEnd > s.Size() {
+			return t, errors.New("VDMX group too short for records")
+		}
+		if idx+1 < len(sortedOffsets) && groupEnd > int64(sortedOffsets[idx+1]) {
+			return t, errors.New("VDMX groups overlap")
+		}
+		totalRecords += int64(numRecords)
+		if totalRecords > maxVDMXTotalRecords {
+			return t, errors.New("VDMX total records exceed limit")
+		}
+	}
+
+	t.Groups = make([]VDMXGroup, 0, len(uniqueOffsets))
+	for _, groupOffset := range uniqueOffsets {
 		group, err := parseVDMXGroup(s, int64(groupOffset))
 		if err != nil {
 			return t, err

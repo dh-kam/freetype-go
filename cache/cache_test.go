@@ -140,10 +140,10 @@ func TestManagerLookupSizeOrCreateSelectsAndCachesSize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second LookupSizeOrCreate failed: %v", err)
 	}
-	if first != second {
-		t.Fatal("cached size mismatch")
+	if first == second {
+		t.Fatal("expected LookupSizeOrCreate to return isolated copies, got identical pointer")
 	}
-	if first.Face != face || first.Request != req {
+	if first.Face != second.Face || first.Request != second.Request || first.Face != face || first.Request != req {
 		t.Fatal("cached size did not retain face and request")
 	}
 	if len(face.setSizes) != 1 || face.setSizes[0].Width != 12 || face.setSizes[0].Height != 18 {

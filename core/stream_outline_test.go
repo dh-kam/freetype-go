@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"io"
+	"math"
 	"os"
 	"testing"
 
@@ -85,6 +86,39 @@ func TestOutlineScaleTranslateAndAccessors(t *testing.T) {
 		if got != want[i] {
 			t.Fatalf("point %d = %+v, want %+v", i, got, want[i])
 		}
+	}
+}
+
+func TestOutlineNilSafetyRoundingAndSaturation(t *testing.T) {
+	var nilOutline *Outline
+	nilOutline.Scale(1<<16, 1<<16)
+	nilOutline.Translate(10, 20)
+	nilOutline.Transform(&api.Matrix{XX: 1 << 16, YY: 1 << 16})
+
+	// Rounding in Transform: 1 * 0.5 -> 1, -1 * 0.5 -> -1.
+	rounded := &Outline{
+		Points: []api.Vector{{X: 1, Y: -1}},
+	}
+	rounded.Transform(&api.Matrix{XX: 0x8000, YY: 0x8000})
+	if rounded.Points[0].X != 1 || rounded.Points[0].Y != -1 {
+		t.Fatalf("rounded Transform = %+v, want {1 -1}", rounded.Points[0])
+	}
+
+	// Saturation in Translate and Transform.
+	sat := &Outline{
+		Points: []api.Vector{{X: math.MaxInt32 - 5, Y: math.MinInt32 + 5}},
+	}
+	sat.Translate(100, -100)
+	if sat.Points[0].X != math.MaxInt32 || sat.Points[0].Y != math.MinInt32 {
+		t.Fatalf("saturated Translate = %+v, want {%d %d}", sat.Points[0], math.MaxInt32, math.MinInt32)
+	}
+
+	satTransform := &Outline{
+		Points: []api.Vector{{X: 1 << 30, Y: -1 << 30}},
+	}
+	satTransform.Transform(&api.Matrix{XX: 4 << 16, YY: 4 << 16})
+	if satTransform.Points[0].X != math.MaxInt32 || satTransform.Points[0].Y != math.MinInt32 {
+		t.Fatalf("saturated Transform = %+v, want {%d %d}", satTransform.Points[0], math.MaxInt32, math.MinInt32)
 	}
 }
 

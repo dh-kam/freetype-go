@@ -144,3 +144,229 @@ func TestManager_ConcurrentLookupGlyphForSizeSafe(t *testing.T) {
 		t.Fatalf("concurrent cache lookup error: %v", err)
 	}
 }
+
+func TestCache_NestedNonComparableKeyDoesNotPanic(t *testing.T) {
+	c := NewCache(4)
+	nestedKeys := []interface{}{
+		SizeRequest{FaceID: []int{1, 2}, Width: 12, Height: 12},
+		GlyphRequest{SizeID: map[string]int{"a": 1}, GlyphIndex: 3},
+		struct{ Inner interface{} }{Inner: func() {}},
+	}
+	for _, key := range nestedKeys {
+		c.Add(key, "value")
+		if _, ok := c.Get(key); ok {
+			t.Fatalf("expected nested non-comparable key %T to be ignored", key)
+		}
+		c.Remove(key)
+	}
+	if c.Len() != 0 {
+		t.Fatalf("Len() = %d, want 0", c.Len())
+	}
+
+	m := NewManager(4, 4, 4)
+	face := &sizeAwareTestFace{slot: &sizeAwareTestSlot{}}
+	req := SizeRequest{FaceID: []byte("unhashable"), Width: 16, Height: 16}
+	if _, err := m.LookupSizeOrCreate(req, face); err != nil {
+		t.Fatalf("LookupSizeOrCreate with nested uncomparable FaceID failed: %v", err)
+	}
+	if _, ok := m.LookupSize(req); ok {
+		t.Fatal("expected nested uncomparable SizeRequest not to be cached")
+	}
+}
+
+func TestCache_NilReceiverAndOverwriteEvictionAndPanicSafety(t *testing.T) {
+	var nilCache *Cache
+	nilCache.SetOnEvict(func(k, v interface{}) {})
+	nilCache.Add("k", 1)
+	if _, ok := nilCache.Get("k"); ok {
+		t.Fatal("nil cache Get returned true")
+	}
+	nilCache.Remove("k")
+	if nilCache.Len() != 0 {
+		t.Fatal("nil cache Len != 0")
+	}
+	nilCache.Clear()
+
+	// Overwrite with different value invokes onEvict; identical value does not.
+	c := NewCache(2)
+	var evicted []interface{}
+	c.SetOnEvict(func(key, value interface{}) {
+		evicted = append(evicted, value)
+	})
+	c.Add("a", 1)
+	c.Add("a", 1) // same value -> no evict
+	if len(evicted) != 0 {
+		t.Fatalf("same-value overwrite evicted %v, want none", evicted)
+	}
+	c.Add("a", 2) // different value -> evicts 1
+	if len(evicted) != 1 || evicted[0] != 1 {
+		t.Fatalf("overwrite evicted = %v, want [1]", evicted)
+	}
+
+	// Panic inside onEvict must not deadlock the cache mutex.
+	c.SetOnEvict(func(key, value interface{}) {
+		panic("boom in callback")
+	})
+	func() {
+		defer func() { _ = recover() }()
+		c.Remove("a")
+	}()
+	c.SetOnEvict(nil)
+	c.Add("b", 3)
+	if v, ok := c.Get("b"); !ok || v != 3 {
+		t.Fatalf("cache unusable after callback panic: got (%v, %v)", v, ok)
+	}
+}
+
+func TestManager_NilSafetyAndTypeSafetyAndSizeIsolation(t *testing.T) {
+	m := NewManager(2, 2, 2)
+	m.AddFace("nil", nil)
+	if _, ok := m.LookupFace("nil"); ok {
+		t.Fatal("AddFace stored nil face")
+	}
+	if _, err := m.LookupFaceOrLoad("nil-req", func(FaceID) (api.Face, error) {
+		return nil, nil
+	}); err != ErrNilFace {
+		t.Fatalf("LookupFaceOrLoad(nil, nil) err = %v, want ErrNilFace", err)
+	}
+
+	req := SizeRequest{FaceID: "f", Width: 12, Height: 12}
+	m.AddSize(req, nil)
+	m.AddSize(req, &Size{Request: req, Face: nil})
+	if _, ok := m.LookupSize(req); ok {
+		t.Fatal("AddSize stored nil or nil-face size")
+	}
+
+	// Inject unexpected types directly into underlying caches to verify comma-ok safety.
+	m.faceCache.Add("bad-face", "not-a-face")
+	if _, ok := m.LookupFace("bad-face"); ok {
+		t.Fatal("LookupFace accepted non-Face value")
+	}
+	m.sizeCache.Add(req, "not-a-size")
+	if _, ok := m.LookupSize(req); ok {
+		t.Fatal("LookupSize accepted non-Size value")
+	}
+	gReq := GlyphRequest{SizeID: "s", GlyphIndex: 1}
+	m.glyphCache.Add(gReq, "not-a-glyph")
+	if _, ok := m.LookupGlyph(gReq); ok {
+		t.Fatal("LookupGlyph accepted non-Glyph value")
+	}
+
+	// Size isolation & Activate() tracking.
+	face := &sizeAwareTestFace{slot: &sizeAwareTestSlot{}}
+	req12 := SizeRequest{FaceID: "iso", Width: 12, Height: 12}
+	req24 := SizeRequest{FaceID: "iso", Width: 24, Height: 24}
+	sz12, err := m.LookupSizeOrCreate(req12, face)
+	if err != nil {
+		t.Fatalf("LookupSizeOrCreate(12) failed: %v", err)
+	}
+	sz12.Request.Width = 999 // caller mutation must not corrupt cached Size
+	sz12Again, ok := m.LookupSize(req12)
+	if !ok || sz12Again.Request.Width != 12 {
+		t.Fatalf("cached Size was mutated by caller: %+v", sz12Again)
+	}
+
+	sz24, err := m.LookupSizeOrCreate(req24, face)
+	if err != nil {
+		t.Fatalf("LookupSizeOrCreate(24) failed: %v", err)
+	}
+	if err := sz12Again.Activate(); err != nil {
+		t.Fatalf("sz12.Activate() failed: %v", err)
+	}
+	if face.width != 12 {
+		t.Fatalf("face.width after Activate = %d, want 12", face.width)
+	}
+	// Re-selecting req24 must detect Activate(12) and re-apply 24.
+	if _, err := m.LookupSizeOrCreate(sz24.Request, face); err != nil {
+		t.Fatalf("LookupSizeOrCreate(24) after Activate(12) failed: %v", err)
+	}
+	if face.width != 24 {
+		t.Fatalf("face.width after re-selecting 24 = %d, want 24", face.width)
+	}
+}
+
+func TestManager_ActiveSizesBoundedWithoutFaceOrSizeCache(t *testing.T) {
+	m := NewManager(2, 3, 16)
+	for i := 0; i < 40; i++ {
+		f := &sizeAwareTestFace{slot: &sizeAwareTestSlot{}}
+		req := GlyphRequest{
+			SizeID:     SizeRequest{FaceID: i, Width: 14, Height: 14},
+			GlyphIndex: 1,
+		}
+		if _, err := m.LookupGlyphOrLoad(req, f); err != nil {
+			t.Fatalf("LookupGlyphOrLoad(%d) failed: %v", i, err)
+		}
+	}
+	m.activeSizesMu.Lock()
+	got := len(m.activeSizes)
+	m.activeSizesMu.Unlock()
+	if got > 3 {
+		t.Fatalf("activeSizes len = %d, want <= 3", got)
+	}
+}
+
+type customOutline struct {
+	points   []api.Vector
+	tags     []byte
+	contours []int
+}
+
+func (o *customOutline) GetPoints() []api.Vector      { return o.points }
+func (o *customOutline) GetTags() []byte              { return o.tags }
+func (o *customOutline) GetContours() []int           { return o.contours }
+func (o *customOutline) Scale(xScale, yScale int32)   {}
+func (o *customOutline) Translate(x, y int32)         {}
+func (o *customOutline) Transform(matrix *api.Matrix) {}
+
+type customBitmap struct {
+	rows, width, pitch int
+	buf                []byte
+	mode               uint8
+	left, top          int
+}
+
+func (b *customBitmap) GetRows() int         { return b.rows }
+func (b *customBitmap) GetWidth() int        { return b.width }
+func (b *customBitmap) GetPitch() int        { return b.pitch }
+func (b *customBitmap) GetBuffer() []byte    { return b.buf }
+func (b *customBitmap) GetPixelMode() uint8  { return b.mode }
+func (b *customBitmap) SetPixelMode(m uint8) { b.mode = m }
+func (b *customBitmap) GetLeft() int         { return b.left }
+func (b *customBitmap) GetTop() int          { return b.top }
+func (b *customBitmap) HasPlacement() bool   { return true }
+
+func TestGlyphCloneDeepCopiesNonCoreOutlineAndBitmap(t *testing.T) {
+	origOutline := &customOutline{
+		points:   []api.Vector{{X: 10, Y: 20}},
+		tags:     []byte{1},
+		contours: []int{0},
+	}
+	origBitmap := &customBitmap{
+		rows: 1, width: 2, pitch: 2,
+		buf:  []byte{42, 84},
+		mode: api.MODE_GRAY,
+		left: -3, top: 7,
+	}
+	g := &Glyph{Outline: origOutline, Bitmap: origBitmap}
+	cloned := g.Clone()
+
+	co, ok := cloned.Outline.(*core.Outline)
+	if !ok {
+		t.Fatalf("cloned Outline type = %T, want *core.Outline", cloned.Outline)
+	}
+	cb, ok := cloned.Bitmap.(*core.Bitmap)
+	if !ok {
+		t.Fatalf("cloned Bitmap type = %T, want *core.Bitmap", cloned.Bitmap)
+	}
+	co.Points[0].X = 999
+	cb.Buffer[0] = 0
+	if origOutline.points[0].X != 10 {
+		t.Fatal("mutating cloned custom outline mutated original")
+	}
+	if origBitmap.buf[0] != 42 {
+		t.Fatal("mutating cloned custom bitmap mutated original")
+	}
+	if left, top, placed := api.GetBitmapPlacement(cb); !placed || left != -3 || top != 7 {
+		t.Fatalf("cloned bitmap placement = (%d,%d) placed=%v, want (-3,7) true", left, top, placed)
+	}
+}

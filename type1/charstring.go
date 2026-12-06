@@ -14,6 +14,8 @@ const (
 	maxType1SubrNesting     = 10
 	maxType1CharStringSteps = 65536
 	maxType1OutlinePoints   = 65536
+	maxType1StemsPerGroup   = 96
+	maxType1HintGroups      = 256
 )
 
 // CharStringSEAC describes a Type 1 Standard Encoding accented character.
@@ -510,21 +512,37 @@ func (c *type1CharStringContext) consumeStem(op string, orientation CharStringSt
 	if len(c.stack) == 0 || len(c.stack)%2 != 0 {
 		return fmt.Errorf("invalid operand count in %s", op)
 	}
-	c.recordStemHint(CharStringHintStem, op, orientation, c.takeStack())
-	return nil
+	return c.recordStemHint(CharStringHintStem, op, orientation, c.takeStack())
 }
 
 func (c *type1CharStringContext) consumeTripleStem(op string, orientation CharStringStemOrientation) error {
 	if len(c.stack) != 6 {
 		return fmt.Errorf("invalid operand count in %s", op)
 	}
-	c.recordStemHint(CharStringHintCounter, op, orientation, c.takeStack())
-	return nil
+	return c.recordStemHint(CharStringHintCounter, op, orientation, c.takeStack())
 }
 
-func (c *type1CharStringContext) recordStemHint(kind CharStringHintKind, op string, orientation CharStringStemOrientation, operands []float64) {
-	stems := make([]CharStringStemHint, 0, len(operands)/2)
-	absStems := make([]CharStringStemHint, 0, len(operands)/2)
+func (c *type1CharStringContext) recordStemHint(kind CharStringHintKind, op string, orientation CharStringStemOrientation, operands []float64) error {
+	newStemCount := len(operands) / 2
+	if c.hintReplacementPending {
+		if len(c.result.HintGroups) >= maxType1HintGroups {
+			return fmt.Errorf("type1 charstring hint group limit %d exceeded in %s", maxType1HintGroups, op)
+		}
+		if newStemCount > maxType1StemsPerGroup {
+			return fmt.Errorf("type1 charstring stem hint limit %d exceeded in %s", maxType1StemsPerGroup, op)
+		}
+	} else if len(c.result.HintGroups) == 0 {
+		if newStemCount > maxType1StemsPerGroup {
+			return fmt.Errorf("type1 charstring stem hint limit %d exceeded in %s", maxType1StemsPerGroup, op)
+		}
+	} else {
+		if len(c.result.HintGroups[c.currentHintGroup].Stems)+newStemCount > maxType1StemsPerGroup {
+			return fmt.Errorf("type1 charstring stem hint limit %d exceeded in %s", maxType1StemsPerGroup, op)
+		}
+	}
+
+	stems := make([]CharStringStemHint, 0, newStemCount)
+	absStems := make([]CharStringStemHint, 0, newStemCount)
 	origin := c.sby
 	if orientation == CharStringStemVertical {
 		origin = c.sbx
@@ -556,6 +574,7 @@ func (c *type1CharStringContext) recordStemHint(kind CharStringHintKind, op stri
 		c.currentHintGroup = 0
 	}
 	c.result.HintGroups[c.currentHintGroup].Stems = append(c.result.HintGroups[c.currentHintGroup].Stems, absStems...)
+	return nil
 }
 
 func (c *type1CharStringContext) recordHint(hint CharStringHint) {

@@ -32,6 +32,50 @@ const CODE_TEXT = 'const fn = (a, b) => a + b;';
 const ICON_GLYPHS = ['\uf000', '\uf002', '\uf015'];
 const ICON_RUN = '\uf005 \uf007 \uf013 \uf015';
 
+const RTL_FALLBACK_SPECS = [
+  { id: 'fallback_noto_sans_latin', file: 'NotoSans-Regular.woff2' },
+  { id: 'fallback_noto_sans_arabic', file: 'fallback/NotoSansArabic-Regular.ttf' },
+  { id: 'fallback_noto_sans_hebrew', file: 'fallback/NotoSansHebrew-Regular.ttf' },
+];
+
+const RTL_FONTS = [
+  {
+    id: 'rtl-noto-arabic',
+    file: 'fallback/NotoSansArabic-Regular.ttf',
+    kind: 'rtl-arabic',
+    useFallbacks: false,
+  },
+  {
+    id: 'rtl-noto-hebrew',
+    file: 'fallback/NotoSansHebrew-Regular.ttf',
+    kind: 'rtl-hebrew',
+    useFallbacks: false,
+  },
+  {
+    id: 'rtl-bidi-fallback',
+    file: 'NotoSans-Regular.woff2',
+    kind: 'rtl-bidi',
+    useFallbacks: true,
+  },
+];
+
+const RTL_ARABIC_CASES = [
+  { name: 'rtl:ar-word', text: 'مرحبا' },
+  { name: 'rtl:ar-line', text: 'مرحبا بالعالم العربية ٢٠٢٦' },
+  { name: 'rtl:ar-marks', text: 'مَرْحَباً بِكُمْ' },
+];
+
+const RTL_HEBREW_CASES = [
+  { name: 'rtl:he-plain', text: 'שלום עולם' },
+  { name: 'rtl:he-niqqud', text: 'שָׁלוֹם עוֹלָם' },
+];
+
+const RTL_BIDI_CASES = [
+  { name: 'rtl:preset', text: 'مرحبا بالعالم — العربية 2026\nمَرْحَباً (Hello 123) شָׁלוֹם עוֹלָם' },
+  { name: 'rtl:mix-ltr', text: 'Hello مرحبا 2026 שלום world' },
+  { name: 'rtl:mix-rtl', text: 'مرحبا (Hello 123) بالعالم' },
+];
+
 function parseArgs(argv) {
   const opts = {
     fontFilter: null,
@@ -42,13 +86,22 @@ function parseArgs(argv) {
     dumpPairs: false,
     json: false,
     subpixelMode: 'auto', // 'auto' | 'true' | 'false'
+    noSandbox: false,
+    allManifest: false,
+    includeRTL: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--font' && argv[i + 1]) {
       opts.fontFilter = argv[++i].toLowerCase();
     } else if (a === '--size' && argv[i + 1]) {
-      opts.sizes = argv[++i].split(',').map((s) => Number(s.trim())).filter((n) => n > 0);
+      const parsedSizes = argv[++i]
+        .split(',')
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isFinite(n) && n > 0 && n <= 4096);
+      if (parsedSizes.length > 0) {
+        opts.sizes = parsedSizes;
+      }
     } else if (a === '--case' && argv[i + 1]) {
       opts.caseFilter = argv[++i].toLowerCase();
     } else if (a === '--profile' && argv[i + 1]) {
@@ -61,6 +114,12 @@ function parseArgs(argv) {
       opts.dumpPairs = true;
     } else if (a === '--json') {
       opts.json = true;
+    } else if (a === '--no-sandbox') {
+      opts.noSandbox = true;
+    } else if (a === '--all') {
+      opts.allManifest = true;
+    } else if (a === '--rtl') {
+      opts.includeRTL = true;
     }
   }
   return opts;
@@ -98,12 +157,17 @@ const HARNESS_HTML = `<!DOCTYPE html>
   })();
 
   const loadedFonts = new Map();
+  let activeFallbackIds = [];
+
+  function encodeFontRelPath(file) {
+    return file.split('/').map(encodeURIComponent).join('/');
+  }
 
   window.__loadFont = async (fontId, file) => {
     if (loadedFonts.has(fontId)) {
       return loadedFonts.get(fontId).meta;
     }
-    const resp = await fetch('/fonts/' + encodeURIComponent(file));
+    const resp = await fetch('/fonts/' + encodeFontRelPath(file));
     if (!resp.ok) {
       throw new Error('HTTP ' + resp.status + ' fetching ' + file);
     }
@@ -121,6 +185,28 @@ const HARNESS_HTML = `<!DOCTYPE html>
     return meta;
   };
 
+  window.__setFallbacks = (ids) => {
+    activeFallbackIds = Array.isArray(ids) ? ids.slice() : [];
+    if (typeof globalThis.setFallbackFonts === 'function') {
+      const res = globalThis.setFallbackFonts(activeFallbackIds);
+      if (typeof res === 'string') {
+        throw new Error('WASM setFallbackFonts failed: ' + res);
+      }
+    }
+    return true;
+  };
+
+  function buildFontStack(entry, size) {
+    const families = ['"' + entry.familyToken + '"'];
+    for (const fbId of activeFallbackIds) {
+      const fb = loadedFonts.get(fbId);
+      if (fb && fb.familyToken && fb.familyToken !== entry.familyToken) {
+        families.push('"' + fb.familyToken + '"');
+      }
+    }
+    return size + 'px ' + families.join(', ');
+  }
+
   window.__runCase = (fontId, text, size, profile, subpixelMode, dumpPairs) => {
     const entry = loadedFonts.get(fontId);
     if (!entry) throw new Error('Font not loaded: ' + fontId);
@@ -128,7 +214,8 @@ const HARNESS_HTML = `<!DOCTYPE html>
     // Measure fractional advances just like wasm/app.mjs
     const probeCanvas = document.createElement('canvas');
     const probeCtx = probeCanvas.getContext('2d');
-    probeCtx.font = size + 'px "' + entry.familyToken + '"';
+    const fontStack = buildFontStack(entry, size);
+    probeCtx.font = fontStack;
     const sampleWidths = [];
     const seen = new Set();
     for (const ch of text) {
@@ -136,6 +223,9 @@ const HARNESS_HTML = `<!DOCTYPE html>
       seen.add(ch);
       sampleWidths.push(probeCtx.measureText(ch).width);
       if (sampleWidths.length >= 16) break;
+    }
+    if (text.includes(' ')) {
+      sampleWidths.push(probeCtx.measureText(' ').width);
     }
     const chromeFractional = hasFractionalAdvances(sampleWidths);
     let subpixelLayout = false;
@@ -148,7 +238,7 @@ const HARNESS_HTML = `<!DOCTYPE html>
       throw new Error('WASM renderText failed: ' + wasmRes);
     }
 
-    const { width, height, lines, originX, baselines } = wasmRes;
+    const { width, height, lines, originX, baselines, lineDirections } = wasmRes;
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
@@ -157,10 +247,11 @@ const HARNESS_HTML = `<!DOCTYPE html>
     ctx.fillStyle = '#000000';
     ctx.textBaseline = 'alphabetic';
     ctx.textAlign = 'left';
-    ctx.font = size + 'px "' + entry.familyToken + '"';
+    ctx.font = fontStack;
 
     for (let i = 0; i < lines.length; i++) {
       if (lines[i]) {
+        ctx.direction = lineDirections && lineDirections[i] === 'rtl' ? 'rtl' : 'ltr';
         ctx.fillText(lines[i], originX, baselines[i]);
       }
     }
@@ -254,6 +345,9 @@ const HARNESS_HTML = `<!DOCTYPE html>
 </html>`;
 
 async function startStaticServer() {
+  const rootReal = await fs.realpath(WASM_ROOT);
+  const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+
   const server = http.createServer(async (req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
     if (urlPath === '/harness.html') {
@@ -272,22 +366,32 @@ async function startStaticServer() {
       return;
     }
     try {
-      const stat = await fs.stat(targetFile);
+      const targetReal = await fs.realpath(targetFile);
+      if (targetReal !== rootReal && !targetReal.startsWith(rootPrefix)) {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+      const stat = await fs.stat(targetReal);
       if (!stat.isFile()) {
         res.writeHead(404);
         res.end('Not Found');
         return;
       }
-      const data = await fs.readFile(targetFile);
+      const data = await fs.readFile(targetReal);
       res.writeHead(200, {
-        'Content-Type': getMimeType(targetFile),
+        'Content-Type': getMimeType(targetReal),
         'Content-Length': data.length,
         'Cache-Control': 'no-store',
       });
       res.end(data);
     } catch {
-      res.writeHead(404);
-      res.end('Not Found');
+      if (!res.headersSent) {
+        res.writeHead(404);
+        res.end('Not Found');
+      } else {
+        res.destroy();
+      }
     }
   });
 
@@ -296,11 +400,18 @@ async function startStaticServer() {
   return { server, baseUrl: `http://127.0.0.1:${port}` };
 }
 
-async function launchChrome() {
+async function launchChrome({ noSandbox = false } = {}) {
   const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ftgo-chrome-parity-'));
+  const useNoSandbox =
+    Boolean(noSandbox) ||
+    process.env.CHROME_NO_SANDBOX === '1' ||
+    process.env.CHROME_NO_SANDBOX === 'true' ||
+    process.env.CI === '1' ||
+    process.env.CI === 'true';
+
   const args = [
     '--headless=new',
-    '--no-sandbox',
+    ...(useNoSandbox ? ['--no-sandbox'] : []),
     '--disable-gpu',
     '--disable-dev-shm-usage',
     '--disable-extensions',
@@ -309,41 +420,58 @@ async function launchChrome() {
     'about:blank',
   ];
 
-  const proc = spawn(CHROME_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  let proc = null;
+  try {
+    proc = spawn(CHROME_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
 
-  const wsBrowserUrl = await new Promise((resolve, reject) => {
-    let stderrBuf = '';
-    const timer = setTimeout(() => {
-      reject(new Error(`Timed out waiting for Chrome DevTools WS URL. stderr:\n${stderrBuf}`));
-    }, 15000);
+    const wsBrowserUrl = await new Promise((resolve, reject) => {
+      let stderrBuf = '';
+      const timer = setTimeout(() => {
+        reject(new Error(`Timed out waiting for Chrome DevTools WS URL. stderr:\n${stderrBuf}`));
+      }, 15000);
 
-    proc.stderr.on('data', (chunk) => {
-      stderrBuf += chunk.toString('utf8');
-      const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (m) {
+      proc.stderr.on('data', (chunk) => {
+        stderrBuf += chunk.toString('utf8');
+        const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      });
+      proc.on('error', (err) => {
         clearTimeout(timer);
-        resolve(m[1]);
-      }
+        reject(new Error(`Failed to spawn Chrome: ${err.message}`));
+      });
+      proc.on('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Chrome exited early with code ${code}. stderr:\n${stderrBuf}`));
+      });
     });
-    proc.on('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Chrome exited early with code ${code}. stderr:\n${stderrBuf}`));
-    });
-  });
 
-  const u = new URL(wsBrowserUrl);
-  const listResp = await fetch(`http://${u.host}/json/list`);
-  const targets = await listResp.json();
-  const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
-  if (!pageTarget) {
-    throw new Error('No page target found in Chrome DevTools /json/list');
+    const u = new URL(wsBrowserUrl);
+    const listResp = await fetch(`http://${u.host}/json/list`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    const targets = await listResp.json();
+    const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+    if (!pageTarget) {
+      throw new Error('No page target found in Chrome DevTools /json/list');
+    }
+
+    return {
+      proc,
+      userDataDir,
+      pageWsUrl: pageTarget.webSocketDebuggerUrl,
+    };
+  } catch (err) {
+    if (proc) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {}
+    }
+    await fs.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
   }
-
-  return {
-    proc,
-    userDataDir,
-    pageWsUrl: pageTarget.webSocketDebuggerUrl,
-  };
 }
 
 class CDPClient {
@@ -352,12 +480,34 @@ class CDPClient {
     this.nextId = 1;
     this.pending = new Map();
     this.listeners = new Map();
+    this.waiters = new Set();
+    this.closedErr = null;
+  }
+
+  rejectPending(err) {
+    if (!this.closedErr) {
+      this.closedErr = err;
+    }
+    for (const entry of this.pending.values()) {
+      entry.reject(err);
+    }
+    this.pending.clear();
+    for (const rejectWaiter of this.waiters) {
+      rejectWaiter(err);
+    }
+    this.waiters.clear();
   }
 
   async connect() {
     await new Promise((resolve, reject) => {
       this.ws.addEventListener('open', resolve, { once: true });
-      this.ws.addEventListener('error', reject, { once: true });
+      this.ws.addEventListener('error', () => reject(new Error('CDP WebSocket connection error')), { once: true });
+    });
+    this.ws.addEventListener('close', (evt) => {
+      this.rejectPending(new Error(`CDP WebSocket closed (code=${evt?.code ?? 'unknown'})`));
+    });
+    this.ws.addEventListener('error', () => {
+      this.rejectPending(new Error('CDP WebSocket error'));
     });
     this.ws.addEventListener('message', (evt) => {
       const msg = JSON.parse(evt.data.toString());
@@ -381,24 +531,42 @@ class CDPClient {
   }
 
   send(method, params = {}) {
+    if (this.closedErr || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(this.closedErr || new Error(`CDP WebSocket not open (state=${this.ws.readyState})`));
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, method });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 
   once(eventMethod) {
-    return new Promise((resolve) => {
+    if (this.closedErr) {
+      return Promise.reject(this.closedErr);
+    }
+    return new Promise((resolve, reject) => {
       let set = this.listeners.get(eventMethod);
       if (!set) {
         set = new Set();
         this.listeners.set(eventMethod, set);
       }
+      const onReject = (err) => {
+        set.delete(wrapper);
+        this.waiters.delete(onReject);
+        reject(err);
+      };
       const wrapper = (params) => {
         set.delete(wrapper);
+        this.waiters.delete(onReject);
         resolve(params);
       };
+      this.waiters.add(onReject);
       set.add(wrapper);
     });
   }
@@ -423,7 +591,44 @@ class CDPClient {
   }
 }
 
-function buildTestCases(font) {
+async function loadManifestFonts() {
+  const manifestPath = path.join(WASM_ROOT, 'fonts', 'manifest.json');
+  const raw = await fs.readFile(manifestPath, 'utf8');
+  const manifest = JSON.parse(raw);
+  return (manifest.fonts || []).map((entry) => {
+    let kind = 'latin';
+    if (entry.category === 'mono') kind = 'mono';
+    else if (entry.category === 'nerd-icons') kind = 'nerd-icons';
+    return {
+      id: entry.id,
+      file: entry.file,
+      kind,
+      useFallbacks: false,
+    };
+  });
+}
+
+function sampleRunesFromMeta(meta) {
+  const runes = [];
+  const seen = new Set();
+  for (const ch of (meta && meta.sampleGlyphs) || '') {
+    if (ch <= ' ' || ch === '\u00a0' || seen.has(ch)) continue;
+    seen.add(ch);
+    runes.push(ch);
+  }
+  return runes;
+}
+
+function buildTestCases(font, meta) {
+  if (font.kind === 'rtl-arabic') {
+    return RTL_ARABIC_CASES;
+  }
+  if (font.kind === 'rtl-hebrew') {
+    return RTL_HEBREW_CASES;
+  }
+  if (font.kind === 'rtl-bidi') {
+    return RTL_BIDI_CASES;
+  }
   if (font.kind === 'icon') {
     const cases = [];
     for (const g of ICON_GLYPHS) {
@@ -431,6 +636,26 @@ function buildTestCases(font) {
       cases.push({ name: `icon:${cp}`, text: g });
     }
     cases.push({ name: 'icon:run', text: ICON_RUN });
+    return cases;
+  }
+  if (font.kind === 'nerd-icons') {
+    const sampleRunes = sampleRunesFromMeta(meta);
+    const cases = [];
+    if (!meta || !meta.isIconFont) {
+      for (const g of LATIN_SINGLE_GLYPHS) {
+        cases.push({ name: `glyph:${g}`, text: g });
+      }
+      cases.push({ name: 'pangram', text: PANGRAM_TEXT });
+      cases.push({ name: 'code', text: CODE_TEXT });
+    }
+    const icons = sampleRunes.length > 0 ? sampleRunes : ICON_GLYPHS;
+    for (const g of icons.slice(0, 3)) {
+      const cp = 'U+' + g.codePointAt(0).toString(16).toUpperCase();
+      cases.push({ name: `icon:${cp}`, text: g });
+    }
+    if (icons.length >= 2) {
+      cases.push({ name: 'icon:run', text: icons.slice(0, 4).join(' ') });
+    }
     return cases;
   }
   const cases = [];
@@ -451,7 +676,7 @@ async function main() {
   let cdp = null;
 
   try {
-    chrome = await launchChrome();
+    chrome = await launchChrome({ noSandbox: opts.noSandbox });
     cdp = new CDPClient(chrome.pageWsUrl);
     await cdp.connect();
     await cdp.send('Page.enable');
@@ -472,16 +697,35 @@ async function main() {
       console.log('');
     }
 
+    let baseFonts = opts.allManifest ? await loadManifestFonts() : DEFAULT_FONTS;
+    if (opts.includeRTL) {
+      baseFonts = [...baseFonts, ...RTL_FONTS];
+    }
     const fonts = opts.fontFilter
-      ? DEFAULT_FONTS.filter((f) => f.id.includes(opts.fontFilter) || f.file.toLowerCase().includes(opts.fontFilter))
-      : DEFAULT_FONTS;
+      ? baseFonts.filter((f) => f.id.toLowerCase().includes(opts.fontFilter) || f.file.toLowerCase().includes(opts.fontFilter))
+      : baseFonts;
+
+    let fallbacksLoaded = false;
+    const ensureFallbacksLoaded = async () => {
+      if (fallbacksLoaded) return;
+      for (const fb of RTL_FALLBACK_SPECS) {
+        await cdp.evaluate(`window.__loadFont(${JSON.stringify(fb.id)}, ${JSON.stringify(fb.file)})`);
+      }
+      fallbacksLoaded = true;
+    };
 
     const allResults = [];
     const globalPairCounts = new Map();
 
     for (const font of fonts) {
+      if (font.useFallbacks) {
+        await ensureFallbacksLoaded();
+        await cdp.evaluate(`window.__setFallbacks(${JSON.stringify(RTL_FALLBACK_SPECS.map((f) => f.id))})`);
+      } else {
+        await cdp.evaluate('window.__setFallbacks([])');
+      }
       const meta = await cdp.evaluate(`window.__loadFont(${JSON.stringify(font.id)}, ${JSON.stringify(font.file)})`);
-      let cases = buildTestCases(font);
+      let cases = buildTestCases(font, meta);
       if (opts.caseFilter) {
         cases = cases.filter((c) => c.name.toLowerCase().includes(opts.caseFilter));
       }

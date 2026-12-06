@@ -119,6 +119,51 @@ func TestRunProfileSelectionAndRendering(t *testing.T) {
 	}
 }
 
+func TestReadBoundedFontFileGuardsSizeAndRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := readBoundedFontFile(dir, 1024); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("readBoundedFontFile(dir) err = %v, want non-regular error", err)
+	}
+
+	filePath := filepath.Join(dir, "font.bin")
+	if err := os.WriteFile(filePath, bytes.Repeat([]byte("A"), 32), 0o600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	if _, err := readBoundedFontFile(filePath, 16); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("readBoundedFontFile(oversized) err = %v, want size limit error", err)
+	}
+	got, err := readBoundedFontFile(filePath, 32)
+	if err != nil || len(got) != 32 {
+		t.Fatalf("readBoundedFontFile(valid) = len %d err %v, want 32 nil", len(got), err)
+	}
+}
+
+func TestPrintASCIIHandlesPackedMonoAndNegativePitch(t *testing.T) {
+	mono := core.NewBitmapWithPixelMode(4, 2, api.MODE_MONO)
+	mono.SetMonoPixel(0, 0, true)
+	mono.SetMonoPixel(3, 0, true)
+	mono.SetMonoPixel(1, 1, true)
+
+	var out bytes.Buffer
+	printASCII(&out, mono)
+	if got, want := out.String(), "@@    @@\n  @@    \n"; got != want {
+		t.Fatalf("packed mono ASCII = %q, want %q", got, want)
+	}
+
+	negPitch := &core.Bitmap{
+		Rows:      2,
+		Width:     3,
+		Pitch:     -3,
+		Buffer:    []byte{0, 255, 128, 0, 0, 0}, // bottom-up: row 1 is blank, row 0 is [0,255,128]
+		PixelMode: api.MODE_GRAY,
+	}
+	out.Reset()
+	printASCII(&out, negPitch)
+	if got, want := out.String(), "  @@==\n"; got != want {
+		t.Fatalf("negative pitch ASCII = %q, want %q", got, want)
+	}
+}
+
 func buildMinimalCLITTF(t *testing.T) []byte {
 	t.Helper()
 	appendU16 := func(b *[]byte, v uint16) { *b = append(*b, byte(v>>8), byte(v)) }

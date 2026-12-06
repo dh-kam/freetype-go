@@ -6,6 +6,7 @@
 //   node scripts/fetch-wasm-fonts.mjs          # download missing fonts + regenerate manifest.json & LICENSES.md
 //   node scripts/fetch-wasm-fonts.mjs --force  # re-download all fonts
 
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +15,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 const OUTPUT_DIR = path.join(REPO_ROOT, 'wasm', 'fonts');
+const DOWNLOAD_TIMEOUT_MS = 30_000;
+const MAX_FONT_DOWNLOAD_BYTES = 16 << 20;
 
 export const FONT_CATEGORIES = [
   { id: 'all', label: 'All' },
@@ -23,6 +26,10 @@ export const FONT_CATEGORIES = [
   { id: 'nerd-icons', label: 'Nerd & Icons' },
 ];
 
+// Catalog entries may optionally specify a lowercase hex `sha256` digest to
+// pin downloaded font artifacts against upstream CDN modification. When
+// present, both cached files and freshly downloaded buffers are verified
+// against `entry.sha256` before writing.
 export const FONT_CATALOG = [
   // --- Sans-Serif (10) ---
   {
@@ -375,18 +382,76 @@ function detectContainerMagic(buf) {
   return 'UNKNOWN';
 }
 
+function computeSha256Hex(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function verifyExpectedSha256(buf, expectedSha256, label) {
+  if (!expectedSha256) {
+    return;
+  }
+  const actual = computeSha256Hex(buf);
+  const expected = String(expectedSha256).trim().toLowerCase();
+  if (actual !== expected) {
+    throw new Error(`SHA-256 mismatch for ${label}: expected ${expected}, got ${actual}`);
+  }
+}
+
+async function writeFileAtomic(destPath, data, encoding) {
+  const tmpPath = `${destPath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    if (encoding) {
+      await fs.writeFile(tmpPath, data, encoding);
+    } else {
+      await fs.writeFile(tmpPath, data);
+    }
+    await fs.rename(tmpPath, destPath);
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+async function readBoundedResponse(resp, maxBytes) {
+  const contentLengthHeader = resp.headers && resp.headers.get('content-length');
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error(`Response Content-Length ${declared} exceeds maximum of ${maxBytes} bytes`);
+    }
+  }
+  if (!resp.body) {
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length > maxBytes) {
+      throw new Error(`Response size ${buf.length} exceeds maximum of ${maxBytes} bytes`);
+    }
+    return buf;
+  }
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of resp.body) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new Error(`Response exceeded maximum size of ${maxBytes} bytes`);
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, total);
+}
+
 async function downloadBuffer(url, retries = 3) {
   let lastErr;
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
       const resp = await fetch(url, {
         headers: { 'User-Agent': 'freetype-go-fetch-wasm-fonts/1.0' },
+        signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
       });
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
       }
-      const arr = await resp.arrayBuffer();
-      return Buffer.from(arr);
+      return await readBoundedResponse(resp, MAX_FONT_DOWNLOAD_BYTES);
     } catch (err) {
       lastErr = err;
       if (attempt < retries) {
@@ -420,10 +485,11 @@ async function main() {
         const existing = await fs.readFile(destPath);
         const magic = detectContainerMagic(existing);
         if (magic === entry.format) {
+          verifyExpectedSha256(existing, entry.sha256, entry.file);
           buf = existing;
         }
       } catch {
-        // file does not exist yet
+        // file does not exist yet or failed verification
       }
     }
 
@@ -434,7 +500,8 @@ async function main() {
       if (magic !== entry.format) {
         throw new Error(`Unexpected container magic ${magic} (expected ${entry.format}) for ${entry.file}`);
       }
-      await fs.writeFile(destPath, buf);
+      verifyExpectedSha256(buf, entry.sha256, entry.file);
+      await writeFileAtomic(destPath, buf);
       process.stdout.write(`${formatKB(buf.length)}\n`);
     } else {
       console.log(`[${String(i + 1).padStart(2, ' ')}/${FONT_CATALOG.length}] Cached      ${entry.name} (${entry.file}, ${formatKB(buf.length)})`);
@@ -461,7 +528,7 @@ async function main() {
     fonts: manifestEntries,
   };
 
-  await fs.writeFile(
+  await writeFileAtomic(
     path.join(OUTPUT_DIR, 'manifest.json'),
     JSON.stringify(manifest, null, 2) + '\n',
     'utf8'
@@ -494,7 +561,7 @@ async function main() {
     '',
   ].join('\n');
 
-  await fs.writeFile(path.join(OUTPUT_DIR, 'LICENSES.md'), licensesMd, 'utf8');
+  await writeFileAtomic(path.join(OUTPUT_DIR, 'LICENSES.md'), licensesMd, 'utf8');
 
   console.log(`\nDone: ${FONT_CATALOG.length} fonts (${formatKB(totalBytes)} total) -> wasm/fonts/manifest.json & wasm/fonts/LICENSES.md`);
 }

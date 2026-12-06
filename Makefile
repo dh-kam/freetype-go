@@ -13,7 +13,7 @@ GO_RELEASE_FLAGS ?= -trimpath -ldflags="-s -w"
 CGO_DEBUG_ENABLED ?= 0
 CGO_RELEASE_ENABLED ?= 0
 FUZZTIME ?= 5s
-FUZZ_PKGS ?= ./fuzz ./sfnt ./cff ./type1
+FUZZ_PKGS ?= ./fuzz ./sfnt ./cff ./type1 ./color ./layout ./var ./bitmap ./raster ./helper ./truetype ./stroke ./autofit
 COVERAGE_OUT ?= coverage.out
 CONFORMANCE_TOOL ?= ./tools/conformance
 CONFORMANCE_FONT ?=

@@ -6,6 +6,13 @@ import (
 	"strings"
 )
 
+const (
+	maxType1BlueValues = 14
+	maxType1OtherBlues = 10
+	maxType1StemSnap   = 12
+	maxType1StdStem    = 12
+)
+
 func parseType1PrivateHints(data []byte, font *Font) {
 	tokens := type1PrivateTokens(data)
 	if count := parseType1OtherSubrsCount(tokens); count > 0 {
@@ -14,28 +21,28 @@ func parseType1PrivateHints(data []byte, font *Font) {
 	parseType1MultipleMastersPrivate(tokens, font)
 	topTokens := stripPSBlendDictTokens(tokens)
 
-	if values, ok := type1PrivateFloatArray(topTokens, "BlueValues"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "BlueValues", maxType1BlueValues); ok {
 		font.BlueValues = values
 	}
-	if values, ok := type1PrivateFloatArray(topTokens, "OtherBlues"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "OtherBlues", maxType1OtherBlues); ok {
 		font.OtherBlues = values
 	}
-	if values, ok := type1PrivateFloatArray(topTokens, "FamilyBlues"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "FamilyBlues", maxType1BlueValues); ok {
 		font.FamilyBlues = values
 	}
-	if values, ok := type1PrivateFloatArray(topTokens, "FamilyOtherBlues"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "FamilyOtherBlues", maxType1OtherBlues); ok {
 		font.FamilyOtherBlues = values
 	}
-	if values, ok := type1PrivateFloatArray(topTokens, "StdHW"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "StdHW", maxType1StdStem); ok {
 		font.StdHW = values
 	}
-	if values, ok := type1PrivateFloatArray(topTokens, "StdVW"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "StdVW", maxType1StdStem); ok {
 		font.StdVW = values
 	}
-	if values, ok := type1PrivateFloatArray(topTokens, "StemSnapH"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "StemSnapH", maxType1StemSnap); ok {
 		font.StemSnapH = values
 	}
-	if values, ok := type1PrivateFloatArray(topTokens, "StemSnapV"); ok {
+	if values, ok := type1PrivateFloatArray(topTokens, "StemSnapV", maxType1StemSnap); ok {
 		font.StemSnapV = values
 	}
 	if value, ok := type1PrivateFloatScalar(topTokens, "BlueScale"); ok {
@@ -204,8 +211,8 @@ func isType1PrivateNumberToken(raw string) bool {
 	return i == len(raw)
 }
 
-func type1PrivateFloatArray(tokens []Token, name string) ([]float64, bool) {
-	array, ok := type1PrivateArrayTokensAfterName(tokens, name)
+func type1PrivateFloatArray(tokens []Token, name string, maxLen int) ([]float64, bool) {
+	array, ok := type1PrivateArrayTokensAfterName(tokens, name, maxLen)
 	if !ok {
 		return nil, false
 	}
@@ -267,7 +274,7 @@ func type1PrivateBoolScalar(tokens []Token, name string) (bool, bool) {
 	}
 }
 
-func type1PrivateArrayTokensAfterName(tokens []Token, name string) ([]Token, bool) {
+func type1PrivateArrayTokensAfterName(tokens []Token, name string, maxLen int) ([]Token, bool) {
 	for i := 0; i+1 < len(tokens); i++ {
 		if tokens[i].Type != "Name" || tokens[i].Value != name {
 			continue
@@ -302,6 +309,9 @@ func type1PrivateArrayTokensAfterName(tokens []Token, name string) ([]Token, boo
 				continue
 			}
 			if depth == 1 {
+				if maxLen > 0 && len(out) >= maxLen {
+					return nil, false
+				}
 				out = append(out, token)
 			}
 		}

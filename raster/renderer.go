@@ -530,7 +530,9 @@ func cloneOutlineWithF26Dot6MidpointsAndShift(outline api.Outline, reqPointCount
 		start := 0
 		for _, end := range contours {
 			if end < start || end >= ptCount {
-				start = end + 1
+				if end >= 0 && end < ptCount {
+					start = end + 1
+				}
 				continue
 			}
 			n := end - start + 1
@@ -566,7 +568,9 @@ func cloneOutlineWithF26Dot6MidpointsAndShift(outline api.Outline, reqPointCount
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= ptCount {
-			start = end + 1
+			if end >= 0 && end < ptCount {
+				start = end + 1
+			}
 			continue
 		}
 		n := end - start + 1

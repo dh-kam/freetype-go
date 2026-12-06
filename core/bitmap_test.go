@@ -1,6 +1,7 @@
 package core
 
 import (
+	"math"
 	"testing"
 
 	"github.com/dh-kam/freetype-go/api"
@@ -456,5 +457,102 @@ func TestPrepareBitmapForOutline_RejectsOversizedOutline(t *testing.T) {
 				t.Fatalf("expected PrepareBitmapForOutline(%s) to return ok=false", tc.name)
 			}
 		})
+	}
+}
+
+func TestBitmapMonoOverflowAndBoundsGuards(t *testing.T) {
+	buf := make([]byte, 4) // 2 rows x 2 bytes pitch
+	if SetMonoPixel(buf, 2, 16, 0, true) {
+		t.Fatal("SetMonoPixel allowed x>>3 >= pitch (cross-row write)")
+	}
+	if buf[2] != 0 || buf[3] != 0 {
+		t.Fatalf("cross-row bytes corrupted: %x", buf)
+	}
+	if MonoPixel(buf, 2, 16, 0) {
+		t.Fatal("MonoPixel allowed x>>3 >= pitch")
+	}
+	if SetMonoPixel(buf, 2, 0, math.MaxInt, true) || MonoPixel(buf, 2, 0, math.MaxInt) {
+		t.Fatal("mono pixel helpers allowed overflowing y")
+	}
+	if SetMonoPixel(buf, 8, 0, 0, true) || MonoPixel(buf, 8, 0, 0) {
+		t.Fatal("mono pixel helpers allowed pitch > len(buffer)")
+	}
+	if FillMonoSpan(buf, 2, math.MaxInt, 0, 4) {
+		t.Fatal("FillMonoSpan allowed overflowing y")
+	}
+	if FillMonoSpan(buf, math.MaxInt, 0, 0, 4) {
+		t.Fatal("FillMonoSpan allowed pitch > math.MaxInt/8")
+	}
+	if FillMonoSpan(buf, 5, 0, 0, 4) {
+		t.Fatal("FillMonoSpan allowed pitch > len(buffer)")
+	}
+
+	// Legacy bitmap bounds & pitch guards.
+	badLegacy := &Bitmap{
+		Width:     10,
+		Rows:      10,
+		Pitch:     2,
+		Buffer:    make([]byte, 4),
+		PixelMode: api.MODE_MONO,
+	}
+	if badLegacy.SetMonoPixel(3, 0, true) || badLegacy.MonoPixel(3, 0) {
+		t.Fatal("legacy mono allowed x >= Pitch")
+	}
+	if badLegacy.SetMonoPixel(0, 5, true) || badLegacy.MonoPixel(0, 5) {
+		t.Fatal("legacy mono allowed y outside buffer")
+	}
+	badLegacy.Pitch = -2
+	if badLegacy.SetMonoPixel(0, 0, true) || badLegacy.MonoPixel(0, 0) {
+		t.Fatal("legacy mono allowed negative Pitch")
+	}
+
+	// BitmapPitch & padBitmapDimension overflow checks.
+	if got := BitmapPitch(math.MaxInt, api.MODE_MONO); got != 0 {
+		t.Fatalf("BitmapPitch(MaxInt, MODE_MONO) = %d, want 0", got)
+	}
+	if got := BitmapPitch(math.MaxInt-14, api.MODE_MONO); got != 0 {
+		t.Fatalf("BitmapPitch(MaxInt-14, MODE_MONO) = %d, want 0", got)
+	}
+	if got := BitmapPitch(math.MaxInt, api.MODE_LCD); got != 0 {
+		t.Fatalf("BitmapPitch(MaxInt, MODE_LCD) = %d, want 0", got)
+	}
+}
+
+func TestPrepareBitmapForOutline_Int64OriginShiftAndOverflowRejection(t *testing.T) {
+	// Near MinInt32, LCD left padding produces metrics.Left = -33554433,
+	// whose int32(Left)<<6 would overflow int32, but int64 shift keeps
+	// translated coordinates tiny and valid.
+	nearMin := &Outline{
+		Points: []api.Vector{
+			{X: math.MinInt32, Y: 0},
+			{X: math.MinInt32 + 128, Y: 128},
+		},
+		Tags:     []byte{1, 1},
+		Contours: []int{1},
+	}
+	renderOutline, bmp, metrics, ok := PrepareBitmapForOutline(nearMin, -1, api.RenderModeLCD)
+	if !ok || renderOutline == nil || bmp == nil {
+		t.Fatalf("PrepareBitmapForOutline near MinInt32 failed: ok=%v", ok)
+	}
+	if metrics.Left != -33554433 {
+		t.Fatalf("metrics.Left = %d, want -33554433", metrics.Left)
+	}
+	if renderOutline.Points[0].X != 64 {
+		t.Fatalf("translated X = %d, want 64", renderOutline.Points[0].X)
+	}
+
+	// Valid 2-point contour near positive max, with a trailing phantom point at
+	// MinInt32 whose translated X overflows int32 -> must be rejected cleanly.
+	overflowPhantom := &Outline{
+		Points: []api.Vector{
+			{X: 100 << 6, Y: 100 << 6},
+			{X: 110 << 6, Y: 110 << 6},
+			{X: math.MinInt32, Y: 0},
+		},
+		Tags:     []byte{1, 1, 0},
+		Contours: []int{1},
+	}
+	if _, _, _, ok := PrepareBitmapForOutline(overflowPhantom, 2, api.RenderModeNormal); ok {
+		t.Fatal("expected PrepareBitmapForOutline to reject outline with translated int32 overflow")
 	}
 }

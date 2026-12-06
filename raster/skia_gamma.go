@@ -1,12 +1,37 @@
 package raster
 
 import (
+	"errors"
 	"math"
 	"math/bits"
 	"sort"
 
 	"github.com/dh-kam/freetype-go/api"
 )
+
+// ErrSkiaBitmapTooLarge is returned when bitmap dimensions exceed Skia's
+// 16.16 fixed-point coordinate limit (< 32768).
+var ErrSkiaBitmapTooLarge = errors.New("raster: bitmap dimensions exceed Skia fixed-point limit")
+
+const (
+	skMaxBitmapDim           = 32767
+	skMaxEdgeCoord   float32 = 8191.0
+	skMaxBoundsCoord float32 = 32767.0
+)
+
+func skIsFinite32(v float32) bool {
+	return !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0)
+}
+
+func skClampFloat32(v, lo, hi float32) float32 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
 
 const (
 	// SkiaLinuxGammaExponent is Chromium's compile-time SK_GAMMA_EXPONENT on Linux.
@@ -212,6 +237,9 @@ func (r *SkiaSuperScanRasterizer) Render(outline api.Outline, bitmap api.Bitmap)
 		fb.SetFreeTypeFillRule(true)
 		return fb.Render(outline, bitmap)
 	}
+	if w > skMaxBitmapDim || h > skMaxBitmapDim {
+		return ErrSkiaBitmapTooLarge
+	}
 
 	tags := outline.GetTags()
 	contours := outline.GetContours()
@@ -249,6 +277,9 @@ func (r *SkiaSuperScanRasterizer) RenderFloat(pts [][2]float32, tags []byte, con
 	if w <= 0 || h <= 0 {
 		return nil
 	}
+	if w > skMaxBitmapDim || h > skMaxBitmapDim {
+		return ErrSkiaBitmapTooLarge
+	}
 	pitch := bitmap.GetPitch()
 	buf := bitmap.GetBuffer()
 	if pitch < w || len(buf) < (h-1)*pitch+w {
@@ -261,12 +292,18 @@ func (r *SkiaSuperScanRasterizer) RenderFloat(pts [][2]float32, tags []byte, con
 		return nil
 	}
 
-	// Compute path control-point bounds ir = path.bounds().roundOut(), matching
-	// SkScan::AntiFillPath.
+	// Validate finite coordinates and compute path control-point bounds ir = path.bounds().roundOut(),
+	// matching SkScan::AntiFillPath.
+	if !skIsFinite32(pts[0][0]) || !skIsFinite32(pts[0][1]) {
+		return nil
+	}
 	minX, minY := pts[0][0], pts[0][1]
 	maxX, maxY := minX, minY
 	for i := 1; i < len(pts); i++ {
 		px, py := pts[i][0], pts[i][1]
+		if !skIsFinite32(px) || !skIsFinite32(py) {
+			return nil
+		}
 		if px < minX {
 			minX = px
 		}
@@ -280,10 +317,13 @@ func (r *SkiaSuperScanRasterizer) RenderFloat(pts [][2]float32, tags []byte, con
 			maxY = py
 		}
 	}
-	irLeft := int(math.Floor(float64(minX)))
-	irTop := int(math.Floor(float64(minY)))
-	irRight := int(math.Ceil(float64(maxX)))
-	irBottom := int(math.Ceil(float64(maxY)))
+	if maxX <= 0 || minX >= float32(w) || maxY <= 0 || minY >= float32(h) {
+		return nil
+	}
+	irLeft := int(math.Floor(float64(skClampFloat32(minX, -skMaxBoundsCoord, skMaxBoundsCoord))))
+	irTop := int(math.Floor(float64(skClampFloat32(minY, -skMaxBoundsCoord, skMaxBoundsCoord))))
+	irRight := int(math.Ceil(float64(skClampFloat32(maxX, -skMaxBoundsCoord, skMaxBoundsCoord))))
+	irBottom := int(math.Ceil(float64(skClampFloat32(maxY, -skMaxBoundsCoord, skMaxBoundsCoord))))
 	if irLeft >= irRight || irTop >= irBottom {
 		return nil
 	}
@@ -390,11 +430,15 @@ func (r *SkiaSuperScanRasterizer) RenderFloat(pts [][2]float32, tags []byte, con
 	leftBound := int32(0)
 	rightBound := skIntToFixed(w)
 	if isUsingMask {
-		if lb := skIntToFixed(irLeft); lb > leftBound {
-			leftBound = lb
+		if irLeft > 0 && irLeft < w {
+			if lb := skIntToFixed(irLeft); lb > leftBound {
+				leftBound = lb
+			}
 		}
-		if rb := skIntToFixed(irRight); rb < rightBound {
-			rightBound = rb
+		if irRight > 0 && irRight < w {
+			if rb := skIntToFixed(irRight); rb < rightBound {
+				rightBound = rb
+			}
 		}
 	}
 
@@ -476,7 +520,9 @@ func skPathPointCount(pts [][2]float32, tags []byte, contours []int) int {
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= len(pts) {
-			start = end + 1
+			if end >= 0 && end < len(pts) {
+				start = end + 1
+			}
 			continue
 		}
 		n := end - start + 1
@@ -738,11 +784,14 @@ func (e *skAnalyticEdge) goYShift(y int32, yShift int) {
 }
 
 func (e *skAnalyticEdge) setLine(p0, p1 skPoint) bool {
+	if !skIsFinite32(p0.x) || !skIsFinite32(p0.y) || !skIsFinite32(p1.x) || !skIsFinite32(p1.y) {
+		return false
+	}
 	const multiplier = float32(1 << skDefaultAccuracy)
-	x0 := skFDot6ToFixed(int32(p0.x*multiplier*64.0)) >> skDefaultAccuracy
-	y0 := skSnapY(skFDot6ToFixed(int32(p0.y*multiplier*64.0)) >> skDefaultAccuracy)
-	x1 := skFDot6ToFixed(int32(p1.x*multiplier*64.0)) >> skDefaultAccuracy
-	y1 := skSnapY(skFDot6ToFixed(int32(p1.y*multiplier*64.0)) >> skDefaultAccuracy)
+	x0 := skFDot6ToFixed(int32(skClampFloat32(p0.x, -skMaxEdgeCoord, skMaxEdgeCoord)*multiplier*64.0)) >> skDefaultAccuracy
+	y0 := skSnapY(skFDot6ToFixed(int32(skClampFloat32(p0.y, -skMaxEdgeCoord, skMaxEdgeCoord)*multiplier*64.0)) >> skDefaultAccuracy)
+	x1 := skFDot6ToFixed(int32(skClampFloat32(p1.x, -skMaxEdgeCoord, skMaxEdgeCoord)*multiplier*64.0)) >> skDefaultAccuracy
+	y1 := skSnapY(skFDot6ToFixed(int32(skClampFloat32(p1.y, -skMaxEdgeCoord, skMaxEdgeCoord)*multiplier*64.0)) >> skDefaultAccuracy)
 
 	winding := int8(1)
 	if y0 > y1 {
@@ -818,13 +867,18 @@ func (e *skAnalyticEdge) keepCubicContinuous() {
 }
 
 func (e *skAnalyticEdge) setQuadraticWithoutUpdate(pts [3]skPoint, shift int) bool {
+	for i := range pts {
+		if !skIsFinite32(pts[i].x) || !skIsFinite32(pts[i].y) {
+			return false
+		}
+	}
 	scale := float32(int32(1) << (shift + 6))
-	x0 := int32(pts[0].x * scale)
-	y0 := int32(pts[0].y * scale)
-	x1 := int32(pts[1].x * scale)
-	y1 := int32(pts[1].y * scale)
-	x2 := int32(pts[2].x * scale)
-	y2 := int32(pts[2].y * scale)
+	x0 := int32(skClampFloat32(pts[0].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
+	y0 := int32(skClampFloat32(pts[0].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
+	x1 := int32(skClampFloat32(pts[1].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
+	y1 := int32(skClampFloat32(pts[1].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
+	x2 := int32(skClampFloat32(pts[2].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
+	y2 := int32(skClampFloat32(pts[2].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
 
 	winding := int8(1)
 	if y0 > y2 {
@@ -967,26 +1021,40 @@ func (e *skAnalyticEdge) updateQuadratic() bool {
 }
 
 func skCubicDeltaFromLine(a, b, c, d int32) int32 {
-	oneThird := ((a*8 - b*15 + 6*c + d) * 19) >> 9
-	twoThird := ((a + 6*b - c*15 + d*8) * 19) >> 9
-	a1 := skAbs32(oneThird)
-	a2 := skAbs32(twoThird)
-	if a1 > a2 {
-		return a1
+	a64, b64, c64, d64 := int64(a), int64(b), int64(c), int64(d)
+	oneThird := ((a64*8 - b64*15 + 6*c64 + d64) * 19) >> 9
+	twoThird := ((a64 + 6*b64 - c64*15 + d64*8) * 19) >> 9
+	if oneThird < 0 {
+		oneThird = -oneThird
 	}
-	return a2
+	if twoThird < 0 {
+		twoThird = -twoThird
+	}
+	m := oneThird
+	if twoThird > m {
+		m = twoThird
+	}
+	if m > int64(skMaxS32) {
+		return skMaxS32
+	}
+	return int32(m)
 }
 
 func (e *skAnalyticEdge) setCubicWithoutUpdate(pts [4]skPoint, shift int) bool {
+	for i := range pts {
+		if !skIsFinite32(pts[i].x) || !skIsFinite32(pts[i].y) {
+			return false
+		}
+	}
 	scale := float32(int32(1) << (shift + 6))
-	x0 := int32(pts[0].x * scale)
-	y0 := int32(pts[0].y * scale)
-	x1 := int32(pts[1].x * scale)
-	y1 := int32(pts[1].y * scale)
-	x2 := int32(pts[2].x * scale)
-	y2 := int32(pts[2].y * scale)
-	x3 := int32(pts[3].x * scale)
-	y3 := int32(pts[3].y * scale)
+	x0 := int32(skClampFloat32(pts[0].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
+	y0 := int32(skClampFloat32(pts[0].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
+	x1 := int32(skClampFloat32(pts[1].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
+	y1 := int32(skClampFloat32(pts[1].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
+	x2 := int32(skClampFloat32(pts[2].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
+	y2 := int32(skClampFloat32(pts[2].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
+	x3 := int32(skClampFloat32(pts[3].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
+	y3 := int32(skClampFloat32(pts[3].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
 
 	winding := int8(1)
 	if y0 > y3 {
@@ -1456,7 +1524,9 @@ func buildSkAnalyticEdges(pts [][2]float32, tags []byte, contours []int, canCull
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= len(pts) {
-			start = end + 1
+			if end >= 0 && end < len(pts) {
+				start = end + 1
+			}
 			continue
 		}
 		n := end - start + 1
@@ -2841,7 +2911,7 @@ func skIsSmoothEnoughEdge(thisEdge, nextEdge *skAnalyticEdge) bool {
 
 func skIsSmoothEnoughPair(leftE, riteE, currE *skAnalyticEdge, stopY int) bool {
 	stopYFixed := skIntToFixed(stopY)
-	if currE.fUpperY >= stopYFixed {
+	if currE == nil || currE.fUpperY == skMaxS32 || currE.fUpperY >= stopYFixed {
 		return false
 	}
 	if leftE.fLowerY+skFixed1 < riteE.fLowerY {
@@ -2879,7 +2949,13 @@ func skAAAWalkConvexEdges(
 	isUsingMask bool,
 ) {
 	leftE := prevHead.fNext
+	if leftE == nil || leftE.fUpperY == skMaxS32 {
+		return
+	}
 	riteE := leftE.fNext
+	if riteE == nil || riteE.fUpperY == skMaxS32 {
+		return
+	}
 	currE := riteE.fNext
 
 	y := leftE.fUpperY
@@ -2892,7 +2968,7 @@ func skAAAWalkConvexEdges(
 		for leftE.fLowerY <= y || riteE.fLowerY <= y {
 			for leftE.fLowerY <= y {
 				if !leftE.update(y) {
-					if skFixedFloorToInt(currE.fUpperY) >= stopY {
+					if currE == nil || currE.fUpperY == skMaxS32 || skFixedFloorToInt(currE.fUpperY) >= stopY {
 						return
 					}
 					leftE = currE
@@ -2901,7 +2977,7 @@ func skAAAWalkConvexEdges(
 			}
 			for riteE.fLowerY <= y {
 				if !riteE.update(y) {
-					if skFixedFloorToInt(currE.fUpperY) >= stopY {
+					if currE == nil || currE.fUpperY == skMaxS32 || skFixedFloorToInt(currE.fUpperY) >= stopY {
 						return
 					}
 					riteE = currE

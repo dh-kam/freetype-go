@@ -205,3 +205,57 @@ func TestVariableFontOpcodes_GETVARIATION_And_GETDATA(t *testing.T) {
 		}
 	})
 }
+
+func TestPrepare_ClampsNegativeAndOversizedLimits(t *testing.T) {
+	sys := core.NewSystem()
+	ctx := NewContext(sys)
+	defer ctx.Free()
+
+	ctx.Prepare(-10, -5, -1, 16, 16)
+	if len(ctx.Zones[0].Points) != 0 || len(ctx.Storage) != 0 {
+		t.Fatalf("negative Prepare limits not clamped: twilight=%d storage=%d", len(ctx.Zones[0].Points), len(ctx.Storage))
+	}
+
+	ctx.Prepare(65535, 65535, 32, 16, 16)
+	if len(ctx.Zones[0].Points) > maxTwilightPointsHardCap {
+		t.Fatalf("twilight points = %d, want <= %d", len(ctx.Zones[0].Points), maxTwilightPointsHardCap)
+	}
+	if len(ctx.Storage) > maxStorageElementsHardCap {
+		t.Fatalf("storage = %d, want <= %d", len(ctx.Storage), maxStorageElementsHardCap)
+	}
+}
+
+func TestDisallowFunctionDefs_BlocksFDEFAndIDEF(t *testing.T) {
+	sys := core.NewSystem()
+	for _, tc := range []struct {
+		name string
+		code []byte
+	}{
+		{"FDEF", []byte{0xB0, 0x01, 0x2C, 0x2D}},
+		{"IDEF", []byte{0xB0, 0x28, 0x89, 0x2D}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := NewContext(sys)
+			defer ctx.Free()
+			ctx.DisallowFunctionDefs = true
+			ctx.Code = tc.code
+			if err := ctx.Run(); err == nil {
+				t.Fatalf("expected %s to fail when DisallowFunctionDefs is true", tc.name)
+			}
+		})
+	}
+}
+
+func TestStep_PropagatesPendingStackOverflow(t *testing.T) {
+	sys := core.NewSystem()
+	ctx := NewContext(sys)
+	defer ctx.Free()
+	ctx.Prepare(0, 0, 1, 16, 16)
+	ctx.Stack[0] = 42
+	ctx.StackTop = 1
+	ctx.Code = []byte{0x20} // DUP on full 1-element stack -> stack overflow
+	ctx.IP = 0
+	if err := ctx.Step(0x20); !errors.Is(err, ErrStackOverflow) {
+		t.Fatalf("Step(DUP) err = %v, want ErrStackOverflow", err)
+	}
+}

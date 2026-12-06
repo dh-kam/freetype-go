@@ -38,14 +38,17 @@ func readBoundedResource(in api.Stream, offset, length uint64, totalExtracted *u
 
 // ExtractMacDFONT extracts 'sfnt' resources from a Mac Resource Fork.
 func ExtractMacDFONT(in api.Stream) ([]api.Stream, error) {
+	if in == nil {
+		return nil, errors.New("nil stream")
+	}
 	streamSize := in.Size()
 	if streamSize < 16 {
 		return nil, errors.New("stream too small for Mac Resource Fork")
 	}
 	uSize := uint64(streamSize)
 
-	header := make([]byte, 16)
-	if _, err := in.ReadAt(header, 0); err != nil {
+	var header [16]byte
+	if _, err := in.ReadAt(header[:], 0); err != nil {
 		return nil, err
 	}
 
@@ -56,8 +59,8 @@ func ExtractMacDFONT(in api.Stream) ([]api.Stream, error) {
 		return nil, errors.New("invalid map offset")
 	}
 
-	mapHeader := make([]byte, 30)
-	if _, err := in.ReadAt(mapHeader, int64(mapOffset)); err != nil {
+	var mapHeader [30]byte
+	if _, err := in.ReadAt(mapHeader[:], int64(mapOffset)); err != nil {
 		return nil, err
 	}
 
@@ -66,12 +69,12 @@ func ExtractMacDFONT(in api.Stream) ([]api.Stream, error) {
 		return nil, errors.New("invalid type list offset")
 	}
 
-	typeListHeader := make([]byte, 2)
-	if _, err := in.ReadAt(typeListHeader, int64(typeListOffset)); err != nil {
+	var typeListHeader [2]byte
+	if _, err := in.ReadAt(typeListHeader[:], int64(typeListOffset)); err != nil {
 		return nil, err
 	}
 
-	rawTypeCount := binary.BigEndian.Uint16(typeListHeader)
+	rawTypeCount := binary.BigEndian.Uint16(typeListHeader[:])
 	if rawTypeCount == 0xFFFF {
 		return nil, errors.New("no 'sfnt' resources found")
 	}
@@ -83,26 +86,41 @@ func ExtractMacDFONT(in api.Stream) ([]api.Stream, error) {
 	var streams []api.Stream
 	var totalExtracted uint64
 	visitedResOffsets := make(map[uint64]struct{})
+	visitedRefLists := make(map[uint64]struct{})
+	walkedEntries := 0
+
+	var typeInfo [8]byte
+	var refInfo [12]byte
+	var lenBytes [4]byte
 
 	for i := 0; i < numTypes; i++ {
+		walkedEntries++
+		if walkedEntries > maxContainerDirEntries {
+			return nil, errors.New("Mac DFONT resource directory entry limit exceeded")
+		}
 		typeInfoOff := typeListOffset + 2 + uint64(i)*8
-		typeInfo := make([]byte, 8)
-		if _, err := in.ReadAt(typeInfo, int64(typeInfoOff)); err != nil {
+		if _, err := in.ReadAt(typeInfo[:], int64(typeInfoOff)); err != nil {
 			return nil, err
 		}
 
-		resType := string(typeInfo[0:4])
-		if resType == "sfnt" {
+		if string(typeInfo[0:4]) == "sfnt" {
 			numRes := int(binary.BigEndian.Uint16(typeInfo[4:6])) + 1
 			refListOffset := typeListOffset + uint64(binary.BigEndian.Uint16(typeInfo[6:8]))
 			if refListOffset > uSize || uint64(numRes)*12 > uSize-refListOffset {
 				return nil, errors.New("resource reference list exceeds stream bounds")
 			}
+			if _, seen := visitedRefLists[refListOffset]; seen {
+				continue
+			}
+			visitedRefLists[refListOffset] = struct{}{}
 
 			for j := 0; j < numRes; j++ {
+				walkedEntries++
+				if walkedEntries > maxContainerDirEntries {
+					return nil, errors.New("Mac DFONT resource directory entry limit exceeded")
+				}
 				refInfoOff := refListOffset + uint64(j)*12
-				refInfo := make([]byte, 12)
-				if _, err := in.ReadAt(refInfo, int64(refInfoOff)); err != nil {
+				if _, err := in.ReadAt(refInfo[:], int64(refInfoOff)); err != nil {
 					return nil, err
 				}
 
@@ -117,12 +135,11 @@ func ExtractMacDFONT(in api.Stream) ([]api.Stream, error) {
 					return nil, errors.New("resource data offset exceeds stream bounds")
 				}
 
-				lenBytes := make([]byte, 4)
-				if _, err := in.ReadAt(lenBytes, int64(resDataOffset)); err != nil {
+				if _, err := in.ReadAt(lenBytes[:], int64(resDataOffset)); err != nil {
 					return nil, err
 				}
 
-				resDataLen := uint64(binary.BigEndian.Uint32(lenBytes))
+				resDataLen := uint64(binary.BigEndian.Uint32(lenBytes[:]))
 				fontData, err := readBoundedResource(in, resDataOffset+4, resDataLen, &totalExtracted, len(streams))
 				if err != nil {
 					return nil, err
@@ -142,12 +159,15 @@ func ExtractMacDFONT(in api.Stream) ([]api.Stream, error) {
 
 // ExtractWindowsFNT extracts '.fnt' resources from Windows NE and PE files.
 func ExtractWindowsFNT(in api.Stream) ([]api.Stream, error) {
+	if in == nil {
+		return nil, errors.New("nil stream")
+	}
 	if in.Size() < 64 {
 		return nil, errors.New("stream too small for DOS header")
 	}
 
-	mzHeader := make([]byte, 64)
-	if _, err := in.ReadAt(mzHeader, 0); err != nil {
+	var mzHeader [64]byte
+	if _, err := in.ReadAt(mzHeader[:], 0); err != nil {
 		return nil, err
 	}
 
@@ -161,8 +181,8 @@ func ExtractWindowsFNT(in api.Stream) ([]api.Stream, error) {
 		return nil, errors.New("invalid e_lfanew offset")
 	}
 
-	magic := make([]byte, 4)
-	if _, err := in.ReadAt(magic, int64(e_lfanew)); err != nil {
+	var magic [4]byte
+	if _, err := in.ReadAt(magic[:], int64(e_lfanew)); err != nil {
 		return nil, err
 	}
 
@@ -185,8 +205,8 @@ func extractNE(in api.Stream, neOffset uint32) ([]api.Stream, error) {
 		return nil, errors.New("NE header exceeds stream bounds")
 	}
 
-	neHeader := make([]byte, 64)
-	if _, err := in.ReadAt(neHeader, int64(neOffset)); err != nil {
+	var neHeader [64]byte
+	if _, err := in.ReadAt(neHeader[:], int64(neOffset)); err != nil {
 		return nil, err
 	}
 
@@ -196,11 +216,11 @@ func extractNE(in api.Stream, neOffset uint32) ([]api.Stream, error) {
 		return nil, errors.New("NE resource table offset exceeds stream bounds")
 	}
 
-	shiftBytes := make([]byte, 2)
-	if _, err := in.ReadAt(shiftBytes, int64(rsBase)); err != nil {
+	var shiftBytes [2]byte
+	if _, err := in.ReadAt(shiftBytes[:], int64(rsBase)); err != nil {
 		return nil, err
 	}
-	alignShift := binary.LittleEndian.Uint16(shiftBytes)
+	alignShift := binary.LittleEndian.Uint16(shiftBytes[:])
 	if alignShift > 31 {
 		return nil, errors.New("invalid NE resource alignment shift")
 	}
@@ -210,11 +230,18 @@ func extractNE(in api.Stream, neOffset uint32) ([]api.Stream, error) {
 	var totalExtracted uint64
 	walkedEntries := 0
 
+	var typeIDBytes [2]byte
+	var typeInfo [8]byte
+	var resInfo [12]byte
+
 	for {
+		walkedEntries++
+		if walkedEntries > maxContainerDirEntries {
+			return nil, errors.New("NE resource directory entry limit exceeded")
+		}
 		if currOffset > uSize || uSize-currOffset < 2 {
 			return nil, errors.New("NE resource table truncated")
 		}
-		var typeIDBytes [2]byte
 		if _, err := in.ReadAt(typeIDBytes[:], int64(currOffset)); err != nil {
 			return nil, err
 		}
@@ -226,8 +253,7 @@ func extractNE(in api.Stream, neOffset uint32) ([]api.Stream, error) {
 			return nil, errors.New("NE resource type entry truncated")
 		}
 
-		typeInfo := make([]byte, 8)
-		if _, err := in.ReadAt(typeInfo, int64(currOffset)); err != nil {
+		if _, err := in.ReadAt(typeInfo[:], int64(currOffset)); err != nil {
 			return nil, err
 		}
 
@@ -246,8 +272,7 @@ func extractNE(in api.Stream, neOffset uint32) ([]api.Stream, error) {
 			if walkedEntries > maxContainerDirEntries {
 				return nil, errors.New("NE resource directory entry limit exceeded")
 			}
-			resInfo := make([]byte, 12)
-			if _, err := in.ReadAt(resInfo, int64(currOffset)); err != nil {
+			if _, err := in.ReadAt(resInfo[:], int64(currOffset)); err != nil {
 				return nil, err
 			}
 			currOffset += 12

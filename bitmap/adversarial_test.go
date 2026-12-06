@@ -3,6 +3,7 @@ package bitmap
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -154,4 +155,105 @@ func TestPCFGetBitmaps_RejectsCumulativeBitmapOOM(t *testing.T) {
 	if _, err := pcf.GetBitmaps(); err == nil {
 		t.Fatal("expected PCF.GetBitmaps to reject cumulative bitmap allocation exceeding 32MB")
 	}
+}
+
+func TestParseBDF_DuplicateBBXAndMetadataCaps(t *testing.T) {
+	t.Run("duplicate_bbx_width_mismatch_rejected", func(t *testing.T) {
+		// Previously panicked with index out of range when second BBX had h=0 and larger width.
+		src := strings.Join([]string{
+			"STARTFONT 2.1",
+			"CHARS 1",
+			"STARTCHAR a",
+			"ENCODING 65",
+			"BBX 1 1 0 0",
+			"BBX 4096 0 0 0",
+			"BITMAP",
+			"FF",
+			"ENDCHAR",
+			"ENDFONT",
+		}, "\n")
+		if _, err := ParseBDF(strings.NewReader(src)); err == nil {
+			t.Fatal("expected duplicate BBX to fail")
+		}
+	})
+
+	t.Run("property_count_cap", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("STARTFONT 2.1\n")
+		for i := 0; i <= maxBDFProperties; i++ {
+			fmt.Fprintf(&sb, "PROP_%d value\n", i)
+		}
+		sb.WriteString("ENDFONT\n")
+		if _, err := ParseBDF(strings.NewReader(sb.String())); err == nil {
+			t.Fatal("expected ParseBDF to reject excessive property count")
+		}
+	})
+
+	t.Run("glyph_name_length_cap", func(t *testing.T) {
+		src := "STARTFONT 2.1\nSTARTCHAR " + strings.Repeat("x", maxBDFNameBytes+1) + "\nENDCHAR\nENDFONT\n"
+		if _, err := ParseBDF(strings.NewReader(src)); err == nil {
+			t.Fatal("expected ParseBDF to reject oversized glyph name")
+		}
+	})
+
+	t.Run("cumulative_string_bytes_cap", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("STARTFONT 2.1\n")
+		val := strings.Repeat("a", 4096)
+		// ~1100 properties * 4096 bytes > 4 MiB
+		for i := 0; i < 1100; i++ {
+			fmt.Fprintf(&sb, "P%d %s\n", i, val)
+		}
+		sb.WriteString("ENDFONT\n")
+		if _, err := ParseBDF(strings.NewReader(sb.String())); err == nil {
+			t.Fatal("expected ParseBDF to reject cumulative string bytes exceeding limit")
+		}
+	})
+}
+
+func TestPCF_HighBitGlyphCountAndFNTBoundsCheck(t *testing.T) {
+	t.Run("pcf_high_bit_metrics_count", func(t *testing.T) {
+		buf := new(bytes.Buffer)
+		buf.Write([]byte{0x01, 'p', 'c', 'f'})
+		binary.Write(buf, binary.LittleEndian, uint32(1))
+		binary.Write(buf, binary.LittleEndian, uint32(PCF_METRICS))
+		binary.Write(buf, binary.LittleEndian, uint32(PCF_DEFAULT_FORMAT))
+		binary.Write(buf, binary.LittleEndian, uint32(8))
+		binary.Write(buf, binary.LittleEndian, uint32(24))
+		binary.Write(buf, binary.LittleEndian, uint32(PCF_DEFAULT_FORMAT))
+		binary.Write(buf, binary.LittleEndian, uint32(0x80000001))
+		if _, err := ParsePCF(bytes.NewReader(buf.Bytes())); err == nil {
+			t.Fatal("expected ParsePCF to reject high-bit metrics count")
+		}
+	})
+
+	t.Run("pcf_getbitmaps_glyph_count_cap", func(t *testing.T) {
+		buf := new(bytes.Buffer)
+		binary.Write(buf, binary.LittleEndian, uint32(PCF_DEFAULT_FORMAT))
+		binary.Write(buf, binary.LittleEndian, uint32(maxPCFGlyphs+1))
+		pcf := &PCF{
+			Tables: map[uint32]PCFTable{
+				PCF_BITMAPS: {Type: PCF_BITMAPS, Size: uint32(buf.Len()), Offset: 0},
+			},
+			Metrics: []PCFMetrics{{Right: 8, Ascent: 8}},
+			reader:  bytes.NewReader(buf.Bytes()),
+		}
+		if _, err := pcf.GetBitmaps(); err == nil {
+			t.Fatal("expected GetBitmaps to reject glyphCount > maxPCFGlyphs")
+		}
+	})
+
+	t.Run("fnt_getbitmap_short_chars_slice", func(t *testing.T) {
+		fnt := &FNT{
+			Header: FNTHeader{
+				FirstChar: 32,
+				LastChar:  100,
+				PixHeight: 8,
+			},
+			Chars: []FNTCharEntry{{Width: 8, Offset: 0}}, // shorter than LastChar-FirstChar+1
+		}
+		if _, err := fnt.GetBitmap(65); err == nil {
+			t.Fatal("expected GetBitmap to return error when Chars slice is shorter than header range")
+		}
+	})
 }

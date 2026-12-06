@@ -63,6 +63,9 @@ static long ftgo_metric_vert_advance(FT_Face face) {
 }
 
 static int ftgo_glyph_format(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
 	return face->glyph->format;
 }
 
@@ -79,62 +82,131 @@ static int ftgo_format_composite(void) {
 }
 
 static int ftgo_render_glyph(FT_Face face, FT_Render_Mode mode) {
+	if (face == NULL || face->glyph == NULL) {
+		return FT_Err_Invalid_Argument;
+	}
 	return FT_Render_Glyph(face->glyph, mode);
 }
 
 static int ftgo_get_glyph_name(FT_Face face, FT_UInt glyph_index, char* buffer, FT_UInt buffer_max) {
+	if (face == NULL || buffer == NULL || buffer_max == 0) {
+		return FT_Err_Invalid_Argument;
+	}
 	return FT_Get_Glyph_Name(face, glyph_index, buffer, buffer_max);
 }
 
-static short ftgo_outline_n_points(FT_Face face) {
-	return face->glyph->outline.n_points;
+static int ftgo_outline_n_points(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
+	int n = (int)(unsigned short)face->glyph->outline.n_points;
+	if (n > 0 && (face->glyph->outline.points == NULL || face->glyph->outline.tags == NULL)) {
+		return 0;
+	}
+	return n;
 }
 
-static short ftgo_outline_n_contours(FT_Face face) {
-	return face->glyph->outline.n_contours;
+static int ftgo_outline_n_contours(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
+	int n = (int)(unsigned short)face->glyph->outline.n_contours;
+	if (n > 0 && face->glyph->outline.contours == NULL) {
+		return 0;
+	}
+	return n;
 }
 
 static long ftgo_outline_point_x(FT_Face face, int i) {
+	if (face == NULL || face->glyph == NULL || face->glyph->outline.points == NULL) {
+		return 0;
+	}
+	int n = (int)(unsigned short)face->glyph->outline.n_points;
+	if (i < 0 || i >= n) {
+		return 0;
+	}
 	return face->glyph->outline.points[i].x;
 }
 
 static long ftgo_outline_point_y(FT_Face face, int i) {
+	if (face == NULL || face->glyph == NULL || face->glyph->outline.points == NULL) {
+		return 0;
+	}
+	int n = (int)(unsigned short)face->glyph->outline.n_points;
+	if (i < 0 || i >= n) {
+		return 0;
+	}
 	return face->glyph->outline.points[i].y;
 }
 
 static unsigned char ftgo_outline_tag(FT_Face face, int i) {
+	if (face == NULL || face->glyph == NULL || face->glyph->outline.tags == NULL) {
+		return 0;
+	}
+	int n = (int)(unsigned short)face->glyph->outline.n_points;
+	if (i < 0 || i >= n) {
+		return 0;
+	}
 	return (unsigned char)face->glyph->outline.tags[i];
 }
 
-static short ftgo_outline_contour(FT_Face face, int i) {
-	return face->glyph->outline.contours[i];
+static int ftgo_outline_contour(FT_Face face, int i) {
+	if (face == NULL || face->glyph == NULL || face->glyph->outline.contours == NULL) {
+		return 0;
+	}
+	int n = (int)(unsigned short)face->glyph->outline.n_contours;
+	if (i < 0 || i >= n) {
+		return 0;
+	}
+	return (int)(unsigned short)face->glyph->outline.contours[i];
 }
 
 static unsigned int ftgo_bitmap_rows(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
 	return face->glyph->bitmap.rows;
 }
 
 static unsigned int ftgo_bitmap_width(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
 	return face->glyph->bitmap.width;
 }
 
 static int ftgo_bitmap_pitch(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
 	return face->glyph->bitmap.pitch;
 }
 
 static unsigned char ftgo_bitmap_pixel_mode(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
 	return face->glyph->bitmap.pixel_mode;
 }
 
 static int ftgo_bitmap_left(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
 	return face->glyph->bitmap_left;
 }
 
 static int ftgo_bitmap_top(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
 	return face->glyph->bitmap_top;
 }
 
 static unsigned char* ftgo_bitmap_buffer(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return NULL;
+	}
 	return face->glyph->bitmap.buffer;
 }
 */
@@ -144,10 +216,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"unsafe"
 
 	"github.com/dh-kam/freetype-go/api"
 )
+
+const maxFreeTypeBitmapBytes uint64 = 64 << 20
 
 func buildFreeTypeDump(opts dumpOptions) (*Dump, error) {
 	source, err := buildSourceInfo(opts.FontPath)
@@ -289,6 +364,7 @@ func dumpFreeTypeGlyphName(face C.FT_Face, glyphIndex int) string {
 	if code := C.ftgo_get_glyph_name(face, C.FT_UInt(glyphIndex), &buf[0], C.FT_UInt(len(buf))); code != 0 {
 		return ""
 	}
+	buf[len(buf)-1] = 0
 	return C.GoString(&buf[0])
 }
 
@@ -339,19 +415,35 @@ func dumpFreeTypeOutline(face C.FT_Face) OutlineRecord {
 }
 
 func dumpFreeTypeBitmap(face C.FT_Face, includeBuffer bool) BitmapRecord {
-	rows := int(C.ftgo_bitmap_rows(face))
-	width := int(C.ftgo_bitmap_width(face))
-	pitch := int(C.ftgo_bitmap_pitch(face))
-	buffer := C.ftgo_bitmap_buffer(face)
-	if rows == 0 || width == 0 || pitch == 0 || buffer == nil {
+	if C.ftgo_glyph_format(face) != C.ftgo_format_bitmap() {
 		return BitmapRecord{Available: false, Error: "bitmap unavailable"}
 	}
-
-	stride := pitch
-	if stride < 0 {
-		stride = -stride
+	rawRows := uint64(C.ftgo_bitmap_rows(face))
+	rawWidth := uint64(C.ftgo_bitmap_width(face))
+	pitch := int(C.ftgo_bitmap_pitch(face))
+	buffer := C.ftgo_bitmap_buffer(face)
+	if rawRows == 0 || rawWidth == 0 || pitch == 0 || buffer == nil {
+		return BitmapRecord{Available: false, Error: "bitmap unavailable"}
 	}
-	size := rows * stride
+	if rawRows > math.MaxInt || rawWidth > math.MaxInt {
+		return BitmapRecord{Available: false, Error: "bitmap dimensions exceed supported range"}
+	}
+	rows := int(rawRows)
+	width := int(rawWidth)
+
+	var stride uint64
+	if pitch < 0 {
+		stride = uint64(-int64(pitch))
+	} else {
+		stride = uint64(pitch)
+	}
+	if stride == 0 || rawRows > maxFreeTypeBitmapBytes/stride {
+		return BitmapRecord{Available: false, Error: "bitmap buffer exceeds maximum size"}
+	}
+	size := rawRows * stride
+	if size > maxFreeTypeBitmapBytes || size > math.MaxInt32 {
+		return BitmapRecord{Available: false, Error: "bitmap buffer exceeds maximum size"}
+	}
 	data := C.GoBytes(unsafe.Pointer(buffer), C.int(size))
 	sum := sha256.Sum256(data)
 	pixelMode := uint8(C.ftgo_bitmap_pixel_mode(face))

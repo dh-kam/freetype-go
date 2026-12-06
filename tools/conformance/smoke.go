@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,7 +13,10 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 )
+
+const fontconfigCommandTimeout = 15 * time.Second
 
 const (
 	defaultSmokeCorpus     = "system-smoke"
@@ -254,11 +258,15 @@ func fontconfigFontPaths() []string {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	out, err := exec.Command("fc-list", "-f", "%{file}\n").Output()
+	ctx1, cancel1 := context.WithTimeout(context.Background(), fontconfigCommandTimeout)
+	defer cancel1()
+	out, err := exec.CommandContext(ctx1, "fc-list", "-f", "%{file}\n").Output()
 	if err == nil {
 		return splitLines(string(out))
 	}
-	out, err = exec.Command("fc-match", "-f", "%{file}\n").Output()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), fontconfigCommandTimeout)
+	defer cancel2()
+	out, err = exec.CommandContext(ctx2, "fc-match", "-f", "%{file}\n").Output()
 	if err != nil {
 		return nil
 	}

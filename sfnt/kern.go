@@ -34,43 +34,45 @@ func parseKern(data []byte) (*KernTable, error) {
 
 	version16 := binary.BigEndian.Uint16(data[0:2])
 	var (
-		nTables int
+		nTables uint32
 		offset  int
 		isApple bool
 	)
 
 	if version16 == 0 {
-		nTables = int(binary.BigEndian.Uint16(data[2:4]))
+		nTables = uint32(binary.BigEndian.Uint16(data[2:4]))
 		offset = 4
 	} else if len(data) >= 8 && binary.BigEndian.Uint32(data[0:4]) == 0x00010000 {
-		nTables = int(binary.BigEndian.Uint32(data[4:8]))
+		nTables = binary.BigEndian.Uint32(data[4:8])
 		offset = 8
 		isApple = true
 	} else {
 		return nil, fmt.Errorf("unsupported kern table version: 0x%04x", version16)
 	}
 
-	if nTables <= 0 {
+	if nTables == 0 {
 		return &KernTable{}, nil
 	}
 
 	kt := &KernTable{}
-	for t := 0; t < nTables && offset < len(data); t++ {
+	for t := uint32(0); t < nTables && offset < len(data); t++ {
 		var (
-			subLen   int
-			format   uint8
-			isHoriz  bool
-			isCross  bool
-			override bool
-			minimum  bool
-			bodyOff  int
+			subLenU64  uint64
+			headerSize int
+			format     uint8
+			isHoriz    bool
+			isCross    bool
+			override   bool
+			minimum    bool
+			bodyOff    int
 		)
 
 		if !isApple {
-			if offset+6 > len(data) {
+			if len(data)-offset < 6 {
 				break
 			}
-			subLen = int(binary.BigEndian.Uint16(data[offset+2 : offset+4]))
+			headerSize = 6
+			subLenU64 = uint64(binary.BigEndian.Uint16(data[offset+2 : offset+4]))
 			coverage := binary.BigEndian.Uint16(data[offset+4 : offset+6])
 			format = uint8(coverage >> 8)
 			isHoriz = coverage&0x0001 != 0
@@ -79,10 +81,11 @@ func parseKern(data []byte) (*KernTable, error) {
 			override = coverage&0x0008 != 0
 			bodyOff = offset + 6
 		} else {
-			if offset+8 > len(data) {
+			if len(data)-offset < 8 {
 				break
 			}
-			subLen = int(binary.BigEndian.Uint32(data[offset : offset+4]))
+			headerSize = 8
+			subLenU64 = uint64(binary.BigEndian.Uint32(data[offset : offset+4]))
 			coverage := binary.BigEndian.Uint16(data[offset+4 : offset+6])
 			format = uint8(coverage & 0x00ff)
 			isHoriz = coverage&0x8000 == 0 // Apple bit 15 = vertical
@@ -90,7 +93,9 @@ func parseKern(data []byte) (*KernTable, error) {
 			bodyOff = offset + 8
 		}
 
-		if subLen <= 0 || offset+subLen > len(data) {
+		remaining := uint64(len(data) - offset)
+		var subLen int
+		if subLenU64 < uint64(headerSize) || subLenU64 > remaining {
 			// Some fonts encode subtable length as truncated uint16 when nTables == 1;
 			// clamp only if this is the final subtable.
 			if t == nTables-1 && bodyOff <= len(data) {
@@ -98,19 +103,25 @@ func parseKern(data []byte) (*KernTable, error) {
 			} else {
 				break
 			}
+		} else {
+			subLen = int(subLenU64)
 		}
 		subEnd := offset + subLen
 
-		if format == 0 && isHoriz && !isCross && !minimum && bodyOff+8 <= subEnd {
+		if format == 0 && isHoriz && !isCross && !minimum && subEnd-bodyOff >= 8 {
 			nPairs := int(binary.BigEndian.Uint16(data[bodyOff : bodyOff+2]))
 			pairsStart := bodyOff + 8
 			maxAvail := (subEnd - pairsStart) / 6
 			if nPairs > maxAvail {
 				nPairs = maxAvail
 			}
-			if nPairs > 0 && nPairs <= maxKernPairs {
+			if nPairs > 0 && len(kt.pairs) < maxKernPairs {
 				if kt.pairs == nil {
-					kt.pairs = make(map[uint32]int16, nPairs)
+					initCap := nPairs
+					if initCap > maxKernPairs {
+						initCap = maxKernPairs
+					}
+					kt.pairs = make(map[uint32]int16, initCap)
 				}
 				p := pairsStart
 				for i := 0; i < nPairs; i++ {
@@ -122,6 +133,9 @@ func parseKern(data []byte) (*KernTable, error) {
 						continue
 					}
 					key := uint32(left)<<16 | uint32(right)
+					if _, exists := kt.pairs[key]; !exists && len(kt.pairs) >= maxKernPairs {
+						break
+					}
 					if override {
 						kt.pairs[key] = val
 					} else {

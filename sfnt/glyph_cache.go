@@ -11,13 +11,22 @@ import (
 
 // DefaultGlyphCacheCapacity is the default bounded per-face LRU glyph cache
 // size enabled for faces loaded via LoadFace / LoadFaceIndex.
-const DefaultGlyphCacheCapacity = 256
+const (
+	DefaultGlyphCacheCapacity = 256
+	defaultGlyphCacheMaxBytes = 32 << 20
+	maxSingleCachedGlyphBytes = 8 << 20
+)
 
 var nextGlyphCacheFaceID atomic.Uint64
 
 type systemStateGenerations interface {
 	ImageDecoderGeneration() uint64
 	RendererGeneration() uint64
+}
+
+type systemStateSnapshots interface {
+	RendererState() (api.GlyphRenderer, api.Rasterizer, uint64)
+	ImageDecoderState() (api.ImageDecoder, uint64)
 }
 
 type glyphCacheKey struct {
@@ -45,6 +54,7 @@ type cachedGlyphEntry struct {
 type glyphCacheNode struct {
 	key   glyphCacheKey
 	entry *cachedGlyphEntry
+	bytes int64
 	prev  *glyphCacheNode
 	next  *glyphCacheNode
 }
@@ -63,13 +73,15 @@ type GlyphCacheStats struct {
 // cached state. A single GlyphCache may be owned by one Face or shared safely
 // across multiple Face instances via Face.SetGlyphCache.
 type GlyphCache struct {
-	mu       sync.Mutex
-	capacity int
-	items    map[glyphCacheKey]*glyphCacheNode
-	head     *glyphCacheNode
-	tail     *glyphCacheNode
-	hits     uint64
-	misses   uint64
+	mu           sync.Mutex
+	capacity     int
+	maxBytes     int64
+	currentBytes int64
+	items        map[glyphCacheKey]*glyphCacheNode
+	head         *glyphCacheNode
+	tail         *glyphCacheNode
+	hits         uint64
+	misses       uint64
 }
 
 // NewGlyphCache creates a bounded LRU glyph cache with the given capacity.
@@ -80,6 +92,7 @@ func NewGlyphCache(capacity int) *GlyphCache {
 	}
 	return &GlyphCache{
 		capacity: capacity,
+		maxBytes: defaultGlyphCacheMaxBytes,
 		items:    make(map[glyphCacheKey]*glyphCacheNode),
 	}
 }
@@ -131,6 +144,7 @@ func (c *GlyphCache) Clear() {
 	clear(c.items)
 	c.head = nil
 	c.tail = nil
+	c.currentBytes = 0
 	c.hits = 0
 	c.misses = 0
 	c.mu.Unlock()
@@ -158,27 +172,55 @@ func (c *GlyphCache) get(key glyphCacheKey) (*cachedGlyphEntry, bool) {
 	return entry, true
 }
 
+func approxCachedGlyphBytes(entry *cachedGlyphEntry) int64 {
+	if entry == nil {
+		return 0
+	}
+	size := int64(256)
+	if entry.outline != nil {
+		size += int64(len(entry.outline.Points))*8 + int64(len(entry.outline.Tags)) + int64(len(entry.outline.Contours))*8
+	}
+	if entry.bitmap != nil {
+		size += int64(len(entry.bitmap.Buffer))
+	}
+	if entry.image != nil {
+		size += int64(len(entry.image.Pixels))
+	}
+	return size
+}
+
 func (c *GlyphCache) put(key glyphCacheKey, entry *cachedGlyphEntry) {
 	if c == nil || entry == nil {
 		return
 	}
+	entryBytes := approxCachedGlyphBytes(entry)
 	c.mu.Lock()
 	if c.capacity <= 0 {
 		c.mu.Unlock()
 		return
 	}
-	if node, ok := c.items[key]; ok {
-		node.entry = entry
-		c.moveToFrontLocked(node)
+	if entryBytes > maxSingleCachedGlyphBytes || (c.maxBytes > 0 && entryBytes > c.maxBytes) {
 		c.mu.Unlock()
 		return
 	}
-	if len(c.items) >= c.capacity {
+	if node, ok := c.items[key]; ok {
+		c.currentBytes += entryBytes - node.bytes
+		node.entry = entry
+		node.bytes = entryBytes
+		c.moveToFrontLocked(node)
+		for c.maxBytes > 0 && c.currentBytes > c.maxBytes && c.tail != nil && c.tail != node {
+			c.evictTailLocked()
+		}
+		c.mu.Unlock()
+		return
+	}
+	for len(c.items) >= c.capacity || (c.maxBytes > 0 && c.currentBytes+entryBytes > c.maxBytes && c.tail != nil) {
 		c.evictTailLocked()
 	}
-	node := &glyphCacheNode{key: key, entry: entry}
+	node := &glyphCacheNode{key: key, entry: entry, bytes: entryBytes}
 	c.pushFrontLocked(node)
 	c.items[key] = node
+	c.currentBytes += entryBytes
 	c.mu.Unlock()
 }
 
@@ -221,6 +263,10 @@ func (c *GlyphCache) evictTailLocked() {
 	c.tail = old.prev
 	old.prev = nil
 	old.next = nil
+	c.currentBytes -= old.bytes
+	if c.currentBytes < 0 {
+		c.currentBytes = 0
+	}
 	delete(c.items, old.key)
 }
 
@@ -343,27 +389,50 @@ func (f *Face) ClearGlyphCache() {
 	f.mu.Unlock()
 }
 
+func (f *Face) applySystemGenerationPairLocked(rGen, dGen uint64) {
+	if !f.sysGensInitialized {
+		f.lastSysRendererGen = rGen
+		f.lastSysDecoderGen = dGen
+		f.sysGensInitialized = true
+		return
+	}
+	if rGen != f.lastSysRendererGen {
+		f.sizeGen++
+		f.lastSysRendererGen = rGen
+	}
+	if dGen != f.lastSysDecoderGen {
+		f.decoderGen++
+		f.lastSysDecoderGen = dGen
+	}
+}
+
+func (f *Face) snapshotSystemServicesLocked() (api.GlyphRenderer, api.ImageDecoder) {
+	var sysRenderer api.GlyphRenderer
+	var sysDecoder api.ImageDecoder
+	if f.sys != nil {
+		if snapSys, ok := f.sys.(systemStateSnapshots); ok {
+			var rGen, dGen uint64
+			sysRenderer, _, rGen = snapSys.RendererState()
+			sysDecoder, dGen = snapSys.ImageDecoderState()
+			f.applySystemGenerationPairLocked(rGen, dGen)
+		} else {
+			f.syncSystemGenerationsLocked()
+			sysRenderer = api.GetGlyphRenderer(f.sys)
+			sysDecoder = f.sys.GetImageDecoder()
+		}
+	}
+	if f.glyphRenderer != nil {
+		return f.glyphRenderer, sysDecoder
+	}
+	return sysRenderer, sysDecoder
+}
+
 func (f *Face) syncSystemGenerationsLocked() {
 	if f.sys == nil {
 		return
 	}
 	if genSys, ok := f.sys.(systemStateGenerations); ok {
-		rGen := genSys.RendererGeneration()
-		dGen := genSys.ImageDecoderGeneration()
-		if !f.sysGensInitialized {
-			f.lastSysRendererGen = rGen
-			f.lastSysDecoderGen = dGen
-			f.sysGensInitialized = true
-			return
-		}
-		if rGen != f.lastSysRendererGen {
-			f.sizeGen++
-			f.lastSysRendererGen = rGen
-		}
-		if dGen != f.lastSysDecoderGen {
-			f.decoderGen++
-			f.lastSysDecoderGen = dGen
-		}
+		f.applySystemGenerationPairLocked(genSys.RendererGeneration(), genSys.ImageDecoderGeneration())
 		return
 	}
 
@@ -395,20 +464,26 @@ func sameCacheIdentity(a, b any) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	ta := reflect.TypeOf(a)
-	tb := reflect.TypeOf(b)
-	if ta != tb || !ta.Comparable() {
+	va := reflect.ValueOf(a)
+	vb := reflect.ValueOf(b)
+	if va.Type() != vb.Type() || !va.Comparable() || !vb.Comparable() {
 		return false
 	}
 	return a == b
 }
 
 func (f *Face) glyphCacheKeyLocked(glyphIndex int, loadFlags int, subpixelX26, subpixelY26 int32, renderer api.GlyphRenderer) (glyphCacheKey, bool) {
+	return f.glyphCacheKeySyncedLocked(glyphIndex, loadFlags, subpixelX26, subpixelY26, renderer, false)
+}
+
+func (f *Face) glyphCacheKeySyncedLocked(glyphIndex int, loadFlags int, subpixelX26, subpixelY26 int32, renderer api.GlyphRenderer, alreadySynced bool) (glyphCacheKey, bool) {
 	if f.glyphCache == nil {
 		return glyphCacheKey{}, false
 	}
 	f.ensureFaceIDLocked()
-	f.syncSystemGenerationsLocked()
+	if !alreadySynced {
+		f.syncSystemGenerationsLocked()
+	}
 
 	var profile api.RenderProfile
 	var subpixelPos bool

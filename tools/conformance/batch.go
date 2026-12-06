@@ -85,7 +85,12 @@ func runBatchCommand(args []string, stdout, stderr io.Writer) error {
 
 	failures := 0
 	for i, requestPath := range opts.Requests {
-		outputPath := batchOutputPath(opts.OutputDir, requestPath, opts.OutputSuffix)
+		outputPath, err := batchOutputPath(opts.OutputDir, requestPath, opts.OutputSuffix)
+		if err != nil {
+			failures++
+			fmt.Fprintf(stdout, "[%d/%d] %s\n  FAIL: %v\n", i+1, len(opts.Requests), requestPath, err)
+			continue
+		}
 		fmt.Fprintf(stdout, "[%d/%d] %s -> %s\n", i+1, len(opts.Requests), requestPath, outputPath)
 
 		dump, err := buildBatchDump(opts, requestPath, outputPath, stderr)
@@ -117,9 +122,19 @@ func runBatchCompareCommand(args []string, stdout, stderr io.Writer) error {
 
 	summary := newBatchCompareSummary(len(opts.Requests))
 	for i, requestPath := range opts.Requests {
-		refPath := batchOutputPath(opts.ReferenceDir, requestPath, opts.ReferenceSuffix)
-		candPath := batchOutputPath(opts.CandidateDir, requestPath, opts.CandidateSuffix)
 		fmt.Fprintf(stdout, "[%d/%d] %s\n", i+1, len(opts.Requests), requestPath)
+		refPath, err := batchOutputPath(opts.ReferenceDir, requestPath, opts.ReferenceSuffix)
+		if err != nil {
+			summary.ReadErrors++
+			fmt.Fprintf(stdout, "  FAIL: invalid reference path: %v\n", err)
+			continue
+		}
+		candPath, err := batchOutputPath(opts.CandidateDir, requestPath, opts.CandidateSuffix)
+		if err != nil {
+			summary.ReadErrors++
+			fmt.Fprintf(stdout, "  FAIL: invalid candidate path: %v\n", err)
+			continue
+		}
 
 		request, err := readDumpRequest(requestPath)
 		if err != nil {
@@ -231,8 +246,14 @@ func parseBatchOptions(args []string, output io.Writer) (batchOptions, error) {
 	if opts.OutputSuffix == "" {
 		opts.OutputSuffix = batchEngineSuffix(opts.Engine)
 	}
+	if err := validateOutputSuffix(opts.OutputSuffix); err != nil {
+		return opts, err
+	}
 	if opts.OutputDir == "" {
 		return opts, errors.New("missing required -out-dir")
+	}
+	if opts.visited["face"] && opts.FaceIndex < 0 {
+		return opts, fmt.Errorf("invalid -face index %d: must be non-negative", opts.FaceIndex)
 	}
 
 	requests, err := expandRequestPaths([]string(requestInputs))
@@ -281,8 +302,11 @@ func parseBatchCompareOptions(args []string, output io.Writer) (batchCompareOpti
 	if opts.CandidateDir == "" {
 		return opts, errors.New("missing required -candidate-dir")
 	}
-	if opts.ReferenceSuffix == "" || opts.CandidateSuffix == "" {
-		return opts, errors.New("dump suffixes must be non-empty")
+	if err := validateOutputSuffix(opts.ReferenceSuffix); err != nil {
+		return opts, err
+	}
+	if err := validateOutputSuffix(opts.CandidateSuffix); err != nil {
+		return opts, err
 	}
 	if opts.Compare.MetricTolerance < 0 || opts.Compare.PointTolerance < 0 {
 		return opts, errors.New("tolerances must be non-negative")
@@ -544,9 +568,41 @@ func hasGlobMeta(path string) bool {
 	return strings.ContainsAny(path, "*?[")
 }
 
-func batchOutputPath(outputDir, requestPath, suffix string) string {
+func validateOutputSuffix(suffix string) error {
+	if suffix == "" {
+		return errors.New("dump suffixes must be non-empty")
+	}
+	if strings.ContainsAny(suffix, `/\`) || strings.ContainsRune(suffix, '\x00') || strings.Contains(suffix, "..") {
+		return fmt.Errorf("invalid dump suffix %q: must not contain path separators or '..'", suffix)
+	}
+	if filepath.Base(suffix) != suffix {
+		return fmt.Errorf("invalid dump suffix %q", suffix)
+	}
+	return nil
+}
+
+func batchOutputPath(outputDir, requestPath, suffix string) (string, error) {
+	if err := validateOutputSuffix(suffix); err != nil {
+		return "", err
+	}
 	base := filepath.Base(requestPath)
 	ext := filepath.Ext(base)
 	name := strings.TrimSuffix(base, ext)
-	return filepath.Join(outputDir, name+suffix)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, '\x00') {
+		return "", fmt.Errorf("invalid request filename %q", requestPath)
+	}
+	fileName := name + suffix
+	if filepath.Base(fileName) != fileName {
+		return "", fmt.Errorf("invalid batch output filename %q", fileName)
+	}
+	absDir, err := filepath.Abs(outputDir)
+	if err != nil {
+		return "", err
+	}
+	target := filepath.Join(absDir, fileName)
+	rel, err := filepath.Rel(absDir, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("batch output path %q escapes output directory %q", target, outputDir)
+	}
+	return filepath.Join(outputDir, fileName), nil
 }

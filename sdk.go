@@ -2,6 +2,7 @@ package freetype
 
 import (
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/dh-kam/freetype-go/api"
@@ -218,10 +219,31 @@ func (e *defaultEngine) LoadFaceFromBytes(data []byte) (api.Face, error) {
 	return e.LoadFace(core.NewMemoryStream(data))
 }
 
+const maxSDKFontFileBytes = 128 << 20
+
 func (e *defaultEngine) LoadFaceFromFile(path string) (api.Face, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, api.NewError(api.FT_Err_Cannot_Open_Resource, fmt.Errorf("freetype: font path %q is not a regular file", path))
+	}
+	if info.Size() > maxSDKFontFileBytes {
+		return nil, api.NewError(api.FT_Err_Cannot_Open_Resource, fmt.Errorf("freetype: font file %q size %d exceeds limit %d", path, info.Size(), maxSDKFontFileBytes))
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSDKFontFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxSDKFontFileBytes {
+		return nil, api.NewError(api.FT_Err_Cannot_Open_Resource, fmt.Errorf("freetype: font file %q exceeds size limit %d", path, maxSDKFontFileBytes))
 	}
 	return e.LoadFace(&fileMemoryStream{
 		MemoryStream: core.NewMemoryStream(data),

@@ -22,6 +22,7 @@ import {
 const MANIFEST_URL = 'fonts/manifest.json';
 const MAX_BACKGROUND_PRELOAD_FONTS = 4;
 const MAX_PRELOAD_FONT_BYTES = 128 * 1024;
+const MAX_UPLOAD_FONT_BYTES = 128 * 1024 * 1024;
 const FALLBACK_FONT_SPECS = [
   {
     id: 'fallback_noto_sans_latin',
@@ -53,6 +54,7 @@ const state = {
   categoryFilter: 'all', // 'all' | 'sans' | 'serif' | 'mono' | 'nerd-icons'
   searchQuery: '',
   preloadGeneration: 0,
+  clearGeneration: 0,
   preloadActive: false,
   preloadTargetCount: 0,
   viewMode: 'compare', // 'compare' | 'single'
@@ -221,6 +223,9 @@ function paintAlphaToCanvas(canvas, alphaPixels, width, height, darkSurface) {
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('2D canvas context unavailable');
+  }
   const imgData = ctx.createImageData(width, height);
   const inkR = darkSurface ? 245 : 18;
   const inkG = darkSurface ? 245 : 18;
@@ -280,27 +285,33 @@ function detectBrowserHintingEnabled(fontEntry, size, text, useSubpixelLayout) {
   const hasBasicLatin = Boolean(fontEntry.meta && fontEntry.meta.hasBasicLatin);
   const isIconFont = Boolean(fontEntry.meta && fontEntry.meta.isIconFont);
   const probe = pickHintingProbeText(text, hasBasicLatin, isIconFont);
+  // Cap probe size so hinting auto-detection stays fast and bounded even at huge font sizes.
   // If the requested size lands on an integer-aligned scale (e.g. 16px/48px at
   // UPM 512) where hinted and unhinted probe glyphs tie, retry with coprime sizes.
-  const probeSizes = [size];
-  if (size !== 34) probeSizes.push(34);
-  if (size !== 29) probeSizes.push(29);
+  const cappedSize = Math.max(8, Math.min(size, 64));
+  const probeSizes = [cappedSize];
+  if (cappedSize !== 34) probeSizes.push(34);
+  if (cappedSize !== 29) probeSizes.push(29);
 
   for (const probeSize of probeSizes) {
-    const resOn = globalThis.renderText(fontEntry.id, probe, probeSize, 0, 1.35, 'canvas2d', useSubpixelLayout, true);
-    const resOff = globalThis.renderText(fontEntry.id, probe, probeSize, 0, 1.35, 'canvas2d', useSubpixelLayout, false);
-    if (typeof resOn === 'string' || typeof resOff === 'string') {
-      continue;
-    }
-    const refOn = renderBrowserReference(fontEntry, resOn, probeSize);
-    const refOff = renderBrowserReference(fontEntry, resOff, probeSize);
-    const diffOn = computeByteBitDiff(resOn.pixels, refOn.alpha, resOn.width, resOn.height);
-    const diffOff = computeByteBitDiff(resOff.pixels, refOff.alpha, resOff.width, resOff.height);
-    if (diffOff.diffBytes !== diffOn.diffBytes) {
-      return diffOn.diffBytes < diffOff.diffBytes;
-    }
-    if (diffOff.meanAbsDiff !== diffOn.meanAbsDiff) {
-      return diffOn.meanAbsDiff < diffOff.meanAbsDiff;
+    try {
+      const resOn = globalThis.renderText(fontEntry.id, probe, probeSize, 0, 1.35, 'canvas2d', useSubpixelLayout, true);
+      const resOff = globalThis.renderText(fontEntry.id, probe, probeSize, 0, 1.35, 'canvas2d', useSubpixelLayout, false);
+      if (typeof resOn === 'string' || typeof resOff === 'string') {
+        continue;
+      }
+      const refOn = renderBrowserReference(fontEntry, resOn, probeSize);
+      const refOff = renderBrowserReference(fontEntry, resOff, probeSize);
+      const diffOn = computeByteBitDiff(resOn.pixels, refOn.alpha, resOn.width, resOn.height);
+      const diffOff = computeByteBitDiff(resOff.pixels, refOff.alpha, resOff.width, resOff.height);
+      if (diffOff.diffBytes !== diffOn.diffBytes) {
+        return diffOn.diffBytes < diffOff.diffBytes;
+      }
+      if (diffOff.meanAbsDiff !== diffOn.meanAbsDiff) {
+        return diffOn.meanAbsDiff < diffOff.meanAbsDiff;
+      }
+    } catch {
+      return true;
     }
   }
   return true;
@@ -321,6 +332,9 @@ function renderBrowserReference(fontEntry, wasmResult, size) {
   offscreen.width = width;
   offscreen.height = height;
   const ctx = offscreen.getContext('2d', { willReadFrequently: true });
+  if (!ctx) {
+    throw new Error('2D offscreen canvas context unavailable');
+  }
   ctx.clearRect(0, 0, width, height);
   ctx.fillStyle = '#000000';
   ctx.textBaseline = 'alphabetic';
@@ -360,6 +374,9 @@ function paintDiffCanvas() {
   els.diffCanvas.width = width;
   els.diffCanvas.height = height;
   const ctx = els.diffCanvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('2D diff canvas context unavailable');
+  }
   const imgData = new ImageData(rgba, width, height);
   ctx.putImageData(imgData, 0, 0);
   els.diffCanvas.hidden = false;
@@ -1007,6 +1024,7 @@ function removeFont(fontId) {
 
 function clearAllFonts() {
   state.preloadGeneration++;
+  state.clearGeneration++;
   state.preloadActive = false;
   state.preloadTargetCount = 0;
   for (const font of state.fonts) {
@@ -1028,19 +1046,42 @@ async function addFontFiles(fileList) {
   const files = Array.from(fileList || []);
   if (files.length === 0) return;
 
+  const uploadGeneration = state.clearGeneration;
   let loadedCount = 0;
   let lastError = '';
   let lastLoadedFont = null;
   const newlyAdded = [];
+  const disposePendingAdded = () => {
+    for (const entry of newlyAdded) {
+      disposeFontResources(entry);
+    }
+    newlyAdded.length = 0;
+  };
 
   for (const file of files) {
+    if (uploadGeneration !== state.clearGeneration) {
+      disposePendingAdded();
+      return;
+    }
     if (!isSupportedFontFile(file.name)) {
       lastError = `Unsupported file skipped: ${file.name}`;
+      continue;
+    }
+    if (typeof file.size === 'number' && file.size > MAX_UPLOAD_FONT_BYTES) {
+      lastError = `${file.name}: exceeds maximum file size (${formatBytes(MAX_UPLOAD_FONT_BYTES)})`;
       continue;
     }
 
     try {
       const arrayBuffer = await file.arrayBuffer();
+      if (uploadGeneration !== state.clearGeneration) {
+        disposePendingAdded();
+        return;
+      }
+      if (arrayBuffer.byteLength > MAX_UPLOAD_FONT_BYTES) {
+        lastError = `${file.name}: exceeds maximum file size (${formatBytes(MAX_UPLOAD_FONT_BYTES)})`;
+        continue;
+      }
       const fontBytes = new Uint8Array(arrayBuffer);
       const id = `font_${state.nextId++}`;
       const loaded = await loadFontBytesIntoEngines(id, fontBytes);
@@ -1065,12 +1106,22 @@ async function addFontFiles(fileList) {
         nativeReady: loaded.nativeReady,
         nativeError: loaded.nativeError,
       };
+      if (uploadGeneration !== state.clearGeneration) {
+        disposeFontResources(entry);
+        disposePendingAdded();
+        return;
+      }
       newlyAdded.push(entry);
       loadedCount++;
       lastLoadedFont = entry;
     } catch (err) {
       lastError = `${file.name}: ${err && err.message ? err.message : String(err)}`;
     }
+  }
+
+  if (uploadGeneration !== state.clearGeneration) {
+    disposePendingAdded();
+    return;
   }
 
   if (loadedCount > 0) {
@@ -1128,82 +1179,104 @@ function renderActiveSpecimen() {
   const wrapWidth = parseInt(els.wrapWidthInput.value, 10);
   const safeWrapWidth = Number.isFinite(wrapWidth) && wrapWidth >= 0 ? wrapWidth : 480;
 
-  const useSubpixelLayout =
-    state.renderProfile === 'canvas2d' && font.nativeReady
-      ? detectBrowserSubpixelAdvances(font, size, text)
-      : false;
+  try {
+    const useSubpixelLayout =
+      state.renderProfile === 'canvas2d' && font.nativeReady
+        ? detectBrowserSubpixelAdvances(font, size, text)
+        : false;
 
-  let hintingEnabled = true;
-  if (state.hintingMode === 'off') {
-    hintingEnabled = false;
-  } else if (state.hintingMode === 'on') {
-    hintingEnabled = true;
-  } else if (state.renderProfile === 'canvas2d' && font.nativeReady) {
-    hintingEnabled = detectBrowserHintingEnabled(font, size, text, useSubpixelLayout);
-  }
-  state.effectiveHinting = hintingEnabled;
-  updateWasmPanelTitle();
+    let hintingEnabled = true;
+    if (state.hintingMode === 'off') {
+      hintingEnabled = false;
+    } else if (state.hintingMode === 'on') {
+      hintingEnabled = true;
+    } else if (state.renderProfile === 'canvas2d' && font.nativeReady) {
+      hintingEnabled = detectBrowserHintingEnabled(font, size, text, useSubpixelLayout);
+    }
+    state.effectiveHinting = hintingEnabled;
+    updateWasmPanelTitle();
 
-  const result = globalThis.renderText(
-    font.id,
-    text,
-    size,
-    safeWrapWidth,
-    safeLineHeight,
-    state.renderProfile,
-    useSubpixelLayout,
-    hintingEnabled
-  );
-  if (typeof result === 'string') {
-    setStatus(result, true);
-    return;
-  }
+    const result = globalThis.renderText(
+      font.id,
+      text,
+      size,
+      safeWrapWidth,
+      safeLineHeight,
+      state.renderProfile,
+      useSubpixelLayout,
+      hintingEnabled
+    );
+    if (typeof result === 'string') {
+      setStatus(result, true);
+      return;
+    }
 
-  const darkSurface = state.surface === 'dark';
-  paintAlphaToCanvas(els.wasmCanvas, result.pixels, result.width, result.height, darkSurface);
-  els.wasmPlaceholder.hidden = true;
+    const darkSurface = state.surface === 'dark';
+    paintAlphaToCanvas(els.wasmCanvas, result.pixels, result.width, result.height, darkSurface);
+    els.wasmPlaceholder.hidden = true;
 
-  const metaParts = [
-    `${result.width}×${result.height}px`,
-    `${result.lineCount} ${result.lineCount === 1 ? 'line' : 'lines'}`,
-    `${result.glyphCount} glyphs`,
-    `${result.renderMs.toFixed(2)} ms`,
-  ];
-  if (result.fallbackGlyphs > 0) {
-    metaParts.push(`${result.fallbackGlyphs} fallback`);
-  }
-  if (result.missingGlyphs > 0) {
-    metaParts.push(`${result.missingGlyphs} missing`);
-  }
-  els.wasmMeta.textContent = metaParts.join(' · ');
+    const metaParts = [
+      `${result.width}×${result.height}px`,
+      `${result.lineCount} ${result.lineCount === 1 ? 'line' : 'lines'}`,
+      `${result.glyphCount} glyphs`,
+      `${result.renderMs.toFixed(2)} ms`,
+    ];
+    if (result.fallbackGlyphs > 0) {
+      metaParts.push(`${result.fallbackGlyphs} fallback`);
+    }
+    if (result.missingGlyphs > 0) {
+      metaParts.push(`${result.missingGlyphs} missing`);
+    }
+    els.wasmMeta.textContent = metaParts.join(' · ');
 
-  let refPixels = null;
-  let diffStats = null;
+    let refPixels = null;
+    let diffStats = null;
 
-  if (state.viewMode === 'compare') {
-    if (font.nativeReady) {
-      const ref = renderBrowserReference(font, result, size);
-      refPixels = ref.alpha;
-      paintAlphaToCanvas(els.nativeCanvas, refPixels, result.width, result.height, darkSurface);
-      els.nativePlaceholder.hidden = true;
-      let nativeLabel = 'Canvas2D';
-      if (result.missingGlyphs > 0) {
-        nativeLabel = `Canvas2D · fallback for ${result.missingGlyphs} missing`;
-      } else if (result.fallbackGlyphs > 0) {
-        nativeLabel = `Canvas2D · ${result.fallbackGlyphs} fallback`;
+    if (state.viewMode === 'compare') {
+      if (font.nativeReady) {
+        const ref = renderBrowserReference(font, result, size);
+        refPixels = ref.alpha;
+        paintAlphaToCanvas(els.nativeCanvas, refPixels, result.width, result.height, darkSurface);
+        els.nativePlaceholder.hidden = true;
+        let nativeLabel = 'Canvas2D';
+        if (result.missingGlyphs > 0) {
+          nativeLabel = `Canvas2D · fallback for ${result.missingGlyphs} missing`;
+        } else if (result.fallbackGlyphs > 0) {
+          nativeLabel = `Canvas2D · ${result.fallbackGlyphs} fallback`;
+        }
+        els.nativeMeta.textContent = `${result.width}×${result.height}px · ${nativeLabel} · ${ref.elapsedMs.toFixed(2)} ms`;
+
+        diffStats = computeByteBitDiff(result.pixels, refPixels, result.width, result.height);
+        state.lastRender = {
+          width: result.width,
+          height: result.height,
+          wasmPixels: result.pixels,
+          refPixels,
+          diffStats,
+        };
+        paintDiffCanvas();
+        renderDiffStats(diffStats);
+      } else {
+        state.lastRender = {
+          width: result.width,
+          height: result.height,
+          wasmPixels: result.pixels,
+          refPixels: null,
+          diffStats: null,
+        };
+        els.nativeCanvas.hidden = true;
+        els.nativeCanvas.dataset.rendered = 'false';
+        els.nativePlaceholder.hidden = false;
+        els.nativePlaceholder.textContent = font.nativeError || 'Browser FontFace cannot render this font container.';
+        els.nativeMeta.textContent = 'Unavailable';
+
+        els.diffCanvas.hidden = true;
+        els.diffCanvas.dataset.rendered = 'false';
+        els.diffPlaceholder.hidden = false;
+        els.diffPlaceholder.textContent = 'XOR comparison requires Browser FontFace support for this container.';
+        els.diffStats.hidden = true;
+        els.bitPlanesWrap.hidden = true;
       }
-      els.nativeMeta.textContent = `${result.width}×${result.height}px · ${nativeLabel} · ${ref.elapsedMs.toFixed(2)} ms`;
-
-      diffStats = computeByteBitDiff(result.pixels, refPixels, result.width, result.height);
-      state.lastRender = {
-        width: result.width,
-        height: result.height,
-        wasmPixels: result.pixels,
-        refPixels,
-        diffStats,
-      };
-      paintDiffCanvas();
-      renderDiffStats(diffStats);
     } else {
       state.lastRender = {
         width: result.width,
@@ -1212,36 +1285,18 @@ function renderActiveSpecimen() {
         refPixels: null,
         diffStats: null,
       };
-      els.nativeCanvas.hidden = true;
-      els.nativeCanvas.dataset.rendered = 'false';
-      els.nativePlaceholder.hidden = false;
-      els.nativePlaceholder.textContent = font.nativeError || 'Browser FontFace cannot render this font container.';
-      els.nativeMeta.textContent = 'Unavailable';
-
-      els.diffCanvas.hidden = true;
-      els.diffCanvas.dataset.rendered = 'false';
-      els.diffPlaceholder.hidden = false;
-      els.diffPlaceholder.textContent = 'XOR comparison requires Browser FontFace support for this container.';
-      els.diffStats.hidden = true;
-      els.bitPlanesWrap.hidden = true;
     }
-  } else {
-    state.lastRender = {
-      width: result.width,
-      height: result.height,
-      wasmPixels: result.pixels,
-      refPixels: null,
-      diffStats: null,
-    };
-  }
 
-  const displayName = getFontDisplayName(font);
-  if (diffStats) {
-    setStatus(
-      `${displayName} · ${result.width}×${result.height}px · ${diffStats.exactMatchPct.toFixed(2)}% byte match · ${diffStats.bitDiffPct.toFixed(2)}% bit XOR`
-    );
-  } else {
-    setStatus(`Rendered ${displayName} (${result.width}×${result.height}px, ${result.renderMs.toFixed(2)} ms)`);
+    const displayName = getFontDisplayName(font);
+    if (diffStats) {
+      setStatus(
+        `${displayName} · ${result.width}×${result.height}px · ${diffStats.exactMatchPct.toFixed(2)}% byte match · ${diffStats.bitDiffPct.toFixed(2)}% bit XOR`
+      );
+    } else {
+      setStatus(`Rendered ${displayName} (${result.width}×${result.height}px, ${result.renderMs.toFixed(2)} ms)`);
+    }
+  } catch (err) {
+    setStatus(`Render failed: ${err && err.message ? err.message : String(err)}`, true);
   }
 }
 
@@ -1266,11 +1321,15 @@ function setSurface(surface) {
     stage.dataset.surface = surface;
   }
   if (state.lastRender) {
-    const { width, height, wasmPixels, refPixels } = state.lastRender;
-    paintAlphaToCanvas(els.wasmCanvas, wasmPixels, width, height, isDark);
-    if (refPixels) {
-      paintAlphaToCanvas(els.nativeCanvas, refPixels, width, height, isDark);
-      paintDiffCanvas();
+    try {
+      const { width, height, wasmPixels, refPixels } = state.lastRender;
+      paintAlphaToCanvas(els.wasmCanvas, wasmPixels, width, height, isDark);
+      if (refPixels) {
+        paintAlphaToCanvas(els.nativeCanvas, refPixels, width, height, isDark);
+        paintDiffCanvas();
+      }
+    } catch (err) {
+      setStatus(`Canvas update failed: ${err && err.message ? err.message : String(err)}`, true);
     }
   }
 }
@@ -1310,7 +1369,11 @@ function setDiffMode(mode) {
     btn.setAttribute('aria-pressed', String(btn.dataset.diffMode === mode));
   }
   updateDiffLegend();
-  paintDiffCanvas();
+  try {
+    paintDiffCanvas();
+  } catch (err) {
+    setStatus(`Diff render failed: ${err && err.message ? err.message : String(err)}`, true);
+  }
 }
 
 function setCategoryFilter(category, rerender = true) {
@@ -1526,8 +1589,15 @@ const wasmFetch = fetch(wasmUrl);
   : wasmFetch.then((r) => r.arrayBuffer()).then((b) => WebAssembly.instantiate(b, go.importObject))
 )
   .then((result) => {
-    go.run(result.instance);
     state.wasmReady = true;
+    const runPromise = go.run(result.instance);
+    if (runPromise && typeof runPromise.catch === 'function') {
+      runPromise.catch((err) => {
+        state.wasmReady = false;
+        const msg = err && err.message ? err.message : String(err);
+        setStatus('WebAssembly runtime failed: ' + msg, true);
+      });
+    }
     setStatus('WASM Ready');
     console.log('WASM Ready');
     loadBuiltInManifest();

@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
@@ -18,7 +20,11 @@ import (
 	"github.com/dh-kam/freetype-go/type1"
 )
 
-const dumpSchema = "ftgo.conformance.dump/v1"
+const (
+	dumpSchema              = "ftgo.conformance.dump/v1"
+	maxGlyphListEntries     = 65536
+	maxConformanceFontBytes = 64 << 20
+)
 
 var errNotStandaloneType1 = errors.New("not a standalone Type 1 font")
 
@@ -288,10 +294,15 @@ func parseDumpOptions(name string, args []string, output io.Writer) (dumpOptions
 		if err != nil {
 			return opts, err
 		}
-		applyDumpRequest(&opts, request, visited, &ppemList, &glyphList, &charList, &loadFlagList, &renderModeList)
+		if err := applyDumpRequest(&opts, request, visited, &ppemList, &glyphList, &charList, &loadFlagList, &renderModeList); err != nil {
+			return opts, err
+		}
 	}
 	if opts.FontPath == "" {
 		return opts, errors.New("missing required -font")
+	}
+	if opts.FaceIndex < 0 {
+		return opts, fmt.Errorf("invalid -face index %d: must be non-negative", opts.FaceIndex)
 	}
 
 	ppems, err := parsePPEMList(ppemList)
@@ -400,8 +411,35 @@ func loadType1Fallback(sys api.FreetypeSystem, fontPath string, faceIndex int, s
 	return nil, 0, nil, fmt.Errorf("%w; Type 1 fallback failed: %v", sfntErr, err)
 }
 
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("font path %q is not a regular file", path)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("font file %q exceeds maximum size of %d bytes", path, maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("font file %q exceeds maximum size of %d bytes", path, maxBytes)
+	}
+	return data, nil
+}
+
 func loadStandaloneType1Face(sys api.FreetypeSystem, fontPath string, faceIndex int) (api.Face, *type1.Font, error) {
-	data, err := os.ReadFile(fontPath)
+	data, err := readBoundedRegularFile(fontPath, maxConformanceFontBytes)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -754,13 +792,18 @@ func writeDump(dump *Dump, outputPath string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		defer file.Close()
 		w = file
 	}
 
 	encoder := json.NewEncoder(w)
 	encoder.SetIndent("", "  ")
-	return encoder.Encode(dump)
+	encodeErr := encoder.Encode(dump)
+	if file != nil {
+		if closeErr := file.Close(); closeErr != nil && encodeErr == nil {
+			return closeErr
+		}
+	}
+	return encodeErr
 }
 
 func openFileStream(path string) (*fileStream, func(), error) {
@@ -840,6 +883,9 @@ func (l *intList) UnmarshalJSON(data []byte) error {
 	}
 	var many []int
 	if err := json.Unmarshal(data, &many); err == nil {
+		if len(many) > maxGlyphListEntries {
+			return fmt.Errorf("glyph list exceeds maximum of %d entries", maxGlyphListEntries)
+		}
 		out := make([]int, len(many))
 		for i, glyph := range many {
 			if glyph < 0 {
@@ -859,6 +905,9 @@ func (l *intList) UnmarshalJSON(data []byte) error {
 		glyphs, err := parseGlyphList(item)
 		if err != nil {
 			return err
+		}
+		if len(out)+len(glyphs) > maxGlyphListEntries {
+			return fmt.Errorf("glyph list exceeds maximum of %d entries", maxGlyphListEntries)
 		}
 		out = append(out, glyphs...)
 	}
@@ -915,12 +964,42 @@ func readDumpRequest(path string) (*dumpRequestFile, error) {
 	return &request, nil
 }
 
-func applyDumpRequest(opts *dumpOptions, request *dumpRequestFile, visited map[string]bool, ppemList, glyphList, charList, loadFlagList, renderModeList *string) {
+func validateRequestOutputPath(raw string) (string, error) {
+	if raw == "" || raw == "-" {
+		return raw, nil
+	}
+	if strings.ContainsRune(raw, '\x00') {
+		return "", fmt.Errorf("request output path %q contains NUL byte", raw)
+	}
+	if filepath.IsAbs(raw) {
+		return "", fmt.Errorf("request output path %q must be relative to the current working directory (pass -out explicitly for absolute paths)", raw)
+	}
+	clean := filepath.Clean(raw)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
+		return "", fmt.Errorf("request output path %q escapes current working directory (pass -out explicitly)", raw)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	absOut := filepath.Join(cwd, clean)
+	rel, err := filepath.Rel(cwd, absOut)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("request output path %q escapes current working directory", raw)
+	}
+	return clean, nil
+}
+
+func applyDumpRequest(opts *dumpOptions, request *dumpRequestFile, visited map[string]bool, ppemList, glyphList, charList, loadFlagList, renderModeList *string) error {
 	if request.FontPath != "" && !visited["font"] {
 		opts.FontPath = request.FontPath
 	}
 	if request.OutputPath != "" && !visited["out"] {
-		opts.OutputPath = request.OutputPath
+		safeOut, err := validateRequestOutputPath(request.OutputPath)
+		if err != nil {
+			return err
+		}
+		opts.OutputPath = safeOut
 	}
 	if request.Corpus != "" && !visited["corpus"] {
 		opts.Corpus = request.Corpus
@@ -956,6 +1035,7 @@ func applyDumpRequest(opts *dumpOptions, request *dumpRequestFile, visited map[s
 	if request.IncludeBitmapBuffer && !visited["include-bitmap-buffer"] {
 		opts.IncludeBitmapBuffer = true
 	}
+	return nil
 }
 
 func validateExpectedGaps(gaps []ExpectedGap) error {
@@ -1028,6 +1108,10 @@ func parseGlyphList(raw string) ([]int, error) {
 			if errStart != nil || errEnd != nil || start < 0 || end < start {
 				return nil, fmt.Errorf("invalid glyph range %q", part)
 			}
+			span := uint64(end) - uint64(start) + 1
+			if span > uint64(maxGlyphListEntries) || uint64(len(glyphs))+span > uint64(maxGlyphListEntries) {
+				return nil, fmt.Errorf("glyph list exceeds maximum of %d entries", maxGlyphListEntries)
+			}
 			for glyph := start; glyph <= end; glyph++ {
 				glyphs = append(glyphs, glyph)
 			}
@@ -1036,6 +1120,9 @@ func parseGlyphList(raw string) ([]int, error) {
 		glyph, err := strconv.Atoi(part)
 		if err != nil || glyph < 0 {
 			return nil, fmt.Errorf("invalid glyph %q", part)
+		}
+		if len(glyphs) >= maxGlyphListEntries {
+			return nil, fmt.Errorf("glyph list exceeds maximum of %d entries", maxGlyphListEntries)
 		}
 		glyphs = append(glyphs, glyph)
 	}
@@ -1063,6 +1150,13 @@ func parseCharList(raw string) ([]CharSpec, error) {
 	return chars, nil
 }
 
+func validateParsedRune(raw string, value int64) (rune, error) {
+	if value < 0 || value > unicode.MaxRune {
+		return 0, fmt.Errorf("invalid codepoint %q: out of Unicode range", raw)
+	}
+	return rune(value), nil
+}
+
 func parseRune(raw string) (rune, error) {
 	upper := strings.ToUpper(strings.TrimSpace(raw))
 	if strings.HasPrefix(upper, "U+") {
@@ -1070,31 +1164,31 @@ func parseRune(raw string) (rune, error) {
 		if err != nil {
 			return 0, fmt.Errorf("invalid codepoint %q", raw)
 		}
-		return rune(value), nil
+		return validateParsedRune(raw, value)
 	}
 	if strings.HasPrefix(upper, "0X") {
 		value, err := strconv.ParseInt(upper[2:], 16, 32)
 		if err != nil {
 			return 0, fmt.Errorf("invalid codepoint %q", raw)
 		}
-		return rune(value), nil
+		return validateParsedRune(raw, value)
 	}
 	if strings.HasPrefix(upper, "#") {
 		value, err := strconv.ParseInt(upper[1:], 16, 32)
 		if err != nil {
 			return 0, fmt.Errorf("invalid codepoint %q", raw)
 		}
-		return rune(value), nil
+		return validateParsedRune(raw, value)
 	}
 	runes := []rune(raw)
 	if len(runes) == 1 {
-		return runes[0], nil
+		return validateParsedRune(raw, int64(runes[0]))
 	}
 	value, err := strconv.ParseInt(raw, 10, 32)
 	if err != nil {
 		return 0, fmt.Errorf("invalid char %q", raw)
 	}
-	return rune(value), nil
+	return validateParsedRune(raw, value)
 }
 
 func parseLoadFlagSets(raw string) ([]loadFlagSpec, error) {

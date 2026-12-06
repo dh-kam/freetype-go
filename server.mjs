@@ -8,7 +8,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const WASM_ROOT = path.join(__dirname, 'wasm');
 const PORT = Number(process.env.PORT) || 3000;
-const HOST = '0.0.0.0';
+const HOST = process.env.HOST || '127.0.0.1';
+
+const SECURITY_HEADERS = Object.freeze({
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'",
+});
 
 /**
  * Returns the Cache-Control header value for a static request path.
@@ -20,7 +28,14 @@ const HOST = '0.0.0.0';
  * @returns {string}
  */
 export function getCacheControl(urlPath) {
-  const cleanPath = (urlPath || '/').split('?')[0];
+  const rawPath = (urlPath || '/').split('?')[0];
+  let decoded = rawPath;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    return 'no-cache';
+  }
+  const cleanPath = path.posix.normalize(decoded.startsWith('/') ? decoded : '/' + decoded);
   if (cleanPath.startsWith('/fonts/') || cleanPath.startsWith('/wasm/fonts/')) {
     return 'public, max-age=3600';
   }
@@ -44,69 +59,180 @@ export function matchesIfNoneMatch(headerValue, etag) {
   return false;
 }
 
+function streamToResponse(stream, res) {
+  if (typeof res.write === 'function' && typeof res.on === 'function') {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        if (typeof res.off === 'function') {
+          res.off('close', onResClose);
+          res.off('error', onResError);
+          res.off('finish', onResFinish);
+        }
+      };
+      const finish = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (err) {
+          stream.destroy();
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+      const onResClose = () => {
+        if (!res.writableEnded) {
+          stream.destroy();
+        }
+        finish();
+      };
+      const onResError = (err) => finish(err);
+      const onResFinish = () => finish();
+
+      stream.on('error', (err) => finish(err));
+      res.on('close', onResClose);
+      res.on('error', onResError);
+      res.on('finish', onResFinish);
+      stream.pipe(res);
+    });
+  }
+
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(chunk));
+    stream.on('error', (err) => {
+      stream.destroy();
+      reject(err);
+    });
+    stream.on('end', () => {
+      try {
+        res.end(Buffer.concat(chunks));
+        resolve();
+      } catch (err) {
+        reject(err);
+      }
+    });
+  });
+}
+
 export function createRequestHandler(rootDir = WASM_ROOT) {
   return async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
-      res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.writeHead(405, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'text/plain; charset=utf-8',
+      });
       res.end('Method Not Allowed');
       return;
     }
 
     const urlPath = (req.url || '/').split('?')[0];
     if (urlPath === '/api/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'application/json; charset=utf-8',
+      });
       res.end(JSON.stringify({ ok: true }));
       return;
     }
 
     const targetFile = resolveStaticAsset(rootDir, req.url || '/');
     if (!targetFile) {
-      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.writeHead(403, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'text/plain; charset=utf-8',
+      });
       res.end('Forbidden');
       return;
     }
 
+    let fh = null;
     try {
-      const stat = await fs.stat(targetFile);
+      const rootReal = await fs.realpath(rootDir);
+      const targetReal = await fs.realpath(targetFile);
+      const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+      if (targetReal !== rootReal && !targetReal.startsWith(rootPrefix)) {
+        res.writeHead(403, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'text/plain; charset=utf-8',
+        });
+        res.end('Forbidden');
+        return;
+      }
+
+      const canonicalRel = '/' + path.relative(rootReal, targetReal).split(path.sep).join('/');
+      if (!resolveStaticAsset(rootReal, canonicalRel)) {
+        res.writeHead(403, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'text/plain; charset=utf-8',
+        });
+        res.end('Forbidden');
+        return;
+      }
+
+      fh = await fs.open(targetReal, 'r');
+      const stat = await fh.stat();
       if (!stat.isFile()) {
-        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        await fh.close();
+        fh = null;
+        res.writeHead(404, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'text/plain; charset=utf-8',
+        });
         res.end('Not Found');
         return;
       }
 
-      const contentType = getMimeType(targetFile);
-      const cacheControl = getCacheControl(urlPath);
+      const contentType = getMimeType(targetReal);
+      const cacheControl = getCacheControl(canonicalRel);
       const etag = computeETag(stat);
       const lastModified = stat.mtime.toUTCString();
 
       if (matchesIfNoneMatch(req.headers && req.headers['if-none-match'], etag)) {
+        await fh.close();
+        fh = null;
         res.writeHead(304, {
+          ...SECURITY_HEADERS,
           'Cache-Control': cacheControl,
           ETag: etag,
           'Last-Modified': lastModified,
-          'X-Content-Type-Options': 'nosniff',
         });
         res.end();
         return;
       }
 
       res.writeHead(200, {
+        ...SECURITY_HEADERS,
         'Content-Type': contentType,
         'Content-Length': stat.size,
         'Cache-Control': cacheControl,
         ETag: etag,
         'Last-Modified': lastModified,
-        'X-Content-Type-Options': 'nosniff',
       });
       if (req.method === 'HEAD') {
+        await fh.close();
+        fh = null;
         res.end();
         return;
       }
-      const data = await fs.readFile(targetFile);
-      res.end(data);
+
+      const stream = fh.createReadStream({ autoClose: true });
+      fh = null;
+      await streamToResponse(stream, res);
     } catch {
-      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('Not Found');
+      if (fh) {
+        await fh.close().catch(() => {});
+      }
+      if (!res.headersSent) {
+        res.writeHead(404, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'text/plain; charset=utf-8',
+        });
+        res.end('Not Found');
+      } else if (typeof res.destroy === 'function') {
+        res.destroy();
+      }
     }
   };
 }
@@ -114,6 +240,9 @@ export function createRequestHandler(rootDir = WASM_ROOT) {
 const isMainModule = process.argv[1] && path.resolve(process.argv[1]) === __filename;
 if (isMainModule) {
   const server = http.createServer(createRequestHandler(WASM_ROOT));
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 30_000;
+  server.keepAliveTimeout = 5_000;
   server.listen(PORT, HOST, () => {
     console.log(`FreeType-Go WASM server listening on http://${HOST}:${PORT}`);
   });

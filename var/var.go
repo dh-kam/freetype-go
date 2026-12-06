@@ -68,15 +68,27 @@ type AvarTable struct {
 }
 
 func ParseAvar(s api.Stream) (*AvarTable, error) {
-	if s.Size() < 8 {
+	if s == nil || s.Size() < 8 {
 		return nil, errors.New("avar table too short")
 	}
-	major, _ := readUint16(s, 0)
-	minor, _ := readUint16(s, 2)
+	major, err := readUint16(s, 0)
+	if err != nil {
+		return nil, err
+	}
+	minor, err := readUint16(s, 2)
+	if err != nil {
+		return nil, err
+	}
 	if major != 1 || minor != 0 {
 		return nil, fmt.Errorf("unsupported avar version: %d.%d", major, minor)
 	}
-	axisCount, _ := readUint16(s, 6)
+	axisCount, err := readUint16(s, 6)
+	if err != nil {
+		return nil, err
+	}
+	if !hasRange(s, 8, int64(axisCount)*2) {
+		return nil, errors.New("avar segment map truncated")
+	}
 	avar := &AvarTable{
 		MajorVersion:    major,
 		MinorVersion:    minor,
@@ -85,18 +97,27 @@ func ParseAvar(s api.Stream) (*AvarTable, error) {
 
 	offset := int64(8)
 	for axis := 0; axis < int(axisCount); axis++ {
-		if offset+2 > s.Size() {
+		if !hasRange(s, offset, 2) {
 			return nil, errors.New("avar segment map truncated")
 		}
-		positionMapCount, _ := readUint16(s, offset)
+		positionMapCount, err := readUint16(s, offset)
+		if err != nil {
+			return nil, err
+		}
 		offset += 2
-		if offset+int64(positionMapCount)*4 > s.Size() {
+		if !hasRange(s, offset, int64(positionMapCount)*4) {
 			return nil, errors.New("avar axis value map truncated")
 		}
 		segmentMap := make([]AxisValueMap, positionMapCount)
 		for i := 0; i < int(positionMapCount); i++ {
-			from, _ := readInt16(s, offset)
-			to, _ := readInt16(s, offset+2)
+			from, err := readInt16(s, offset)
+			if err != nil {
+				return nil, err
+			}
+			to, err := readInt16(s, offset+2)
+			if err != nil {
+				return nil, err
+			}
 			segmentMap[i] = AxisValueMap{
 				FromCoord: f2Dot14ToFloat(from),
 				ToCoord:   f2Dot14ToFloat(to),
@@ -178,9 +199,13 @@ type VariationEngine struct {
 }
 
 func NewVariationEngine(fvar *FvarTable, gvar *GvarTable, hvar *HVARTable, vvar *VVARTable) *VariationEngine {
+	var axes []AxisRecord
+	if fvar != nil {
+		axes = fvar.Axes
+	}
 	ve := &VariationEngine{
-		Axes:   fvar.Axes,
-		Coords: make([]float32, len(fvar.Axes)),
+		Axes:   axes,
+		Coords: make([]float32, len(axes)),
 		Gvar:   gvar,
 		Hvar:   hvar,
 		Vvar:   vvar,
@@ -237,16 +262,20 @@ func (ve *VariationEngine) NormalizeDesignCoordinates(coords []Fixed) []float32 
 }
 
 func (ve *VariationEngine) normalize(val Fixed, axis AxisRecord) float32 {
-	if val < axis.DefaultValue {
-		if axis.DefaultValue == axis.MinValue {
+	v := int64(val)
+	def := int64(axis.DefaultValue)
+	if v < def {
+		minVal := int64(axis.MinValue)
+		if def == minVal {
 			return 0
 		}
-		return -float32(axis.DefaultValue-val) / float32(axis.DefaultValue-axis.MinValue)
-	} else if val > axis.DefaultValue {
-		if axis.DefaultValue == axis.MaxValue {
+		return float32(-float64(def-v) / float64(def-minVal))
+	} else if v > def {
+		maxVal := int64(axis.MaxValue)
+		if def == maxVal {
 			return 0
 		}
-		return float32(val-axis.DefaultValue) / float32(axis.MaxValue-axis.DefaultValue)
+		return float32(float64(v-def) / float64(maxVal-def))
 	}
 	return 0
 }
@@ -394,7 +423,7 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 	currDataOffset := sharedDataOffset
 	var sharedPointIndices []int
 	if tupleVariationCount&0x8000 != 0 {
-		unpackedPoints, next, err := ve.unpackPointIndices(s, currDataOffset, numPoints)
+		unpackedPoints, next, err := unpackVariationPointIndicesLimit(s, currDataOffset, glyphEnd)
 		if err != nil {
 			return nil, err
 		}
@@ -485,7 +514,7 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 
 		tupleDataOffset := currDataOffset
 		tupleEnd := tupleDataOffset + int64(variationDataSize)
-		tupleDeltasX, tupleDeltasY, touched, nextDataOffset, err := ve.unpackDeltas(s, tupleDataOffset, numPoints, tupleIndex, sharedPointIndices)
+		tupleDeltasX, tupleDeltasY, touched, nextDataOffset, err := ve.unpackDeltas(s, tupleDataOffset, tupleEnd, numPoints, tupleIndex, sharedPointIndices)
 		if err != nil {
 			return nil, err
 		}
@@ -512,7 +541,7 @@ func (ve *VariationEngine) calculateScalar(peak, start, end []float32) float32 {
 	return calculateTupleScalar(peak, start, end, ve.Coords)
 }
 
-func (ve *VariationEngine) unpackDeltas(s api.Stream, offset int64, numPoints int, tupleIndex uint16, sharedPointIndices []int) ([]float32, []float32, []bool, int64, error) {
+func (ve *VariationEngine) unpackDeltas(s api.Stream, offset, limit int64, numPoints int, tupleIndex uint16, sharedPointIndices []int) ([]float32, []float32, []bool, int64, error) {
 	dx := make([]float32, numPoints)
 	dy := make([]float32, numPoints)
 	touched := make([]bool, numPoints)
@@ -521,7 +550,7 @@ func (ve *VariationEngine) unpackDeltas(s api.Stream, offset int64, numPoints in
 	pointIndices := sharedPointIndices
 
 	if tupleIndex&0x2000 != 0 { // PRIVATE_POINT_NUMBERS
-		count, next, err := ve.unpackPointIndices(s, curr, numPoints)
+		count, next, err := unpackVariationPointIndicesLimit(s, curr, limit)
 		if err != nil {
 			return nil, nil, nil, 0, err
 		}
@@ -530,14 +559,14 @@ func (ve *VariationEngine) unpackDeltas(s api.Stream, offset int64, numPoints in
 	}
 
 	// Unpack X deltas
-	dxValues, next, err := ve.unpackDeltaValues(s, curr, len(pointIndices), numPoints)
+	dxValues, next, err := unpackVariationDeltaValuesLimit(s, curr, limit, len(pointIndices), numPoints)
 	if err != nil {
 		return nil, nil, nil, 0, err
 	}
 	curr = next
 
 	// Unpack Y deltas
-	dyValues, next, err := ve.unpackDeltaValues(s, curr, len(pointIndices), numPoints)
+	dyValues, next, err := unpackVariationDeltaValuesLimit(s, curr, limit, len(pointIndices), numPoints)
 	if err != nil {
 		return nil, nil, nil, 0, err
 	}
@@ -658,19 +687,40 @@ func (ve *VariationEngine) unpackDeltaValues(s api.Stream, offset int64, count i
 }
 
 func ParseFvar(s api.Stream) (*FvarTable, error) {
-	if s.Size() < 16 {
+	if s == nil || s.Size() < 16 {
 		return nil, errors.New("fvar table too short")
 	}
-	major, _ := readUint16(s, 0)
-	minor, _ := readUint16(s, 2)
+	major, err := readUint16(s, 0)
+	if err != nil {
+		return nil, err
+	}
+	minor, err := readUint16(s, 2)
+	if err != nil {
+		return nil, err
+	}
 	if major != 1 || minor != 0 {
 		return nil, fmt.Errorf("unsupported fvar version: %d.%d", major, minor)
 	}
-	axesOffset, _ := readUint16(s, 4)
-	axisCount, _ := readUint16(s, 8)
-	axisSize, _ := readUint16(s, 10)
-	instanceCount, _ := readUint16(s, 12)
-	instanceSize, _ := readUint16(s, 14)
+	axesOffset, err := readUint16(s, 4)
+	if err != nil {
+		return nil, err
+	}
+	axisCount, err := readUint16(s, 8)
+	if err != nil {
+		return nil, err
+	}
+	axisSize, err := readUint16(s, 10)
+	if err != nil {
+		return nil, err
+	}
+	instanceCount, err := readUint16(s, 12)
+	if err != nil {
+		return nil, err
+	}
+	instanceSize, err := readUint16(s, 14)
+	if err != nil {
+		return nil, err
+	}
 	if axisSize < 20 {
 		return nil, errors.New("fvar axis record size too small")
 	}
@@ -694,12 +744,30 @@ func ParseFvar(s api.Stream) (*FvarTable, error) {
 	}
 	for i := 0; i < int(axisCount); i++ {
 		off := int64(axesOffset) + int64(i)*int64(axisSize)
-		fvar.Axes[i].Tag, _ = readUint32(s, off)
-		fvar.Axes[i].MinValue = Fixed(readInt32S(s, off+4))
-		fvar.Axes[i].DefaultValue = Fixed(readInt32S(s, off+8))
-		fvar.Axes[i].MaxValue = Fixed(readInt32S(s, off+12))
-		fvar.Axes[i].Flags, _ = readUint16(s, off+16)
-		fvar.Axes[i].AxisNameID, _ = readUint16(s, off+18)
+		if fvar.Axes[i].Tag, err = readUint32(s, off); err != nil {
+			return nil, err
+		}
+		minV, err := readInt32(s, off+4)
+		if err != nil {
+			return nil, err
+		}
+		defV, err := readInt32(s, off+8)
+		if err != nil {
+			return nil, err
+		}
+		maxV, err := readInt32(s, off+12)
+		if err != nil {
+			return nil, err
+		}
+		fvar.Axes[i].MinValue = Fixed(minV)
+		fvar.Axes[i].DefaultValue = Fixed(defV)
+		fvar.Axes[i].MaxValue = Fixed(maxV)
+		if fvar.Axes[i].Flags, err = readUint16(s, off+16); err != nil {
+			return nil, err
+		}
+		if fvar.Axes[i].AxisNameID, err = readUint16(s, off+18); err != nil {
+			return nil, err
+		}
 		if fvar.Axes[i].MinValue > fvar.Axes[i].DefaultValue || fvar.Axes[i].DefaultValue > fvar.Axes[i].MaxValue {
 			return nil, fmt.Errorf("fvar axis %d has invalid min/default/max values", i)
 		}
@@ -707,22 +775,32 @@ func ParseFvar(s api.Stream) (*FvarTable, error) {
 	for i := 0; i < int(instanceCount); i++ {
 		off := instancesOffset + int64(i)*instanceSize64
 		instance := &fvar.Instances[i]
-		instance.SubfamilyNameID, _ = readUint16(s, off)
-		instance.Flags, _ = readUint16(s, off+2)
+		if instance.SubfamilyNameID, err = readUint16(s, off); err != nil {
+			return nil, err
+		}
+		if instance.Flags, err = readUint16(s, off+2); err != nil {
+			return nil, err
+		}
 		instance.Coordinates = make([]Fixed, axisCount)
 		coordOff := off + 4
 		for j := 0; j < int(axisCount); j++ {
-			instance.Coordinates[j] = Fixed(readInt32S(s, coordOff+int64(j)*4))
+			v, err := readInt32(s, coordOff+int64(j)*4)
+			if err != nil {
+				return nil, err
+			}
+			instance.Coordinates[j] = Fixed(v)
 		}
 		if instanceSize64 >= baseInstanceSize+2 {
-			instance.PostScriptNameID, _ = readUint16(s, off+baseInstanceSize)
+			if instance.PostScriptNameID, err = readUint16(s, off+baseInstanceSize); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return fvar, nil
 }
 
 func ParseGvar(s api.Stream) (*GvarTable, error) {
-	if !hasRange(s, 0, 20) {
+	if s == nil || !hasRange(s, 0, 20) {
 		return nil, errors.New("gvar table too short")
 	}
 	major, err := readUint16(s, 0)
@@ -849,18 +927,30 @@ func ParseCvar(s api.Stream, axisCount int) (*CvarTable, error) {
 	if axisCount < 0 {
 		return nil, errors.New("cvar axis count cannot be negative")
 	}
-	if s.Size() < 8 {
+	if s == nil || s.Size() < 8 {
 		return nil, errors.New("cvar table too short")
 	}
-	major, _ := readUint16(s, 0)
-	minor, _ := readUint16(s, 2)
+	major, err := readUint16(s, 0)
+	if err != nil {
+		return nil, err
+	}
+	minor, err := readUint16(s, 2)
+	if err != nil {
+		return nil, err
+	}
 	if major != 1 || minor != 0 {
 		return nil, fmt.Errorf("unsupported cvar version: %d.%d", major, minor)
 	}
-	tupleVariationCount, _ := readUint16(s, 4)
-	dataOffset, _ := readUint16(s, 6)
+	tupleVariationCount, err := readUint16(s, 4)
+	if err != nil {
+		return nil, err
+	}
+	dataOffset, err := readUint16(s, 6)
+	if err != nil {
+		return nil, err
+	}
 	count := int(tupleVariationCount & tupleCountMask)
-	if int64(dataOffset) > s.Size() {
+	if int64(dataOffset) < 8 || int64(dataOffset) > s.Size() {
 		return nil, errors.New("cvar data offset out of range")
 	}
 
@@ -874,11 +964,17 @@ func ParseCvar(s api.Stream, axisCount int) (*CvarTable, error) {
 
 	headerOffset := int64(8)
 	for i := 0; i < count; i++ {
-		if headerOffset+4 > s.Size() {
+		if headerOffset+4 > int64(dataOffset) {
 			return nil, errors.New("cvar tuple variation header truncated")
 		}
-		variationDataSize, _ := readUint16(s, headerOffset)
-		tupleIndex, _ := readUint16(s, headerOffset+2)
+		variationDataSize, err := readUint16(s, headerOffset)
+		if err != nil {
+			return nil, err
+		}
+		tupleIndex, err := readUint16(s, headerOffset+2)
+		if err != nil {
+			return nil, err
+		}
 		headerOffset += 4
 		if tupleIndex&tupleEmbeddedPeak == 0 {
 			return nil, fmt.Errorf("cvar tuple %d missing embedded peak tuple", i)
@@ -888,6 +984,9 @@ func ParseCvar(s api.Stream, axisCount int) (*CvarTable, error) {
 			return nil, err
 		}
 		headerOffset = next
+		if headerOffset > int64(dataOffset) {
+			return nil, errors.New("cvar tuple variation header exceeds dataOffset")
+		}
 
 		var start, end []float32
 		if tupleIndex&tupleIntermediateRegion != 0 {
@@ -901,6 +1000,9 @@ func ParseCvar(s api.Stream, axisCount int) (*CvarTable, error) {
 				return nil, err
 			}
 			headerOffset = next
+			if headerOffset > int64(dataOffset) {
+				return nil, errors.New("cvar tuple variation header exceeds dataOffset")
+			}
 		}
 
 		t.Tuples[i] = CvarTupleVariation{
@@ -914,7 +1016,7 @@ func ParseCvar(s api.Stream, axisCount int) (*CvarTable, error) {
 
 	currDataOffset := int64(dataOffset)
 	if tupleVariationCount&tupleSharedPointNumbers != 0 {
-		sharedIndices, next, err := unpackVariationPointIndices(s, currDataOffset)
+		sharedIndices, next, err := unpackVariationPointIndicesLimit(s, currDataOffset, s.Size())
 		if err != nil {
 			return nil, err
 		}
@@ -939,6 +1041,9 @@ func (t *CvarTable) GetCVTDeltas(cvtCount int, coords []float32) ([]float32, err
 	if t == nil {
 		return deltas, nil
 	}
+	if t.Stream == nil {
+		return nil, errors.New("cvar stream is nil")
+	}
 
 	for i := range t.Tuples {
 		tuple := &t.Tuples[i]
@@ -947,12 +1052,20 @@ func (t *CvarTable) GetCVTDeltas(cvtCount int, coords []float32) ([]float32, err
 			continue
 		}
 
-		pointIndices := t.SharedCVTIndices
 		curr := tuple.dataOffset
+		tupleEnd := tuple.dataOffset + int64(tuple.VariationDataSize)
+		if curr < 0 || tupleEnd < curr || tupleEnd > t.Stream.Size() {
+			return nil, errors.New("cvar tuple variation data out of bounds")
+		}
+
+		pointIndices := t.SharedCVTIndices
 		if tuple.TupleIndex&tuplePrivatePoints != 0 {
-			privateIndices, next, err := unpackVariationPointIndices(t.Stream, curr)
+			privateIndices, next, err := unpackVariationPointIndicesLimit(t.Stream, curr, tupleEnd)
 			if err != nil {
 				return nil, err
+			}
+			if next > tupleEnd {
+				return nil, errors.New("cvar private point numbers exceed variationDataSize")
 			}
 			pointIndices = privateIndices
 			curr = next
@@ -962,9 +1075,12 @@ func (t *CvarTable) GetCVTDeltas(cvtCount int, coords []float32) ([]float32, err
 		if pointIndices == nil {
 			deltaCount = cvtCount
 		}
-		values, _, err := unpackVariationDeltaValues(t.Stream, curr, deltaCount, cvtCount)
+		values, next, err := unpackVariationDeltaValuesLimit(t.Stream, curr, tupleEnd, deltaCount, cvtCount)
 		if err != nil {
 			return nil, err
+		}
+		if next > tupleEnd {
+			return nil, errors.New("cvar unpacked tuple deltas exceed variationDataSize")
 		}
 		if pointIndices == nil {
 			for i := 0; i < cvtCount; i++ {
@@ -1029,19 +1145,20 @@ func (ivs *ItemVariationStore) GetDelta(outerIndex, innerIndex int, coords []flo
 		return 0
 	}
 	data := &ivs.Data[outerIndex]
-	if innerIndex >= int(data.ItemCount) {
+	if innerIndex >= int(data.ItemCount) || innerIndex >= len(data.Deltas) {
 		return 0
 	}
 
 	var totalDelta float32
+	row := data.Deltas[innerIndex]
 	for i, regionIndex := range data.RegionIndices {
-		if int(regionIndex) >= len(ivs.RegionList.Regions) {
+		if int(regionIndex) >= len(ivs.RegionList.Regions) || i >= len(row) {
 			continue
 		}
 		region := ivs.RegionList.Regions[regionIndex]
 		scalar := calculateScalar(region, coords)
 		if scalar != 0 {
-			totalDelta += float32(data.Deltas[innerIndex][i]) * scalar
+			totalDelta += float32(row[i]) * scalar
 		}
 	}
 	return totalDelta
@@ -1071,24 +1188,38 @@ func calculateScalar(region []VariationRegion, coords []float32) float32 {
 	return scalar
 }
 
-const maxIVSTotalDeltaEntries = 4 << 20 // 4,194,304 entries (~16 MiB)
+const (
+	maxIVSTotalDeltaEntries         = 4 << 20 // 4,194,304 entries (~16 MiB)
+	maxDeltaSetIndexMapCount uint32 = 1 << 20
+)
 
 func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, error) {
-	if !hasRange(s, offset, 8) {
+	if s == nil || !hasRange(s, offset, 8) {
 		return nil, errors.New("ItemVariationStore header truncated")
 	}
-	format, _ := readUint16(s, offset)
+	format, err := readUint16(s, offset)
+	if err != nil {
+		return nil, err
+	}
 	if format != 1 {
 		return nil, fmt.Errorf("unsupported ItemVariationStore format: %d", format)
 	}
-	regionListOffset, _ := readUint32(s, offset+2)
-	dataCount, _ := readUint16(s, offset+6)
+	regionListOffset, err := readUint32(s, offset+2)
+	if err != nil {
+		return nil, err
+	}
+	dataCount, err := readUint16(s, offset+6)
+	if err != nil {
+		return nil, err
+	}
 	if !hasRange(s, offset+8, int64(dataCount)*4) {
 		return nil, errors.New("ItemVariationStore data offsets truncated")
 	}
 	dataOffsets := make([]uint32, dataCount)
 	for i := 0; i < int(dataCount); i++ {
-		dataOffsets[i], _ = readUint32(s, offset+8+int64(i*4))
+		if dataOffsets[i], err = readUint32(s, offset+8+int64(i*4)); err != nil {
+			return nil, err
+		}
 	}
 
 	ivs := &ItemVariationStore{
@@ -1100,12 +1231,19 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 	if regionListOffset == 0 || !hasRange(s, rlOff, 4) {
 		return nil, errors.New("ItemVariationStore region list offset out of range")
 	}
-	axisCount, _ := readUint16(s, rlOff)
-	regionCount, _ := readUint16(s, rlOff+2)
+	axisCount, err := readUint16(s, rlOff)
+	if err != nil {
+		return nil, err
+	}
+	regionCount, err := readUint16(s, rlOff+2)
+	if err != nil {
+		return nil, err
+	}
 	if regionCount&0x8000 != 0 {
 		return nil, errors.New("ItemVariationStore region count reserved bit set")
 	}
-	if int64(regionCount)*int64(axisCount) > maxIVSTotalDeltaEntries {
+	regionEntries := int64(regionCount) + int64(regionCount)*int64(axisCount)
+	if regionEntries > maxIVSTotalDeltaEntries {
 		return nil, errors.New("ItemVariationStore region list exceeds maximum entry limit")
 	}
 	regionListSize := int64(4) + int64(regionCount)*int64(axisCount)*6
@@ -1113,28 +1251,39 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 		return nil, errors.New("ItemVariationStore region list truncated")
 	}
 	ivs.RegionList.AxisCount = int(axisCount)
-	ivs.RegionList.Regions = make([][]VariationRegion, regionCount)
-	for i := 0; i < int(regionCount); i++ {
-		ivs.RegionList.Regions[i] = make([]VariationRegion, axisCount)
-		for j := 0; j < int(axisCount); j++ {
-			off := rlOff + 4 + int64(i)*int64(axisCount)*6 + int64(j)*6
-			v1, _ := readInt16(s, off)
-			v2, _ := readInt16(s, off+2)
-			v3, _ := readInt16(s, off+4)
-			ivs.RegionList.Regions[i][j] = VariationRegion{
-				StartCoord: float32(v1) / 16384.0,
-				PeakCoord:  float32(v2) / 16384.0,
-				EndCoord:   float32(v3) / 16384.0,
-			}
-			if err := validateVariationRegion(ivs.RegionList.Regions[i][j]); err != nil {
-				return nil, fmt.Errorf("ItemVariationStore region %d axis %d: %w", i, j, err)
+	if regionCount > 0 && axisCount > 0 {
+		ivs.RegionList.Regions = make([][]VariationRegion, regionCount)
+		for i := 0; i < int(regionCount); i++ {
+			ivs.RegionList.Regions[i] = make([]VariationRegion, axisCount)
+			for j := 0; j < int(axisCount); j++ {
+				off := rlOff + 4 + int64(i)*int64(axisCount)*6 + int64(j)*6
+				v1, err := readInt16(s, off)
+				if err != nil {
+					return nil, err
+				}
+				v2, err := readInt16(s, off+2)
+				if err != nil {
+					return nil, err
+				}
+				v3, err := readInt16(s, off+4)
+				if err != nil {
+					return nil, err
+				}
+				ivs.RegionList.Regions[i][j] = VariationRegion{
+					StartCoord: float32(v1) / 16384.0,
+					PeakCoord:  float32(v2) / 16384.0,
+					EndCoord:   float32(v3) / 16384.0,
+				}
+				if err := validateVariationRegion(ivs.RegionList.Regions[i][j]); err != nil {
+					return nil, fmt.Errorf("ItemVariationStore region %d axis %d: %w", i, j, err)
+				}
 			}
 		}
 	}
 
 	// Parse Variation Data with offset memoization and cumulative entry cap.
 	parsedData := make(map[uint32]VariationData)
-	var totalDeltaEntries int64
+	totalDeltaEntries := regionEntries
 	for i := 0; i < int(dataCount); i++ {
 		relOff := dataOffsets[i]
 		if relOff == 0 {
@@ -1148,9 +1297,18 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 		if !hasRange(s, dOff, 6) {
 			return nil, errors.New("ItemVariationData header truncated")
 		}
-		itemCount, _ := readUint16(s, dOff)
-		wordDeltaCountField, _ := readUint16(s, dOff+2)
-		regionIndexCount, _ := readUint16(s, dOff+4)
+		itemCount, err := readUint16(s, dOff)
+		if err != nil {
+			return nil, err
+		}
+		wordDeltaCountField, err := readUint16(s, dOff+2)
+		if err != nil {
+			return nil, err
+		}
+		regionIndexCount, err := readUint16(s, dOff+4)
+		if err != nil {
+			return nil, err
+		}
 		longWords := wordDeltaCountField&0x8000 != 0
 		wordDeltaCount := wordDeltaCountField & 0x7FFF
 		if wordDeltaCount > regionIndexCount {
@@ -1164,8 +1322,8 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 		if !hasRange(s, dOff+6+regionIndicesSize, int64(itemCount)*rowSize) {
 			return nil, errors.New("ItemVariationData delta sets truncated")
 		}
-		entries := int64(itemCount) + int64(itemCount)*int64(regionIndexCount)
-		if entries < 0 || totalDeltaEntries+entries > maxIVSTotalDeltaEntries {
+		entries := 1 + int64(regionIndexCount) + int64(itemCount) + int64(itemCount)*int64(regionIndexCount)
+		if entries < 0 || entries > maxIVSTotalDeltaEntries-totalDeltaEntries {
 			return nil, errors.New("ItemVariationStore exceeds maximum delta entry limit")
 		}
 		totalDeltaEntries += entries
@@ -1174,37 +1332,58 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 		data.ItemCount = itemCount
 		data.ShortDeltaCount = wordDeltaCount
 		data.LongWords = longWords
-		data.RegionIndices = make([]uint16, regionIndexCount)
-		for j := 0; j < int(regionIndexCount); j++ {
-			data.RegionIndices[j], _ = readUint16(s, dOff+6+int64(j*2))
-			if data.RegionIndices[j] >= regionCount {
-				return nil, errors.New("ItemVariationData region index out of range")
+		if regionIndexCount > 0 {
+			data.RegionIndices = make([]uint16, regionIndexCount)
+			for j := 0; j < int(regionIndexCount); j++ {
+				idx, err := readUint16(s, dOff+6+int64(j*2))
+				if err != nil {
+					return nil, err
+				}
+				if idx >= regionCount {
+					return nil, errors.New("ItemVariationData region index out of range")
+				}
+				data.RegionIndices[j] = idx
 			}
 		}
 
-		deltasOff := dOff + 6 + int64(regionIndexCount*2)
-		data.Deltas = make([][]int32, itemCount)
-		for j := 0; j < int(itemCount); j++ {
-			data.Deltas[j] = make([]int32, regionIndexCount)
-			for k := 0; k < int(regionIndexCount); k++ {
-				if longWords {
-					if k < int(wordDeltaCount) {
-						data.Deltas[j][k] = readInt32S(s, deltasOff)
-						deltasOff += 4
+		if itemCount > 0 && regionIndexCount > 0 {
+			deltasOff := dOff + 6 + int64(regionIndexCount*2)
+			data.Deltas = make([][]int32, itemCount)
+			for j := 0; j < int(itemCount); j++ {
+				data.Deltas[j] = make([]int32, regionIndexCount)
+				for k := 0; k < int(regionIndexCount); k++ {
+					if longWords {
+						if k < int(wordDeltaCount) {
+							v, err := readInt32(s, deltasOff)
+							if err != nil {
+								return nil, err
+							}
+							data.Deltas[j][k] = v
+							deltasOff += 4
+						} else {
+							v, err := readInt16(s, deltasOff)
+							if err != nil {
+								return nil, err
+							}
+							data.Deltas[j][k] = int32(v)
+							deltasOff += 2
+						}
 					} else {
-						v, _ := readInt16(s, deltasOff)
-						data.Deltas[j][k] = int32(v)
-						deltasOff += 2
-					}
-				} else {
-					if k < int(wordDeltaCount) {
-						v, _ := readInt16(s, deltasOff)
-						data.Deltas[j][k] = int32(v)
-						deltasOff += 2
-					} else {
-						v, _ := readByte(s, deltasOff)
-						data.Deltas[j][k] = int32(int8(v))
-						deltasOff++
+						if k < int(wordDeltaCount) {
+							v, err := readInt16(s, deltasOff)
+							if err != nil {
+								return nil, err
+							}
+							data.Deltas[j][k] = int32(v)
+							deltasOff += 2
+						} else {
+							v, err := readByte(s, deltasOff)
+							if err != nil {
+								return nil, err
+							}
+							data.Deltas[j][k] = int32(int8(v))
+							deltasOff++
+						}
 					}
 				}
 			}
@@ -1220,11 +1399,17 @@ type DeltaSetIndexMap struct {
 }
 
 func ParseDeltaSetIndexMap(s api.Stream, offset int64) (*DeltaSetIndexMap, error) {
-	if !hasRange(s, offset, 2) {
+	if s == nil || !hasRange(s, offset, 2) {
 		return nil, errors.New("DeltaSetIndexMap header truncated")
 	}
-	format, _ := readByte(s, offset)
-	entryFormatByte, _ := readByte(s, offset+1)
+	format, err := readByte(s, offset)
+	if err != nil {
+		return nil, err
+	}
+	entryFormatByte, err := readByte(s, offset+1)
+	if err != nil {
+		return nil, err
+	}
 	entryFormat := uint16(entryFormatByte)
 	var mapCount uint32
 	var dataOff int64
@@ -1233,14 +1418,20 @@ func ParseDeltaSetIndexMap(s api.Stream, offset int64) (*DeltaSetIndexMap, error
 		if !hasRange(s, offset, 4) {
 			return nil, errors.New("DeltaSetIndexMap format 0 header truncated")
 		}
-		v, _ := readUint16(s, offset+2)
+		v, err := readUint16(s, offset+2)
+		if err != nil {
+			return nil, err
+		}
 		mapCount = uint32(v)
 		dataOff = offset + 4
 	case 1:
 		if !hasRange(s, offset, 6) {
 			return nil, errors.New("DeltaSetIndexMap format 1 header truncated")
 		}
-		mapCount, _ = readUint32(s, offset+2)
+		mapCount, err = readUint32(s, offset+2)
+		if err != nil {
+			return nil, err
+		}
 		dataOff = offset + 6
 	default:
 		return nil, fmt.Errorf("unsupported DeltaSetIndexMap format: %d", format)
@@ -1248,7 +1439,7 @@ func ParseDeltaSetIndexMap(s api.Stream, offset int64) (*DeltaSetIndexMap, error
 	if entryFormat&0x00C0 != 0 {
 		return nil, errors.New("DeltaSetIndexMap entry format reserved bits set")
 	}
-	if uint64(mapCount) > uint64(maxInt()) {
+	if mapCount > maxDeltaSetIndexMapCount || uint64(mapCount) > uint64(maxInt()) {
 		return nil, errors.New("DeltaSetIndexMap map count too large")
 	}
 
@@ -1264,24 +1455,45 @@ func ParseDeltaSetIndexMap(s api.Stream, offset int64) (*DeltaSetIndexMap, error
 	for i := 0; i < int(mapCount); i++ {
 		var entry uint32
 		if entrySize == 1 {
-			v, _ := readByte(s, dataOff)
+			v, err := readByte(s, dataOff)
+			if err != nil {
+				return nil, err
+			}
 			entry = uint32(v)
 		} else if entrySize == 2 {
-			v, _ := readUint16(s, dataOff)
+			v, err := readUint16(s, dataOff)
+			if err != nil {
+				return nil, err
+			}
 			entry = uint32(v)
 		} else if entrySize == 3 {
-			v1, _ := readByte(s, dataOff)
-			v2, _ := readByte(s, dataOff+1)
-			v3, _ := readByte(s, dataOff+2)
+			v1, err := readByte(s, dataOff)
+			if err != nil {
+				return nil, err
+			}
+			v2, err := readByte(s, dataOff+1)
+			if err != nil {
+				return nil, err
+			}
+			v3, err := readByte(s, dataOff+2)
+			if err != nil {
+				return nil, err
+			}
 			entry = uint32(v1)<<16 | uint32(v2)<<8 | uint32(v3)
 		} else if entrySize == 4 {
-			v, _ := readUint32(s, dataOff)
+			v, err := readUint32(s, dataOff)
+			if err != nil {
+				return nil, err
+			}
 			entry = v
 		}
 		dataOff += int64(entrySize)
 
 		outerIndex := entry >> innerIndexBitCnt
-		innerIndex := entry & ((1 << innerIndexBitCnt) - 1)
+		if outerIndex > 0xFFFF {
+			return nil, fmt.Errorf("DeltaSetIndexMap outer index %d out of range", outerIndex)
+		}
+		innerIndex := entry & ((uint32(1) << innerIndexBitCnt) - 1)
 		m.Indices[i] = (outerIndex << 16) | innerIndex
 	}
 	return m, nil
@@ -1321,18 +1533,36 @@ func (t *HVARTable) GetLSBDelta(glyphIndex int, coords []float32) float32 {
 }
 
 func ParseHVAR(s api.Stream) (*HVARTable, error) {
-	if s.Size() < 20 {
+	if s == nil || s.Size() < 20 {
 		return nil, errors.New("HVAR table too short")
 	}
-	major, _ := readUint16(s, 0)
-	minor, _ := readUint16(s, 2)
+	major, err := readUint16(s, 0)
+	if err != nil {
+		return nil, err
+	}
+	minor, err := readUint16(s, 2)
+	if err != nil {
+		return nil, err
+	}
 	if major != 1 || minor != 0 {
 		return nil, fmt.Errorf("unsupported HVAR version: %d.%d", major, minor)
 	}
-	ivsOff, _ := readUint32(s, 4)
-	advMapOff, _ := readUint32(s, 8)
-	lsbMapOff, _ := readUint32(s, 12)
-	rsbMapOff, _ := readUint32(s, 16)
+	ivsOff, err := readUint32(s, 4)
+	if err != nil {
+		return nil, err
+	}
+	advMapOff, err := readUint32(s, 8)
+	if err != nil {
+		return nil, err
+	}
+	lsbMapOff, err := readUint32(s, 12)
+	if err != nil {
+		return nil, err
+	}
+	rsbMapOff, err := readUint32(s, 16)
+	if err != nil {
+		return nil, err
+	}
 	if ivsOff == 0 || int64(ivsOff) >= s.Size() {
 		return nil, errors.New("HVAR item variation store offset out of range")
 	}
@@ -1341,28 +1571,33 @@ func ParseHVAR(s api.Stream) (*HVARTable, error) {
 		MajorVersion: major,
 		MinorVersion: minor,
 	}
-	var err error
 	t.ItemVariationStore, err = ParseItemVariationStore(s, int64(ivsOff))
 	if err != nil {
 		return nil, err
 	}
-	if advMapOff != 0 {
-		t.AdvanceWidthMapping, err = ParseDeltaSetIndexMap(s, int64(advMapOff))
+	parsedMaps := make(map[uint32]*DeltaSetIndexMap)
+	parseMap := func(off uint32) (*DeltaSetIndexMap, error) {
+		if off == 0 {
+			return nil, nil
+		}
+		if cached, ok := parsedMaps[off]; ok {
+			return cached, nil
+		}
+		m, err := ParseDeltaSetIndexMap(s, int64(off))
 		if err != nil {
 			return nil, err
 		}
+		parsedMaps[off] = m
+		return m, nil
 	}
-	if lsbMapOff != 0 {
-		t.LsbMapping, err = ParseDeltaSetIndexMap(s, int64(lsbMapOff))
-		if err != nil {
-			return nil, err
-		}
+	if t.AdvanceWidthMapping, err = parseMap(advMapOff); err != nil {
+		return nil, err
 	}
-	if rsbMapOff != 0 {
-		t.RsbMapping, err = ParseDeltaSetIndexMap(s, int64(rsbMapOff))
-		if err != nil {
-			return nil, err
-		}
+	if t.LsbMapping, err = parseMap(lsbMapOff); err != nil {
+		return nil, err
+	}
+	if t.RsbMapping, err = parseMap(rsbMapOff); err != nil {
+		return nil, err
 	}
 	return t, nil
 }
@@ -1424,19 +1659,40 @@ func (t *VVARTable) GetVOrgDelta(glyphIndex int, coords []float32) float32 {
 }
 
 func ParseVVAR(s api.Stream) (*VVARTable, error) {
-	if s.Size() < 24 {
+	if s == nil || s.Size() < 24 {
 		return nil, errors.New("VVAR table too short")
 	}
-	major, _ := readUint16(s, 0)
-	minor, _ := readUint16(s, 2)
+	major, err := readUint16(s, 0)
+	if err != nil {
+		return nil, err
+	}
+	minor, err := readUint16(s, 2)
+	if err != nil {
+		return nil, err
+	}
 	if major != 1 || minor != 0 {
 		return nil, fmt.Errorf("unsupported VVAR version: %d.%d", major, minor)
 	}
-	ivsOff, _ := readUint32(s, 4)
-	advMapOff, _ := readUint32(s, 8)
-	tsbMapOff, _ := readUint32(s, 12)
-	bsbMapOff, _ := readUint32(s, 16)
-	vorgMapOff, _ := readUint32(s, 20)
+	ivsOff, err := readUint32(s, 4)
+	if err != nil {
+		return nil, err
+	}
+	advMapOff, err := readUint32(s, 8)
+	if err != nil {
+		return nil, err
+	}
+	tsbMapOff, err := readUint32(s, 12)
+	if err != nil {
+		return nil, err
+	}
+	bsbMapOff, err := readUint32(s, 16)
+	if err != nil {
+		return nil, err
+	}
+	vorgMapOff, err := readUint32(s, 20)
+	if err != nil {
+		return nil, err
+	}
 	if ivsOff == 0 || int64(ivsOff) >= s.Size() {
 		return nil, errors.New("VVAR item variation store offset out of range")
 	}
@@ -1445,34 +1701,36 @@ func ParseVVAR(s api.Stream) (*VVARTable, error) {
 		MajorVersion: major,
 		MinorVersion: minor,
 	}
-	var err error
 	t.ItemVariationStore, err = ParseItemVariationStore(s, int64(ivsOff))
 	if err != nil {
 		return nil, err
 	}
-	if advMapOff != 0 {
-		t.AdvanceHeightMapping, err = ParseDeltaSetIndexMap(s, int64(advMapOff))
+	parsedMaps := make(map[uint32]*DeltaSetIndexMap)
+	parseMap := func(off uint32) (*DeltaSetIndexMap, error) {
+		if off == 0 {
+			return nil, nil
+		}
+		if cached, ok := parsedMaps[off]; ok {
+			return cached, nil
+		}
+		m, err := ParseDeltaSetIndexMap(s, int64(off))
 		if err != nil {
 			return nil, err
 		}
+		parsedMaps[off] = m
+		return m, nil
 	}
-	if tsbMapOff != 0 {
-		t.TsbMapping, err = ParseDeltaSetIndexMap(s, int64(tsbMapOff))
-		if err != nil {
-			return nil, err
-		}
+	if t.AdvanceHeightMapping, err = parseMap(advMapOff); err != nil {
+		return nil, err
 	}
-	if bsbMapOff != 0 {
-		t.BsbMapping, err = ParseDeltaSetIndexMap(s, int64(bsbMapOff))
-		if err != nil {
-			return nil, err
-		}
+	if t.TsbMapping, err = parseMap(tsbMapOff); err != nil {
+		return nil, err
 	}
-	if vorgMapOff != 0 {
-		t.VOrgMapping, err = ParseDeltaSetIndexMap(s, int64(vorgMapOff))
-		if err != nil {
-			return nil, err
-		}
+	if t.BsbMapping, err = parseMap(bsbMapOff); err != nil {
+		return nil, err
+	}
+	if t.VOrgMapping, err = parseMap(vorgMapOff); err != nil {
+		return nil, err
 	}
 	return t, nil
 }
@@ -1493,17 +1751,32 @@ type MVARTable struct {
 }
 
 func ParseMVAR(s api.Stream) (*MVARTable, error) {
-	if s.Size() < 12 {
+	if s == nil || s.Size() < 12 {
 		return nil, errors.New("MVAR table too short")
 	}
-	major, _ := readUint16(s, 0)
-	minor, _ := readUint16(s, 2)
+	major, err := readUint16(s, 0)
+	if err != nil {
+		return nil, err
+	}
+	minor, err := readUint16(s, 2)
+	if err != nil {
+		return nil, err
+	}
 	if major != 1 || minor != 0 {
 		return nil, fmt.Errorf("unsupported MVAR version: %d.%d", major, minor)
 	}
-	valueRecordSize, _ := readUint16(s, 6)
-	valueRecordCount, _ := readUint16(s, 8)
-	ivsOff, _ := readUint16(s, 10)
+	valueRecordSize, err := readUint16(s, 6)
+	if err != nil {
+		return nil, err
+	}
+	valueRecordCount, err := readUint16(s, 8)
+	if err != nil {
+		return nil, err
+	}
+	ivsOff, err := readUint16(s, 10)
+	if err != nil {
+		return nil, err
+	}
 	if valueRecordSize == 0 {
 		return nil, errors.New("MVAR value record size cannot be zero")
 	}
@@ -1525,9 +1798,15 @@ func ParseMVAR(s api.Stream) (*MVARTable, error) {
 	}
 	for i := 0; i < int(valueRecordCount); i++ {
 		off := int64(12) + int64(i)*int64(valueRecordSize)
-		t.ValueRecords[i].ValueTag, _ = readUint32(s, off)
-		t.ValueRecords[i].DeltaSetOuterIndex, _ = readUint16(s, off+4)
-		t.ValueRecords[i].DeltaSetInnerIndex, _ = readUint16(s, off+6)
+		if t.ValueRecords[i].ValueTag, err = readUint32(s, off); err != nil {
+			return nil, err
+		}
+		if t.ValueRecords[i].DeltaSetOuterIndex, err = readUint16(s, off+4); err != nil {
+			return nil, err
+		}
+		if t.ValueRecords[i].DeltaSetInnerIndex, err = readUint16(s, off+6); err != nil {
+			return nil, err
+		}
 		if i > 0 && t.ValueRecords[i].ValueTag <= t.ValueRecords[i-1].ValueTag {
 			return nil, errors.New("MVAR value records out of order")
 		}
@@ -1536,7 +1815,6 @@ func ParseMVAR(s api.Stream) (*MVARTable, error) {
 		if int64(ivsOff) >= s.Size() {
 			return nil, errors.New("MVAR item variation store offset out of range")
 		}
-		var err error
 		t.ItemVariationStore, err = ParseItemVariationStore(s, int64(ivsOff))
 		if err != nil {
 			return nil, err
@@ -1602,34 +1880,40 @@ func metricDeltaSetIndex(glyphIndex int, m *DeltaSetIndexMap, implicit bool) (in
 }
 
 func calculateTupleScalar(peak, start, end []float32, coords []float32) float32 {
-	if peak == nil {
-		return 1.0
+	if len(peak) == 0 {
+		return 0
 	}
 	var scalar float32 = 1.0
+	hasNonZeroPeak := false
 	for i := 0; i < len(peak); i++ {
-		if i >= len(coords) {
-			break
-		}
 		p := peak[i]
-		curr := coords[i]
+		if p == 0 {
+			continue
+		}
+		hasNonZeroPeak = true
+		var curr float32
+		if i < len(coords) {
+			curr = coords[i]
+		}
 		var s, e float32
 		if start != nil {
 			if i >= len(start) || i >= len(end) {
-				break
+				return 0
 			}
 			s = start[i]
 			e = end[i]
+			if s > p || p > e || (s < 0 && e > 0) {
+				return 0
+			}
 		} else if p > 0 {
 			s = 0
 			e = p
-		} else if p < 0 {
+		} else {
 			s = p
 			e = 0
-		} else {
-			continue
 		}
 
-		if p == 0 || curr == p {
+		if curr == p {
 			continue
 		}
 		if curr <= s || curr >= e {
@@ -1641,6 +1925,9 @@ func calculateTupleScalar(peak, start, end []float32, coords []float32) float32 
 			scalar *= (e - curr) / (e - p)
 		}
 	}
+	if !hasNonZeroPeak {
+		return 0
+	}
 	return scalar
 }
 
@@ -1648,12 +1935,15 @@ func readF2Dot14Tuple(s api.Stream, offset int64, axisCount int) ([]float32, int
 	if axisCount < 0 {
 		return nil, 0, errors.New("axis count cannot be negative")
 	}
-	if offset+int64(axisCount)*2 > s.Size() {
+	if !hasRange(s, offset, int64(axisCount)*2) {
 		return nil, 0, errors.New("F2DOT14 tuple truncated")
 	}
 	tuple := make([]float32, axisCount)
 	for i := 0; i < axisCount; i++ {
-		v, _ := readInt16(s, offset)
+		v, err := readInt16(s, offset)
+		if err != nil {
+			return nil, 0, err
+		}
 		tuple[i] = f2Dot14ToFloat(v)
 		offset += 2
 	}
@@ -1706,7 +1996,20 @@ func f2Dot14ToFloat(v int16) float32 {
 }
 
 func unpackVariationPointIndices(s api.Stream, offset int64) ([]int, int64, error) {
-	if offset >= s.Size() {
+	if s == nil {
+		return nil, offset, errors.New("nil stream")
+	}
+	return unpackVariationPointIndicesLimit(s, offset, s.Size())
+}
+
+func unpackVariationPointIndicesLimit(s api.Stream, offset, limit int64) ([]int, int64, error) {
+	if s == nil {
+		return nil, offset, errors.New("nil stream")
+	}
+	if limit > s.Size() {
+		limit = s.Size()
+	}
+	if offset < 0 || offset >= limit {
 		return nil, offset, errors.New("point number data truncated")
 	}
 	first, err := readByte(s, offset)
@@ -1721,7 +2024,7 @@ func unpackVariationPointIndices(s api.Stream, offset int64) ([]int, int64, erro
 	if first < 128 {
 		count = int(first)
 	} else {
-		if offset >= s.Size() {
+		if offset >= limit {
 			return nil, offset, errors.New("point number count truncated")
 		}
 		second, err := readByte(s, offset)
@@ -1730,12 +2033,18 @@ func unpackVariationPointIndices(s api.Stream, offset int64) ([]int, int64, erro
 		}
 		offset++
 		count = (int(first&0x7F) << 8) | int(second)
+		if count == 0 {
+			return nil, offset, nil // All points or all CVTs (2-byte 0x80 0x00 encoding).
+		}
+	}
+	if int64(count) > limit-offset {
+		return nil, offset, errors.New("point number data truncated")
 	}
 
 	indices := make([]int, count)
 	var lastIndex int
 	for i := 0; i < count; {
-		if offset >= s.Size() {
+		if offset >= limit {
 			return nil, offset, errors.New("point number run truncated")
 		}
 		control, err := readByte(s, offset)
@@ -1746,10 +2055,13 @@ func unpackVariationPointIndices(s api.Stream, offset int64) ([]int, int64, erro
 		n := int(control&0x7F) + 1
 		if control&0x80 != 0 {
 			for j := 0; j < n && i < count; j++ {
-				if offset+2 > s.Size() {
+				if offset+2 > limit {
 					return nil, offset, errors.New("point number word run truncated")
 				}
-				v, _ := readUint16(s, offset)
+				v, err := readUint16(s, offset)
+				if err != nil {
+					return nil, offset, err
+				}
 				offset += 2
 				lastIndex += int(v)
 				indices[i] = lastIndex
@@ -1757,7 +2069,7 @@ func unpackVariationPointIndices(s api.Stream, offset int64) ([]int, int64, erro
 			}
 		} else {
 			for j := 0; j < n && i < count; j++ {
-				if offset >= s.Size() {
+				if offset >= limit {
 					return nil, offset, errors.New("point number byte run truncated")
 				}
 				v, err := readByte(s, offset)
@@ -1775,15 +2087,31 @@ func unpackVariationPointIndices(s api.Stream, offset int64) ([]int, int64, erro
 }
 
 func unpackVariationDeltaValues(s api.Stream, offset int64, count int, numPoints int) ([]int16, int64, error) {
+	if s == nil {
+		return nil, offset, errors.New("nil stream")
+	}
+	return unpackVariationDeltaValuesLimit(s, offset, s.Size(), count, numPoints)
+}
+
+func unpackVariationDeltaValuesLimit(s api.Stream, offset, limit int64, count int, numPoints int) ([]int16, int64, error) {
+	if s == nil {
+		return nil, offset, errors.New("nil stream")
+	}
+	if limit > s.Size() {
+		limit = s.Size()
+	}
 	if count == 0 {
 		count = numPoints
 	}
 	if count < 0 {
 		return nil, offset, errors.New("delta count cannot be negative")
 	}
+	if offset < 0 || offset > limit {
+		return nil, offset, errors.New("delta run truncated")
+	}
 	values := make([]int16, count)
 	for i := 0; i < count; {
-		if offset >= s.Size() {
+		if offset >= limit {
 			return nil, offset, errors.New("delta run truncated")
 		}
 		control, err := readByte(s, offset)
@@ -1799,17 +2127,20 @@ func unpackVariationDeltaValues(s api.Stream, offset int64, count int, numPoints
 			}
 		} else if control&0x40 != 0 {
 			for j := 0; j < n && i < count; j++ {
-				if offset+2 > s.Size() {
+				if offset+2 > limit {
 					return nil, offset, errors.New("delta word run truncated")
 				}
-				v, _ := readInt16(s, offset)
+				v, err := readInt16(s, offset)
+				if err != nil {
+					return nil, offset, err
+				}
 				offset += 2
 				values[i] = v
 				i++
 			}
 		} else {
 			for j := 0; j < n && i < count; j++ {
-				if offset >= s.Size() {
+				if offset >= limit {
 					return nil, offset, errors.New("delta byte run truncated")
 				}
 				v, err := readByte(s, offset)
@@ -1833,7 +2164,14 @@ func roundVariationDelta64(f float64) int32 {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0
 	}
-	return int32(math.Round(f))
+	r := math.Round(f)
+	if r >= math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if r <= math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(r)
 }
 
 func readUint16(s api.Stream, off int64) (uint16, error) {
@@ -1871,9 +2209,9 @@ func readInt16(s api.Stream, off int64) (int16, error) {
 	return int16(v), err
 }
 
-func readInt32S(s api.Stream, off int64) int32 {
-	v, _ := readUint32(s, off)
-	return int32(v)
+func readInt32(s api.Stream, off int64) (int32, error) {
+	v, err := readUint32(s, off)
+	return int32(v), err
 }
 
 func readByte(s api.Stream, off int64) (byte, error) {

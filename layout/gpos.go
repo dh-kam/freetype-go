@@ -26,6 +26,7 @@ type gposSession struct {
 	attachParent  []int
 	cursiveParent []int
 	ligComp       []int
+	prevNonMark   []int
 	dir           Direction
 	opsLeft       int
 }
@@ -60,6 +61,25 @@ func (s *gposSession) consumeOp() bool {
 	return true
 }
 
+func (s *gposSession) ensurePrevNonMark(gdef *GDEF, glyphs []int) []int {
+	if s == nil || gdef == nil || gdef.GlyphClassDef == nil {
+		return nil
+	}
+	if len(s.prevNonMark) == len(glyphs) {
+		return s.prevNonMark
+	}
+	prev := make([]int, len(glyphs))
+	last := -1
+	for i, gid := range glyphs {
+		prev[i] = last
+		if gdef.glyphClass(gid) != gdefGlyphClassMark {
+			last = i
+		}
+	}
+	s.prevNonMark = prev
+	return prev
+}
+
 func finishCursiveAttachments(positions []GlyphPosition, cursiveParent []int) {
 	n := len(positions)
 	if n == 0 || len(cursiveParent) < n {
@@ -75,29 +95,34 @@ func finishCursiveAttachments(positions []GlyphPosition, cursiveParent []int) {
 	if !hasAny {
 		return
 	}
-	resolved := make([]bool, n)
-	visiting := make([]bool, n)
-	var resolve func(i int)
-	resolve = func(i int) {
-		if resolved[i] {
-			return
+	// state: 0 = unvisited, 1 = visiting, 2 = resolved
+	state := make([]uint8, n)
+	chain := make([]int, 0, 16)
+	for start := 0; start < n; start++ {
+		if state[start] == 2 {
+			continue
 		}
-		p := cursiveParent[i]
-		if p < 0 || p >= n || p == i {
-			resolved[i] = true
-			return
+		chain = chain[:0]
+		cur := start
+		for {
+			if state[cur] != 0 {
+				break
+			}
+			p := cursiveParent[cur]
+			if p < 0 || p >= n || p == cur {
+				state[cur] = 2
+				break
+			}
+			state[cur] = 1
+			chain = append(chain, cur)
+			cur = p
 		}
-		if visiting[i] {
-			return
+		for idx := len(chain) - 1; idx >= 0; idx-- {
+			node := chain[idx]
+			p := cursiveParent[node]
+			positions[node].YPlacement += positions[p].YPlacement
+			state[node] = 2
 		}
-		visiting[i] = true
-		resolve(p)
-		visiting[i] = false
-		positions[i].YPlacement += positions[p].YPlacement
-		resolved[i] = true
-	}
-	for i := 0; i < n; i++ {
-		resolve(i)
 	}
 }
 
@@ -116,43 +141,42 @@ func finishAttachments(positions []GlyphPosition, attachParent []int) {
 	if !hasAny {
 		return
 	}
-	resolved := make([]bool, n)
-	visiting := make([]bool, n)
-	for i := 0; i < n; i++ {
-		resolveAttachmentOffset(i, positions, attachParent, resolved, visiting)
+	prefixX := make([]int32, n+1)
+	prefixY := make([]int32, n+1)
+	for k := 0; k < n; k++ {
+		prefixX[k+1] = prefixX[k] + positions[k].XAdvance
+		prefixY[k+1] = prefixY[k] + positions[k].YAdvance
 	}
-}
-
-func resolveAttachmentOffset(i int, positions []GlyphPosition, parent []int, resolved, visiting []bool) {
-	if resolved[i] {
-		return
-	}
-	p := parent[i]
-	if p < 0 || p >= len(positions) || p == i {
-		resolved[i] = true
-		return
-	}
-	if visiting[i] {
-		return
-	}
-	visiting[i] = true
-	resolveAttachmentOffset(p, positions, parent, resolved, visiting)
-	visiting[i] = false
-
-	positions[i].XPlacement += positions[p].XPlacement
-	positions[i].YPlacement += positions[p].YPlacement
-	if p < i {
-		for k := p; k < i; k++ {
-			positions[i].XPlacement -= positions[k].XAdvance
-			positions[i].YPlacement -= positions[k].YAdvance
+	// state: 0 = unvisited, 1 = visiting, 2 = resolved
+	state := make([]uint8, n)
+	chain := make([]int, 0, 16)
+	for start := 0; start < n; start++ {
+		if state[start] == 2 {
+			continue
 		}
-	} else {
-		for k := i; k < p; k++ {
-			positions[i].XPlacement += positions[k].XAdvance
-			positions[i].YPlacement += positions[k].YAdvance
+		chain = chain[:0]
+		cur := start
+		for {
+			if state[cur] != 0 {
+				break
+			}
+			p := attachParent[cur]
+			if p < 0 || p >= n || p == cur {
+				state[cur] = 2
+				break
+			}
+			state[cur] = 1
+			chain = append(chain, cur)
+			cur = p
+		}
+		for idx := len(chain) - 1; idx >= 0; idx-- {
+			node := chain[idx]
+			p := attachParent[node]
+			positions[node].XPlacement += positions[p].XPlacement + (prefixX[p] - prefixX[node])
+			positions[node].YPlacement += positions[p].YPlacement + (prefixY[p] - prefixY[node])
+			state[node] = 2
 		}
 	}
-	resolved[i] = true
 }
 
 // GPOS represents the Glyph Positioning table.
@@ -269,7 +293,7 @@ func (g *GPOS) PositionDetailed(glyphs []int) []GlyphPosition {
 // (for example, initialized with base glyph advances from hmtx so mark attachments
 // subtract the cumulative advance between each mark and its base).
 func (g *GPOS) PositionDetailedInto(glyphs []int, positions []GlyphPosition) {
-	if g.LookupList == nil || len(glyphs) == 0 {
+	if g == nil || g.LookupList == nil || len(glyphs) == 0 {
 		return
 	}
 	if len(positions) < len(glyphs) {
@@ -314,7 +338,7 @@ func (g *GPOS) PositionDefaultDetailedForScript(glyphs []int, scriptTag uint32) 
 // PositionDefaultDetailedForScriptInto applies default-on horizontal GPOS features selected
 // for scriptTag into pre-populated positions (e.g. initialized with hmtx advances).
 func (g *GPOS) PositionDefaultDetailedForScriptInto(glyphs []int, scriptTag uint32, positions []GlyphPosition) {
-	if g.LookupList == nil || len(glyphs) == 0 {
+	if g == nil || g.LookupList == nil || len(glyphs) == 0 {
 		return
 	}
 	if g.FeatureList != nil && len(g.FeatureList.Features) > 0 {
@@ -335,6 +359,13 @@ func (g *GPOS) PositionDefaultDetailedForRunInto(glyphs []int, scriptTag uint32,
 // PositionDefaultDetailedForRunInto, accepting per-glyph ligature component
 // indices from GSUB.SubstituteRunDetailed for exact Mark-to-Ligature attachment.
 func (g *GPOS) PositionDefaultDetailedForRunWithLigCompsInto(glyphs []int, ligComps []int, scriptTag uint32, dir Direction, positions []GlyphPosition) {
+	g.PositionDefaultDetailedForRunWithLigCompsBudgetInto(glyphs, ligComps, scriptTag, dir, positions, nil)
+}
+
+// PositionDefaultDetailedForRunWithLigCompsBudgetInto is like
+// PositionDefaultDetailedForRunWithLigCompsInto with an optional shared op
+// budget across multiple runs.
+func (g *GPOS) PositionDefaultDetailedForRunWithLigCompsBudgetInto(glyphs []int, ligComps []int, scriptTag uint32, dir Direction, positions []GlyphPosition, opsBudget *int) {
 	if len(glyphs) == 0 {
 		return
 	}
@@ -367,6 +398,13 @@ func (g *GPOS) PositionDefaultDetailedForRunWithLigCompsInto(glyphs []int, ligCo
 
 	session := newGPOSSessionForDir(len(glyphs), dir)
 	session.ligComp = ligComps
+	if opsBudget != nil {
+		if *opsBudget <= 0 {
+			session.opsLeft = 0
+		} else if *opsBudget < session.opsLeft {
+			session.opsLeft = *opsBudget
+		}
+	}
 	for i, lookup := range g.LookupList.Lookups {
 		if activeLookups[i] {
 			if !session.consumeOp() {
@@ -374,6 +412,9 @@ func (g *GPOS) PositionDefaultDetailedForRunWithLigCompsInto(glyphs []int, ligCo
 			}
 			g.applyLookupSession(lookup, glyphs, positions, session)
 		}
+	}
+	if opsBudget != nil {
+		*opsBudget = session.opsLeft
 	}
 	finishCursiveAttachments(positions, session.cursiveParent)
 	if dir == DirRTL {
@@ -438,7 +479,7 @@ func (g *GPOS) PositionFeaturesDetailed(glyphs []int, featureIndices []int) []Gl
 // order directly into positions, resolving all mark attachment chains against cumulative
 // advances at the end of positioning.
 func (g *GPOS) PositionFeaturesDetailedInto(glyphs []int, featureIndices []int, positions []GlyphPosition) {
-	if g.LookupList == nil || g.FeatureList == nil || len(glyphs) == 0 {
+	if g == nil || g.LookupList == nil || g.FeatureList == nil || len(glyphs) == 0 {
 		return
 	}
 	if len(positions) < len(glyphs) {
@@ -628,6 +669,9 @@ func (g *GPOS) applyCursivePosAt(lookup *LookupTable, subtables []parsedCursiveP
 	isRTLLookup := lookup != nil && lookup.Flag&LookupFlagRightToLeft != 0
 
 	for si := range subtables {
+		if si > 0 && !session.consumeOp() {
+			return false
+		}
 		st := &subtables[si]
 		prevIndex := st.coverage.GetIndex(glyphs[prevGlyphIndex])
 		currIndex := st.coverage.GetIndex(glyphs[i])
@@ -655,12 +699,12 @@ func (g *GPOS) applyCursivePosAt(lookup *LookupTable, subtables []parsedCursiveP
 
 			if isRTLLookup {
 				// Last glyph anchored to baseline; earlier glyph chains to next glyph.
-				positions[prevGlyphIndex].YPlacement = int32(entryAnchor.Y - exitAnchor.Y)
+				positions[prevGlyphIndex].YPlacement = int32(entryAnchor.Y) - int32(exitAnchor.Y)
 				if session != nil && prevGlyphIndex < len(session.cursiveParent) {
 					session.cursiveParent[prevGlyphIndex] = i
 				}
 			} else {
-				positions[i].YPlacement = int32(exitAnchor.Y - entryAnchor.Y)
+				positions[i].YPlacement = int32(exitAnchor.Y) - int32(entryAnchor.Y)
 				if session != nil && i < len(session.cursiveParent) {
 					session.cursiveParent[i] = prevGlyphIndex
 				}
@@ -674,7 +718,7 @@ func (g *GPOS) applyCursivePosAt(lookup *LookupTable, subtables []parsedCursiveP
 			d := int32(entryAnchor.X) + positions[i].XPlacement
 			positions[i].XAdvance -= d
 			positions[i].XPlacement -= d
-			positions[prevGlyphIndex].YPlacement = int32(entryAnchor.Y - exitAnchor.Y)
+			positions[prevGlyphIndex].YPlacement = int32(entryAnchor.Y) - int32(exitAnchor.Y)
 			if session != nil && prevGlyphIndex < len(session.cursiveParent) {
 				session.cursiveParent[prevGlyphIndex] = i
 			}
@@ -682,8 +726,8 @@ func (g *GPOS) applyCursivePosAt(lookup *LookupTable, subtables []parsedCursiveP
 		}
 
 		// Standard LTR cursive placement (preserves legacy LTR CursivePos behavior).
-		positions[i].XPlacement += positions[prevGlyphIndex].XPlacement + int32(exitAnchor.X-entryAnchor.X)
-		positions[i].YPlacement += positions[prevGlyphIndex].YPlacement + int32(exitAnchor.Y-entryAnchor.Y)
+		positions[i].XPlacement += positions[prevGlyphIndex].XPlacement + (int32(exitAnchor.X) - int32(entryAnchor.X))
+		positions[i].YPlacement += positions[prevGlyphIndex].YPlacement + (int32(exitAnchor.Y) - int32(entryAnchor.Y))
 		return true
 	}
 	return false
@@ -981,8 +1025,24 @@ func (g *GPOS) applyMarkToBasePosSession(lookup *LookupTable, glyphs []int, posi
 	}
 }
 
-func (g *GPOS) findMarkBaseIndex(st *parsedMarkBaseSubtable, glyphs []int, markGlyphIndex int) (int, int) {
+func (g *GPOS) findMarkBaseIndex(st *parsedMarkBaseSubtable, glyphs []int, markGlyphIndex int, session *gposSession) (int, int) {
+	if g.GDEF != nil && g.GDEF.GlyphClassDef != nil {
+		if prevNonMark := session.ensurePrevNonMark(g.GDEF, glyphs); prevNonMark != nil {
+			j := prevNonMark[markGlyphIndex]
+			if j < 0 {
+				return -1, -1
+			}
+			baseCovIdx := st.baseCoverage.GetIndex(glyphs[j])
+			if baseCovIdx < 0 {
+				return -1, -1
+			}
+			return j, baseCovIdx
+		}
+	}
 	for j := markGlyphIndex - 1; j >= 0; j-- {
+		if j < markGlyphIndex-1 && !session.consumeOp() {
+			return -1, -1
+		}
 		gid := glyphs[j]
 		if g.GDEF != nil && g.GDEF.GlyphClassDef != nil {
 			if g.GDEF.glyphClass(gid) == gdefGlyphClassMark {
@@ -1013,13 +1073,16 @@ func (g *GPOS) findMarkBaseIndex(st *parsedMarkBaseSubtable, glyphs []int, markG
 func (g *GPOS) applyMarkToBaseAt(lookup *LookupTable, subtables []parsedMarkBaseSubtable, glyphs []int, positions []GlyphPosition, i int, session *gposSession) bool {
 	markGid := glyphs[i]
 	for si := range subtables {
+		if si > 0 && !session.consumeOp() {
+			return false
+		}
 		st := &subtables[si]
 		markIdx := st.markCoverage.GetIndex(markGid)
 		if markIdx < 0 {
 			continue
 		}
 
-		baseIdxInGlyphs, baseIdx := g.findMarkBaseIndex(st, glyphs, i)
+		baseIdxInGlyphs, baseIdx := g.findMarkBaseIndex(st, glyphs, i, session)
 		if baseIdxInGlyphs < 0 {
 			continue
 		}
@@ -1033,8 +1096,8 @@ func (g *GPOS) applyMarkToBaseAt(lookup *LookupTable, subtables []parsedMarkBase
 			continue
 		}
 
-		positions[i].XPlacement = int32(baseAnchor.X - markAnchor.X)
-		positions[i].YPlacement = int32(baseAnchor.Y - markAnchor.Y)
+		positions[i].XPlacement = int32(baseAnchor.X) - int32(markAnchor.X)
+		positions[i].YPlacement = int32(baseAnchor.Y) - int32(markAnchor.Y)
 		if session != nil && i < len(session.attachParent) {
 			session.attachParent[i] = baseIdxInGlyphs
 		}
@@ -1156,8 +1219,24 @@ func (g *GPOS) applyMarkToLigaturePosSession(lookup *LookupTable, glyphs []int, 
 	}
 }
 
-func (g *GPOS) findMarkLigatureIndex(st *parsedMarkLigSubtable, glyphs []int, markGlyphIndex int) (int, int) {
+func (g *GPOS) findMarkLigatureIndex(st *parsedMarkLigSubtable, glyphs []int, markGlyphIndex int, session *gposSession) (int, int) {
+	if g.GDEF != nil && g.GDEF.GlyphClassDef != nil {
+		if prevNonMark := session.ensurePrevNonMark(g.GDEF, glyphs); prevNonMark != nil {
+			j := prevNonMark[markGlyphIndex]
+			if j < 0 {
+				return -1, -1
+			}
+			ligCovIdx := st.ligatureCoverage.GetIndex(glyphs[j])
+			if ligCovIdx < 0 {
+				return -1, -1
+			}
+			return j, ligCovIdx
+		}
+	}
 	for j := markGlyphIndex - 1; j >= 0; j-- {
+		if j < markGlyphIndex-1 && !session.consumeOp() {
+			return -1, -1
+		}
 		gid := glyphs[j]
 		if g.GDEF != nil && g.GDEF.GlyphClassDef != nil {
 			if g.GDEF.glyphClass(gid) == gdefGlyphClassMark {
@@ -1183,13 +1262,16 @@ func (g *GPOS) findMarkLigatureIndex(st *parsedMarkLigSubtable, glyphs []int, ma
 
 func (g *GPOS) applyMarkToLigatureAt(lookup *LookupTable, subtables []parsedMarkLigSubtable, glyphs []int, positions []GlyphPosition, i int, session *gposSession) bool {
 	for si := range subtables {
+		if si > 0 && !session.consumeOp() {
+			return false
+		}
 		st := &subtables[si]
 		markIndex := st.markCoverage.GetIndex(glyphs[i])
 		if markIndex < 0 {
 			continue
 		}
 
-		ligatureGlyphIndex, ligatureCoverageIndex := g.findMarkLigatureIndex(st, glyphs, i)
+		ligatureGlyphIndex, ligatureCoverageIndex := g.findMarkLigatureIndex(st, glyphs, i, session)
 		if ligatureGlyphIndex < 0 {
 			continue
 		}
@@ -1208,15 +1290,20 @@ func (g *GPOS) applyMarkToLigatureAt(lookup *LookupTable, subtables []parsedMark
 				componentIndex = 0x7fffffff
 			}
 		} else if g.GDEF != nil {
-			componentIndex = countNonMarkGlyphs(g.GDEF, lookup, glyphs, ligatureGlyphIndex+1, i)
+			if g.GDEF.GlyphClassDef != nil {
+				// All intervening glyphs between ligatureGlyphIndex and i are marks.
+				componentIndex = 0
+			} else {
+				componentIndex = countNonMarkGlyphs(g.GDEF, lookup, glyphs, ligatureGlyphIndex+1, i)
+			}
 		}
 		ligatureAnchor, ok := g.readLigatureArrayAnchor(st.ligatureArrayOffset, ligatureCoverageIndex, componentIndex, int(class), st.markClassCount)
 		if !ok {
 			continue
 		}
 
-		positions[i].XPlacement = int32(ligatureAnchor.X - markAnchor.X)
-		positions[i].YPlacement = int32(ligatureAnchor.Y - markAnchor.Y)
+		positions[i].XPlacement = int32(ligatureAnchor.X) - int32(markAnchor.X)
+		positions[i].YPlacement = int32(ligatureAnchor.Y) - int32(markAnchor.Y)
 		if session != nil && i < len(session.attachParent) {
 			session.attachParent[i] = ligatureGlyphIndex
 		}
@@ -1327,19 +1414,38 @@ func (g *GPOS) applyMarkToMarkPosSession(lookup *LookupTable, glyphs []int, posi
 	if len(subtables) == 0 {
 		return
 	}
+	lastMark := -1
+	hasGDEFClass := g.GDEF != nil && g.GDEF.GlyphClassDef != nil
+	if len(glyphs) > 0 {
+		g0 := glyphs[0]
+		if (!hasGDEFClass || g.GDEF.glyphClass(g0) == gdefGlyphClassMark) && !lookupIgnoresGlyph(g.GDEF, lookup, g0) {
+			lastMark = 0
+		}
+	}
 	for i := 1; i < len(glyphs); i++ {
 		if !session.consumeOp() {
 			break
 		}
-		if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[i]) {
+		gid := glyphs[i]
+		if hasGDEFClass && g.GDEF.glyphClass(gid) != gdefGlyphClassMark {
+			lastMark = -1
 			continue
 		}
-		g.applyMarkToMarkAt(lookup, subtables, glyphs, positions, i, session)
+		if lookupIgnoresGlyph(g.GDEF, lookup, gid) {
+			continue
+		}
+		if lastMark >= 0 {
+			g.applyMarkToMarkAtWithPrev(lookup, subtables, glyphs, positions, i, lastMark, session)
+		}
+		lastMark = i
 	}
 }
 
-func (g *GPOS) findMark2Index(lookup *LookupTable, st *parsedMarkMarkSubtable, glyphs []int, mark1GlyphIndex int) (int, int) {
+func (g *GPOS) findMark2Index(lookup *LookupTable, st *parsedMarkMarkSubtable, glyphs []int, mark1GlyphIndex int, session *gposSession) (int, int) {
 	for j := mark1GlyphIndex - 1; j >= 0; j-- {
+		if j < mark1GlyphIndex-1 && !session.consumeOp() {
+			return -1, -1
+		}
 		gid := glyphs[j]
 		if g.GDEF != nil && g.GDEF.GlyphClassDef != nil && g.GDEF.glyphClass(gid) != gdefGlyphClassMark {
 			// Hit a base/ligature barrier: never attach across clusters.
@@ -1358,16 +1464,34 @@ func (g *GPOS) findMark2Index(lookup *LookupTable, st *parsedMarkMarkSubtable, g
 }
 
 func (g *GPOS) applyMarkToMarkAt(lookup *LookupTable, subtables []parsedMarkMarkSubtable, glyphs []int, positions []GlyphPosition, i int, session *gposSession) bool {
+	return g.applyMarkToMarkAtWithPrev(lookup, subtables, glyphs, positions, i, -2, session)
+}
+
+func (g *GPOS) applyMarkToMarkAtWithPrev(lookup *LookupTable, subtables []parsedMarkMarkSubtable, glyphs []int, positions []GlyphPosition, i int, prevMarkIdx int, session *gposSession) bool {
 	for si := range subtables {
+		if si > 0 && !session.consumeOp() {
+			return false
+		}
 		st := &subtables[si]
 		mark1Index := st.mark1Coverage.GetIndex(glyphs[i])
 		if mark1Index < 0 {
 			continue
 		}
 
-		mark2GlyphIndex, mark2CoverageIndex := g.findMark2Index(lookup, st, glyphs, i)
-		if mark2GlyphIndex < 0 {
+		var mark2GlyphIndex, mark2CoverageIndex int
+		if prevMarkIdx >= 0 {
+			mark2GlyphIndex = prevMarkIdx
+			mark2CoverageIndex = st.mark2Coverage.GetIndex(glyphs[prevMarkIdx])
+			if mark2CoverageIndex < 0 {
+				continue
+			}
+		} else if prevMarkIdx == -1 {
 			continue
+		} else {
+			mark2GlyphIndex, mark2CoverageIndex = g.findMark2Index(lookup, st, glyphs, i, session)
+			if mark2GlyphIndex < 0 {
+				continue
+			}
 		}
 
 		class, mark1Anchor, ok := g.readMarkArrayRecord(st.mark1ArrayOffset, mark1Index, st.markClassCount)
@@ -1379,8 +1503,8 @@ func (g *GPOS) applyMarkToMarkAt(lookup *LookupTable, subtables []parsedMarkMark
 			continue
 		}
 
-		positions[i].XPlacement = int32(mark2Anchor.X - mark1Anchor.X)
-		positions[i].YPlacement = int32(mark2Anchor.Y - mark1Anchor.Y)
+		positions[i].XPlacement = int32(mark2Anchor.X) - int32(mark1Anchor.X)
+		positions[i].YPlacement = int32(mark2Anchor.Y) - int32(mark1Anchor.Y)
 		if session != nil && i < len(session.attachParent) {
 			session.attachParent[i] = mark2GlyphIndex
 		}
@@ -1886,8 +2010,15 @@ func (g *GPOS) applyContextPosSubtablesAt(
 		return index, false
 	}
 
+	var consume func() bool
+	if session != nil {
+		consume = session.consumeOp
+	}
 	for si := range subtables {
-		rule, inputIndexes, ok := subtables[si].matchAt(g.GDEF, lookup, glyphs, index, limit)
+		if si > 0 && !session.consumeOp() {
+			break
+		}
+		rule, inputIndexes, ok := subtables[si].matchAtBudgeted(g.GDEF, lookup, glyphs, index, limit, consume)
 		if !ok {
 			continue
 		}

@@ -1,12 +1,19 @@
 package raster
 
 import (
+	"errors"
+	"math"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
 )
+
+// ErrCellOverflow is returned when a single scanline exceeds the smooth
+// rasterizer's maximum cell capacity even after band splitting.
+var ErrCellOverflow = errors.New("raster: smooth cell buffer overflow")
 
 const (
 	maxPooledCells     = 65536
@@ -15,6 +22,7 @@ const (
 	smallRowCellLimit  = 32
 	initialPooledCells = 2048
 	initialPooledRows  = 256
+	maxSmoothCells     = 1 << 20 // 1,048,576 cells (~16 MiB)
 )
 
 type cellNode struct {
@@ -152,6 +160,9 @@ type TWorker struct {
 
 	MinEy, MaxEy int
 	MinEx, MaxEx int
+	totalRows    int
+	maxCells     int
+	overflow     bool
 
 	PixelMode uint8
 	XScale    int
@@ -257,6 +268,8 @@ func (r *SmoothRasterizer) Render(outline api.Outline, bitmap api.Bitmap) error 
 		MinEy:            0,
 		MaxEx:            width,
 		MaxEy:            rows,
+		totalRows:        rows,
+		maxCells:         maxSmoothCells,
 	}
 	defer func() {
 		buf.cells = worker.cellNodes
@@ -281,20 +294,123 @@ func (r *SmoothRasterizer) Render(outline api.Outline, bitmap api.Bitmap) error 
 		}
 	case api.MODE_LCD_V:
 		worker.YScale = 3
-	}
-
-	// Decompose outline into line segments and populate per-scanline cells
-	if err := decomposeOutline(&worker, outline); err != nil {
-		return err
-	}
-
-	if worker.NumCells == 0 {
+		buffer := bitmap.GetBuffer()
+		pitch := bitmap.GetPitch()
+		if pitch < width || len(buffer) < (rows-1)*pitch+width {
+			return nil
+		}
+		var surface []byte
+		anyCells := false
+		if err := worker.renderBands(outline, func(w *TWorker) {
+			if w.NumCells == 0 {
+				return
+			}
+			if surface == nil {
+				surface = make([]byte, width*rows)
+			}
+			anyCells = true
+			w.renderGraySurfaceInto(surface, width, rows)
+		}); err != nil {
+			return err
+		}
+		if anyCells {
+			worker.finishSweepLCDV(bitmap, surface)
+		}
 		return nil
 	}
 
-	// Sweep per-scanline cells to produce the final bitmap
-	worker.sweep(bitmap)
+	// Decompose and sweep in horizontal bands (splitting only on cell overflow).
+	if err := worker.renderBands(outline, func(w *TWorker) {
+		w.sweep(bitmap)
+	}); err != nil {
+		return err
+	}
 
+	return nil
+}
+
+type yBand struct {
+	min int
+	max int
+}
+
+func (w *TWorker) cellLimit() int {
+	if w.maxCells > 0 {
+		return w.maxCells
+	}
+	return maxSmoothCells
+}
+
+func (w *TWorker) resetCells() {
+	if w.touchedMinY <= w.touchedMaxY {
+		lo := w.touchedMinY
+		hi := w.touchedMaxY
+		if lo < 0 {
+			lo = 0
+		}
+		if hi >= len(w.ycells) {
+			hi = len(w.ycells) - 1
+		}
+		for y := lo; y <= hi; y++ {
+			w.ycells[y] = -1
+		}
+	}
+	w.NumCells = 0
+	if w.totalRows > 0 {
+		w.touchedMinY = w.totalRows
+	} else {
+		w.touchedMinY = len(w.ycells)
+	}
+	w.touchedMaxY = -1
+	w.overflow = false
+	w.Area = 0
+	w.Cover = 0
+}
+
+func (w *TWorker) renderBands(outline api.Outline, sweepBand func(*TWorker)) error {
+	rows := w.totalRows
+	if rows <= 0 {
+		rows = w.MaxEy
+		w.totalRows = rows
+	}
+	if rows <= 0 {
+		return nil
+	}
+
+	var bands [64]yBand
+	top := 0
+	bands[0] = yBand{min: 0, max: rows}
+	splitOccurred := false
+
+	for top >= 0 {
+		band := bands[top]
+		top--
+
+		w.MinEy = band.min
+		w.MaxEy = band.max
+		w.resetCells()
+
+		if err := decomposeOutline(w, outline); err != nil {
+			return err
+		}
+		if !w.overflow {
+			if w.NumCells > 0 || (w.PixelMode == api.MODE_LCD && splitOccurred) {
+				sweepBand(w)
+			}
+			continue
+		}
+
+		if band.max-band.min <= 1 || top+2 >= len(bands) {
+			return ErrCellOverflow
+		}
+		splitOccurred = true
+		mid := band.min + (band.max-band.min)/2
+		// Push upper half first so lower half [band.min, mid) is processed first.
+		top++
+		bands[top] = yBand{min: mid, max: band.max}
+		top++
+		bands[top] = yBand{min: band.min, max: mid}
+	}
 	return nil
 }
 
@@ -339,6 +455,8 @@ func (r *SmoothRasterizer) renderOverlap(outline api.Outline, bitmap api.Bitmap)
 		MinEy:            0,
 		MaxEx:            highWidth,
 		MaxEy:            highRows,
+		totalRows:        highRows,
+		maxCells:         maxSmoothCells,
 	}
 	defer func() {
 		buf.cells = worker.cellNodes
@@ -374,15 +492,9 @@ func (r *SmoothRasterizer) renderOverlap(outline api.Outline, bitmap api.Bitmap)
 		}
 	}
 
-	if err := decomposeOutline(&worker, outline); err != nil {
-		return err
-	}
-	if worker.NumCells == 0 {
-		return nil
-	}
-
-	worker.sweep(spanOnlyBitmap{width: highWidth, rows: highRows, mode: api.MODE_GRAY})
-	return nil
+	return worker.renderBands(outline, func(w *TWorker) {
+		w.sweep(spanOnlyBitmap{width: highWidth, rows: highRows, mode: api.MODE_GRAY})
+	})
 }
 
 func decomposeOutline(w *TWorker, outline api.Outline) error {
@@ -428,6 +540,9 @@ func decomposeOutline(w *TWorker, outline api.Outline) error {
 		w.Cover = 0
 
 		for point < limit {
+			if w.overflow {
+				return nil
+			}
 			point++
 			tag = curveTag(tags[point])
 			switch tag {
@@ -481,6 +596,9 @@ func decomposeOutline(w *TWorker, outline api.Outline) error {
 		}
 
 		first = last + 1
+		if w.overflow {
+			return nil
+		}
 	}
 	return nil
 }
@@ -499,7 +617,11 @@ func (w *TWorker) outlinePoint26Dot6(point api.Vector, xScale, yScale int32) api
 	x := clampOutlineCoord(point.X)
 	y := clampOutlineCoord(point.Y)
 	if w.FlipY {
-		y = clampOutlineCoord(int32((w.MaxEy/w.YScale)<<6) - y)
+		rows := w.totalRows
+		if rows <= 0 {
+			rows = w.MaxEy
+		}
+		y = clampOutlineCoord(int32((rows/w.YScale)<<6) - y)
 	}
 	return api.Vector{
 		X: x * xScale,
@@ -556,6 +678,19 @@ func (w *TWorker) renderQuadratic(ctrlX, ctrlY, toX, toY int32) {
 		w.y = toY
 		return
 	}
+	if int(p0x>>pixelBits) >= w.MaxEx && int(p1x>>pixelBits) >= w.MaxEx && int(p2x>>pixelBits) >= w.MaxEx {
+		w.setCell(int(toX>>pixelBits), int(toY>>pixelBits))
+		w.x = toX
+		w.y = toY
+		return
+	}
+	if int(p0x>>pixelBits) < w.MinEx && int(p1x>>pixelBits) < w.MinEx && int(p2x>>pixelBits) < w.MinEx {
+		w.renderLeftClippedVertical(w.y, toY)
+		w.setCell(int(toX>>pixelBits), int(toY>>pixelBits))
+		w.x = toX
+		w.y = toY
+		return
+	}
 
 	bx := p1x - p0x
 	by := p1y - p0y
@@ -592,6 +727,9 @@ func (w *TWorker) renderQuadratic(ctrlX, ctrlY, toX, toY int32) {
 	px := leftShiftInt64(p0x, 32)
 	py := leftShiftInt64(p0y, 32)
 	for ; count > 0; count-- {
+		if w.overflow {
+			return
+		}
 		px += qx
 		py += qy
 		qx += rx
@@ -638,6 +776,56 @@ func (w *TWorker) renderCubic(control1X, control1Y, control2X, control2Y, toX, t
 	}
 
 	for {
+		if w.overflow {
+			return
+		}
+		if (int(stack[arc].Y>>pixelBits) >= w.MaxEy &&
+			int(stack[arc+1].Y>>pixelBits) >= w.MaxEy &&
+			int(stack[arc+2].Y>>pixelBits) >= w.MaxEy &&
+			int(stack[arc+3].Y>>pixelBits) >= w.MaxEy) ||
+			(int(stack[arc].Y>>pixelBits) < w.MinEy &&
+				int(stack[arc+1].Y>>pixelBits) < w.MinEy &&
+				int(stack[arc+2].Y>>pixelBits) < w.MinEy &&
+				int(stack[arc+3].Y>>pixelBits) < w.MinEy) {
+			w.x = int32(stack[arc].X)
+			w.y = int32(stack[arc].Y)
+			if arc == 0 {
+				return
+			}
+			arc -= 3
+			continue
+		}
+		if int(stack[arc].X>>pixelBits) >= w.MaxEx &&
+			int(stack[arc+1].X>>pixelBits) >= w.MaxEx &&
+			int(stack[arc+2].X>>pixelBits) >= w.MaxEx &&
+			int(stack[arc+3].X>>pixelBits) >= w.MaxEx {
+			tx := int32(stack[arc].X)
+			ty := int32(stack[arc].Y)
+			w.setCell(int(tx>>pixelBits), int(ty>>pixelBits))
+			w.x = tx
+			w.y = ty
+			if arc == 0 {
+				return
+			}
+			arc -= 3
+			continue
+		}
+		if int(stack[arc].X>>pixelBits) < w.MinEx &&
+			int(stack[arc+1].X>>pixelBits) < w.MinEx &&
+			int(stack[arc+2].X>>pixelBits) < w.MinEx &&
+			int(stack[arc+3].X>>pixelBits) < w.MinEx {
+			tx := int32(stack[arc].X)
+			ty := int32(stack[arc].Y)
+			w.renderLeftClippedVertical(w.y, ty)
+			w.setCell(int(tx>>pixelBits), int(ty>>pixelBits))
+			w.x = tx
+			w.y = ty
+			if arc == 0 {
+				return
+			}
+			arc -= 3
+			continue
+		}
 		if absInt64(2*stack[arc].X-3*stack[arc+1].X+stack[arc+3].X) > onePixel/2 ||
 			absInt64(2*stack[arc].Y-3*stack[arc+1].Y+stack[arc+3].Y) > onePixel/2 ||
 			absInt64(stack[arc].X-3*stack[arc+2].X+2*stack[arc+3].X) > onePixel/2 ||
@@ -702,6 +890,9 @@ func (w *TWorker) setCell(ex, ey int) {
 }
 
 func (w *TWorker) recordCell() {
+	if w.overflow {
+		return
+	}
 	y := w.Y
 	if y < w.MinEy || y >= w.MaxEy {
 		return
@@ -722,10 +913,18 @@ func (w *TWorker) recordCell() {
 		return
 	}
 
+	limit := w.cellLimit()
+	if w.NumCells >= limit {
+		w.overflow = true
+		return
+	}
 	if w.NumCells >= len(w.cellNodes) {
 		newLen := len(w.cellNodes) * 2
 		if newLen < initialPooledCells {
 			newLen = initialPooledCells
+		}
+		if newLen > limit {
+			newLen = limit
 		}
 		newCells := make([]cellNode, newLen)
 		copy(newCells, w.cellNodes)
@@ -752,10 +951,63 @@ func (w *TWorker) recordCell() {
 }
 
 func (w *TWorker) renderScanline(ey int, x1, y1, x2, y2 int32) {
+	if w.overflow || ey < w.MinEy || ey >= w.MaxEy {
+		return
+	}
 	ex1 := int(x1 >> pixelBits)
 	ex2 := int(x2 >> pixelBits)
 
 	if y1 == y2 {
+		w.setCell(ex2, ey)
+		return
+	}
+	if ex1 >= w.MaxEx && ex2 >= w.MaxEx {
+		w.setCell(ex2, ey)
+		return
+	}
+	if ex1 < w.MinEx && ex2 < w.MinEx {
+		w.setCell(w.MinEx-1, ey)
+		w.integrate(y2-y1, 0)
+		w.setCell(ex2, ey)
+		return
+	}
+	if ex1 < w.MinEx-1 || ex1 > w.MaxEx || ex2 < w.MinEx-1 || ex2 > w.MaxEx {
+		xLo := int64(w.MinEx) << pixelBits
+		xHi := int64(w.MaxEx) << pixelBits
+		sx1, sy1 := int64(x1), int64(y1)
+		sx2, sy2 := int64(x2), int64(y2)
+		dx := sx2 - sx1
+		dy := sy2 - sy1
+		if sx1 < sx2 {
+			if sx1 < xLo {
+				yMid := sy1 + mulDivInt64(xLo-sx1, dy, dx)
+				yMid = clampInt64Range(yMid, sy1, sy2)
+				w.setCell(w.MinEx-1, ey)
+				w.integrate(int32(yMid-sy1), 0)
+				sx1, sy1 = xLo, yMid
+			}
+			if sx2 > xHi {
+				yMid := sy1 + mulDivInt64(xHi-sx1, sy2-sy1, sx2-sx1)
+				yMid = clampInt64Range(yMid, sy1, sy2)
+				sx2, sy2 = xHi, yMid
+			}
+			w.renderScanline(ey, int32(sx1), int32(sy1), int32(sx2), int32(sy2))
+		} else {
+			if sx1 > xHi {
+				yMid := sy1 + mulDivInt64(xHi-sx1, dy, dx)
+				yMid = clampInt64Range(yMid, sy1, sy2)
+				sx1, sy1 = xHi, yMid
+			}
+			if sx2 < xLo {
+				yMid := sy1 + mulDivInt64(xLo-sx1, sy2-sy1, sx2-sx1)
+				yMid = clampInt64Range(yMid, sy1, sy2)
+				w.renderScanline(ey, int32(sx1), int32(sy1), int32(xLo), int32(yMid))
+				w.setCell(w.MinEx-1, ey)
+				w.integrate(int32(sy2-yMid), 0)
+			} else {
+				w.renderScanline(ey, int32(sx1), int32(sy1), int32(sx2), int32(sy2))
+			}
+		}
 		w.setCell(ex2, ey)
 		return
 	}
@@ -810,7 +1062,83 @@ func (w *TWorker) renderScanline(ey int, x1, y1, x2, y2 int32) {
 	w.integrate(y2-y1, fx1+fx2)
 }
 
+func (w *TWorker) renderLeftClippedVertical(fromY, toY int32) {
+	if w.overflow || fromY == toY {
+		return
+	}
+	yLo := int64(w.MinEy) << pixelBits
+	yHi := int64(w.MaxEy) << pixelBits
+	y1 := int64(fromY)
+	y2 := int64(toY)
+	leftX := w.MinEx - 1
+
+	if y2 > y1 {
+		if y2 <= yLo || y1 >= yHi {
+			return
+		}
+		if y1 < yLo {
+			y1 = yLo
+		}
+		if y2 > yHi {
+			y2 = yHi
+		}
+		ey := int(y1 >> pixelBits)
+		fy1 := int32(y1 & (onePixel - 1))
+		ey2 := int(y2 >> pixelBits)
+		fy2 := int32(y2 & (onePixel - 1))
+		w.setCell(leftX, ey)
+		for ey < ey2 {
+			w.integrate(onePixel-fy1, 0)
+			fy1 = 0
+			ey++
+			w.setCell(leftX, ey)
+			if w.overflow {
+				return
+			}
+		}
+		if fy2 > fy1 {
+			w.integrate(fy2-fy1, 0)
+		}
+	} else {
+		if y1 <= yLo || y2 >= yHi {
+			return
+		}
+		if y1 > yHi {
+			y1 = yHi
+		}
+		if y2 < yLo {
+			y2 = yLo
+		}
+		ey := int(y1 >> pixelBits)
+		fy1 := int32(y1 & (onePixel - 1))
+		ey2 := int(y2 >> pixelBits)
+		fy2 := int32(y2 & (onePixel - 1))
+		if fy1 == 0 {
+			ey--
+			fy1 = onePixel
+		}
+		w.setCell(leftX, ey)
+		for ey > ey2 {
+			w.integrate(-fy1, 0)
+			fy1 = onePixel
+			ey--
+			w.setCell(leftX, ey)
+			if w.overflow {
+				return
+			}
+		}
+		if ey == ey2 && fy2 < fy1 {
+			w.integrate(fy2-fy1, 0)
+		}
+	}
+}
+
 func (w *TWorker) renderLine(toX, toY int32) {
+	if w.overflow {
+		w.x = toX
+		w.y = toY
+		return
+	}
 	ey1 := int(w.y >> pixelBits)
 	ey2 := int(toY >> pixelBits)
 
@@ -820,10 +1148,22 @@ func (w *TWorker) renderLine(toX, toY int32) {
 		return
 	}
 
-	fy1 := int32(int(w.y) & (onePixel - 1))
 	ex1 := int(w.x >> pixelBits)
 	ex2 := int(toX >> pixelBits)
-	fx1 := int32(int(w.x) & (onePixel - 1))
+
+	if ex1 >= w.MaxEx && ex2 >= w.MaxEx {
+		w.setCell(ex2, ey2)
+		w.x = toX
+		w.y = toY
+		return
+	}
+	if ex1 < w.MinEx && ex2 < w.MinEx {
+		w.renderLeftClippedVertical(w.y, toY)
+		w.setCell(ex2, ey2)
+		w.x = toX
+		w.y = toY
+		return
+	}
 
 	dx := int64(toX) - int64(w.x)
 	dy := int64(toY) - int64(w.y)
@@ -836,24 +1176,95 @@ func (w *TWorker) renderLine(toX, toY int32) {
 		w.y = toY
 		return
 	} else if dx == 0 {
+		// Clip vertical segments to [MinEy, MaxEy) so tall off-screen edges are O(height).
+		yLo := int64(w.MinEy) << pixelBits
+		yHi := int64(w.MaxEy) << pixelBits
+		fx1 := int32(int(w.x) & (onePixel - 1))
 		if dy > 0 {
-			for ey1 < ey2 {
-				fy2 := int32(onePixel)
-				w.integrate(fy2-fy1, fx1*2)
+			y1 := int64(w.y)
+			y2 := int64(toY)
+			if y1 < yLo {
+				y1 = yLo
+			}
+			if y2 > yHi {
+				y2 = yHi
+			}
+			ey := int(y1 >> pixelBits)
+			fy1 := int32(y1 & (onePixel - 1))
+			cy2 := int(y2 >> pixelBits)
+			fy2 := int32(y2 & (onePixel - 1))
+			w.setCell(ex1, ey)
+			for ey < cy2 {
+				w.integrate(onePixel-fy1, fx1*2)
 				fy1 = 0
-				ey1++
-				w.setCell(ex1, ey1)
+				ey++
+				w.setCell(ex1, ey)
+				if w.overflow {
+					w.x = toX
+					w.y = toY
+					return
+				}
+			}
+			if fy2 > fy1 {
+				w.integrate(fy2-fy1, fx1*2)
+			}
+			if ey != ey2 {
+				w.setCell(ex2, ey2)
 			}
 		} else {
-			for ey1 > ey2 {
-				fy2 := int32(0)
-				w.integrate(fy2-fy1, fx1*2)
+			y1 := int64(w.y)
+			y2 := int64(toY)
+			if y1 > yHi {
+				y1 = yHi
+			}
+			if y2 < yLo {
+				y2 = yLo
+			}
+			ey := int(y1 >> pixelBits)
+			fy1 := int32(y1 & (onePixel - 1))
+			cy2 := int(y2 >> pixelBits)
+			fy2 := int32(y2 & (onePixel - 1))
+			if fy1 == 0 {
+				ey--
 				fy1 = onePixel
-				ey1--
-				w.setCell(ex1, ey1)
+			}
+			w.setCell(ex1, ey)
+			for ey > cy2 {
+				w.integrate(-fy1, fx1*2)
+				fy1 = onePixel
+				ey--
+				w.setCell(ex1, ey)
+				if w.overflow {
+					w.x = toX
+					w.y = toY
+					return
+				}
+			}
+			if ey == cy2 && fy2 < fy1 {
+				w.integrate(fy2-fy1, fx1*2)
+			}
+			if ey != ey2 {
+				w.setCell(ex2, ey2)
 			}
 		}
+		w.x = toX
+		w.y = toY
+		return
 	} else {
+		fullMaxEy := w.totalRows
+		if fullMaxEy <= 0 {
+			fullMaxEy = w.MaxEy
+		}
+		if ex1 < w.MinEx-1 || ex1 > w.MaxEx || ex2 < w.MinEx-1 || ex2 > w.MaxEx ||
+			ey1 < -1 || ey1 > fullMaxEy || ey2 < -1 || ey2 > fullMaxEy {
+			w.renderLineClipped(w.x, w.y, toX, toY)
+			return
+		}
+	}
+
+	fy1 := int32(int(w.y) & (onePixel - 1))
+	fx1 := int32(int(w.x) & (onePixel - 1))
+	if !(ex1 == ex2 && ey1 == ey2) {
 		dxPixel := dx * onePixel
 		dyPixel := dy * onePixel
 		prod := dx*int64(fy1) - dy*int64(fx1)
@@ -902,6 +1313,11 @@ func (w *TWorker) renderLine(toX, toY int32) {
 				ey1--
 			}
 			w.setCell(ex1, ey1)
+			if w.overflow {
+				w.x = toX
+				w.y = toY
+				return
+			}
 		}
 	}
 
@@ -910,6 +1326,155 @@ func (w *TWorker) renderLine(toX, toY int32) {
 	w.integrate(fy2-fy1, fx1+fx2)
 	w.x = toX
 	w.y = toY
+}
+
+func (w *TWorker) renderLineClipped(fromX, fromY, toX, toY int32) {
+	yLo := int64(w.MinEy) << pixelBits
+	yHi := int64(w.MaxEy) << pixelBits
+	xLo := int64(w.MinEx) << pixelBits
+	xHi := int64(w.MaxEx) << pixelBits
+
+	cx1, cy1 := int64(fromX), int64(fromY)
+	cx2, cy2 := int64(toX), int64(toY)
+	dx := cx2 - cx1
+	dy := cy2 - cy1
+
+	// Clip vertically to [yLo, yHi].
+	if cy1 < yLo {
+		cx1 += mulDivInt64(yLo-cy1, dx, dy)
+		cy1 = yLo
+	} else if cy1 > yHi {
+		cx1 += mulDivInt64(yHi-cy1, dx, dy)
+		cy1 = yHi
+	}
+	if cy2 < yLo {
+		cx2 = int64(fromX) + mulDivInt64(yLo-int64(fromY), dx, dy)
+		cy2 = yLo
+	} else if cy2 > yHi {
+		cx2 = int64(fromX) + mulDivInt64(yHi-int64(fromY), dx, dy)
+		cy2 = yHi
+	}
+
+	if cy1 == cy2 {
+		w.setCell(int(toX>>pixelBits), int(toY>>pixelBits))
+		w.x = toX
+		w.y = toY
+		return
+	}
+
+	// Split horizontally into left (x <= xLo), viewport (xLo..xHi), and right (x >= xHi).
+	if cx1 <= xLo && cx2 <= xLo {
+		w.renderLeftClippedVertical(int32(cy1), int32(cy2))
+		w.setCell(int(toX>>pixelBits), int(toY>>pixelBits))
+		w.x = toX
+		w.y = toY
+		return
+	}
+	if cx1 >= xHi && cx2 >= xHi {
+		w.setCell(int(toX>>pixelBits), int(toY>>pixelBits))
+		w.x = toX
+		w.y = toY
+		return
+	}
+
+	mx1, my1 := cx1, cy1
+	mx2, my2 := cx2, cy2
+	var postLeftFromY, postLeftToY int32
+	hasPostLeft := false
+
+	if cx1 < cx2 {
+		if mx1 < xLo {
+			yAtMinX := clampInt64Range(cy1+mulDivInt64(xLo-cx1, cy2-cy1, cx2-cx1), cy1, cy2)
+			w.renderLeftClippedVertical(int32(cy1), int32(yAtMinX))
+			mx1, my1 = xLo, yAtMinX
+		}
+		if mx2 > xHi {
+			yAtMaxX := clampInt64Range(cy1+mulDivInt64(xHi-cx1, cy2-cy1, cx2-cx1), cy1, cy2)
+			mx2, my2 = xHi, yAtMaxX
+		}
+	} else if cx1 > cx2 {
+		if mx1 > xHi {
+			yAtMaxX := clampInt64Range(cy1+mulDivInt64(xHi-cx1, cy2-cy1, cx2-cx1), cy1, cy2)
+			mx1, my1 = xHi, yAtMaxX
+		}
+		if mx2 < xLo {
+			yAtMinX := clampInt64Range(cy1+mulDivInt64(xLo-cx1, cy2-cy1, cx2-cx1), cy1, cy2)
+			mx2, my2 = xLo, yAtMinX
+			postLeftFromY = int32(yAtMinX)
+			postLeftToY = int32(cy2)
+			hasPostLeft = true
+		}
+	}
+
+	if mx1 != mx2 || my1 != my2 {
+		w.setCell(int(mx1>>pixelBits), int(my1>>pixelBits))
+		w.x = int32(mx1)
+		w.y = int32(my1)
+		w.renderLine(int32(mx2), int32(my2))
+	}
+	if hasPostLeft && !w.overflow {
+		w.renderLeftClippedVertical(postLeftFromY, postLeftToY)
+	}
+
+	endEx := int(toX >> pixelBits)
+	endEy := int(toY >> pixelBits)
+	if w.x != toX || w.y != toY {
+		w.setCell(endEx, endEy)
+		w.x = toX
+		w.y = toY
+	}
+}
+
+func clampInt64Range(v, a, b int64) int64 {
+	lo, hi := a, b
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func absUint64(v int64) uint64 {
+	if v < 0 {
+		return uint64(-v)
+	}
+	return uint64(v)
+}
+
+func mulDivInt64(a, b, c int64) int64 {
+	if a == 0 || b == 0 || c == 0 {
+		return 0
+	}
+	neg := (a < 0) != (b < 0)
+	if c < 0 {
+		neg = !neg
+	}
+	ua := absUint64(a)
+	ub := absUint64(b)
+	uc := absUint64(c)
+	hi, lo := bits.Mul64(ua, ub)
+	if hi >= uc {
+		if neg {
+			return math.MinInt64
+		}
+		return math.MaxInt64
+	}
+	q, _ := bits.Div64(hi, lo, uc)
+	if neg {
+		if q >= 1<<63 {
+			return math.MinInt64
+		}
+		return -int64(q)
+	}
+	if q >= 1<<63 {
+		return math.MaxInt64
+	}
+	return int64(q)
 }
 
 func (w *TWorker) integrate(delta, scale int32) {
@@ -1200,7 +1765,15 @@ func (w *TWorker) sweepLCD(bitmap api.Bitmap) {
 	}
 
 	var rowBuf [smallRowCellLimit]rowCell
-	for y := 0; y < rows; y++ {
+	startY := w.MinEy
+	if startY < 0 {
+		startY = 0
+	}
+	endY := w.MaxEy
+	if endY <= 0 || endY > rows {
+		endY = rows
+	}
+	for y := startY; y < endY; y++ {
 		outputY := w.outputY(y, rows)
 		if w.ycells[y] < 0 {
 			if w.GraySpans == nil {
@@ -1302,6 +1875,17 @@ func (w *TWorker) sweepLCDV(bitmap api.Bitmap) {
 	}
 
 	surface := w.renderGraySurface(width, rows)
+	w.finishSweepLCDV(bitmap, surface)
+}
+
+func (w *TWorker) finishSweepLCDV(bitmap api.Bitmap, surface []byte) {
+	width := bitmap.GetWidth()
+	rows := bitmap.GetRows()
+	buffer := bitmap.GetBuffer()
+	pitch := bitmap.GetPitch()
+	if rows == 0 || width == 0 || pitch < width || len(buffer) < (rows-1)*pitch+width {
+		return
+	}
 
 	var spans []Span
 	if w.GraySpans != nil {
@@ -1342,6 +1926,11 @@ func (w *TWorker) sweepLCDV(bitmap api.Bitmap) {
 
 func (w *TWorker) renderGraySurface(width, rows int) []byte {
 	surface := make([]byte, width*rows)
+	w.renderGraySurfaceInto(surface, width, rows)
+	return surface
+}
+
+func (w *TWorker) renderGraySurfaceInto(surface []byte, width, rows int) {
 	startY := w.touchedMinY
 	endY := w.touchedMaxY
 	if startY < 0 {
@@ -1407,7 +1996,6 @@ func (w *TWorker) renderGraySurface(width, rows int) []byte {
 			}
 		}
 	}
-	return surface
 }
 
 func (w *TWorker) outputY(y, rows int) int {

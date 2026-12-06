@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"strings"
 
@@ -12,6 +13,8 @@ import (
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
 )
+
+const maxCLIFontBytes int64 = 64 << 20
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
@@ -53,7 +56,7 @@ func run(args []string, out io.Writer) error {
 			return fmt.Errorf("failed to load face: %w", err)
 		}
 	} else {
-		data, readErr := os.ReadFile(*fontPath)
+		data, readErr := readBoundedFontFile(*fontPath, maxCLIFontBytes)
 		if readErr != nil {
 			return fmt.Errorf("failed to open font file: %w", readErr)
 		}
@@ -92,18 +95,18 @@ func run(args []string, out io.Writer) error {
 		}
 
 		// Fallback rasterization for drivers that do not populate slot bitmaps.
-		minX, minY, maxX, maxY := getBBox(outline)
-		points := outline.GetPoints()
-		for i := range points {
-			points[i].X = points[i].X - minX
-			points[i].Y = maxY - points[i].Y
+		pointCount := -1
+		if contours := outline.GetContours(); len(contours) > 0 && contours[len(contours)-1] >= 0 {
+			pointCount = contours[len(contours)-1] + 1
 		}
-
-		bitmapWidth := int((maxX-minX)>>6) + 1
-		bitmapRows := int((maxY-minY)>>6) + 1
-		fallbackBitmap := core.NewBitmap(bitmapWidth, bitmapRows)
-		if err := engine.System().Rasterizer().Render(outline, fallbackBitmap); err != nil {
-			return fmt.Errorf("rasterizer failed: %w", err)
+		renderOutline, fallbackBitmap, _, ok := core.PrepareBitmapForOutline(outline, pointCount, api.RenderModeNormal)
+		if !ok || fallbackBitmap == nil {
+			return fmt.Errorf("failed to prepare bitmap for outline")
+		}
+		if renderOutline != nil {
+			if err := engine.System().Rasterizer().Render(renderOutline, fallbackBitmap); err != nil {
+				return fmt.Errorf("rasterizer failed: %w", err)
+			}
 		}
 		bmp = fallbackBitmap
 	}
@@ -161,14 +164,100 @@ func getBBox(outline api.Outline) (minX, minY, maxX, maxY int32) {
 	return
 }
 
+func readBoundedFontFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("font path %q is not a regular file", path)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("font file %q exceeds maximum size of %d bytes", path, maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("font file %q exceeds maximum size of %d bytes", path, maxBytes)
+	}
+	return data, nil
+}
+
+func bitmapPixelValue(b api.Bitmap, x, y int) byte {
+	buf := b.GetBuffer()
+	rows := b.GetRows()
+	width := b.GetWidth()
+	pitch := b.GetPitch()
+	if x < 0 || y < 0 || x >= width || y >= rows || pitch == 0 || len(buf) == 0 {
+		return 0
+	}
+
+	if b.GetPixelMode() == api.MODE_MONO {
+		if cb, ok := b.(*core.Bitmap); ok && pitch > 0 {
+			if cb.MonoPixel(x, y) {
+				return 255
+			}
+			return 0
+		}
+		stride := pitch
+		srcRow := y
+		if stride < 0 {
+			if pitch == math.MinInt {
+				return 0
+			}
+			stride = -pitch
+			srcRow = rows - 1 - y
+		}
+		if stride > len(buf) || srcRow < 0 || srcRow > (len(buf)-stride)/stride {
+			return 0
+		}
+		if cb, ok := b.(*core.Bitmap); ok && !cb.IsPackedMono() {
+			if x >= stride {
+				return 0
+			}
+			if buf[srcRow*stride+x] != 0 {
+				return 255
+			}
+			return 0
+		}
+		if core.MonoPixel(buf, stride, x, srcRow) {
+			return 255
+		}
+		return 0
+	}
+
+	stride := pitch
+	srcRow := y
+	if stride < 0 {
+		if pitch == math.MinInt {
+			return 0
+		}
+		stride = -pitch
+		srcRow = rows - 1 - y
+	}
+	if stride > len(buf) || x >= stride || srcRow < 0 || srcRow > (len(buf)-stride)/stride {
+		return 0
+	}
+	return buf[srcRow*stride+x]
+}
+
 func printASCII(w io.Writer, b api.Bitmap) {
 	if b == nil {
 		return
 	}
-	buf := b.GetBuffer()
-	pitch := b.GetPitch()
 	rows := b.GetRows()
 	width := b.GetWidth()
+	if rows <= 0 || width <= 0 || b.GetPitch() == 0 || len(b.GetBuffer()) == 0 {
+		return
+	}
 
 	shades := []string{" ", ".", ":", "-", "=", "+", "*", "#", "%", "@"}
 
@@ -176,11 +265,7 @@ func printASCII(w io.Writer, b api.Bitmap) {
 		var line strings.Builder
 		emptyLine := true
 		for x := 0; x < width; x++ {
-			offset := y*pitch + x
-			if offset < 0 || offset >= len(buf) {
-				break
-			}
-			val := buf[offset]
+			val := bitmapPixelValue(b, x, y)
 			if val > 0 {
 				emptyLine = false
 			}

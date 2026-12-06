@@ -47,6 +47,13 @@ type SbixTable struct {
 	StrikeOffsets []uint32
 }
 
+const (
+	maxSbixStrikes         = 1024
+	maxCBLCSizes           = 1024
+	maxCBLCIndexSubTables  = 65536
+	maxCBLCIndexGlyphCount = 65536
+)
+
 func parseSbix(s api.Stream) (SbixTable, error) {
 	var t SbixTable
 	var err error
@@ -57,6 +64,9 @@ func parseSbix(s api.Stream) (SbixTable, error) {
 	t.NumStrikes, err = readUint32(s, 4)
 	if err != nil {
 		return t, err
+	}
+	if t.NumStrikes > maxSbixStrikes {
+		return t, errors.New("sbix strike count exceeds limit")
 	}
 	if !streamHasRange(s, 8, int64(t.NumStrikes)*4) {
 		return t, errors.New("sbix table too short for strike offsets")
@@ -76,28 +86,30 @@ func (t *SbixTable) GetImage(glyphIndex int, ppem uint16) ([]byte, error) {
 	if t.Stream == nil {
 		return nil, errors.New("no sbix stream")
 	}
-	if glyphIndex < 0 {
+	if glyphIndex < 0 || glyphIndex > 0xFFFF {
 		return nil, errors.New("invalid glyph index")
 	}
 
 	var bestStrikeOffset uint32
 	var bestPpem uint16
+	hasBestStrike := false
 
 	for _, off := range t.StrikeOffsets {
 		strikePpem, err := readUint16(t.Stream, int64(off))
 		if err != nil {
 			continue
 		}
-		if bestStrikeOffset == 0 || betterEmbeddedBitmapStrike(ppem, strikePpem, bestPpem) {
+		if !hasBestStrike || betterEmbeddedBitmapStrike(ppem, strikePpem, bestPpem) {
 			bestPpem = strikePpem
 			bestStrikeOffset = off
+			hasBestStrike = true
 			if ppem != 0 && strikePpem == ppem {
 				break
 			}
 		}
 	}
 
-	if bestStrikeOffset == 0 {
+	if !hasBestStrike {
 		if len(t.StrikeOffsets) == 0 {
 			return nil, errors.New("no strikes")
 		}
@@ -156,6 +168,9 @@ func parseCBLC(s api.Stream) (CBLCTable, error) {
 	if err != nil {
 		return t, err
 	}
+	if numSizes > maxCBLCSizes {
+		return t, errors.New("CBLC size count exceeds limit")
+	}
 	if !streamHasRange(s, 8, int64(numSizes)*48) {
 		return t, errors.New("CBLC too short for bitmap size records")
 	}
@@ -176,14 +191,19 @@ func GetCBLCImageAtPPEM(cblc CBLCTable, cbdt CBDTTable, glyphIndex int, ppem uin
 	if cblc.Stream == nil || cbdt.Stream == nil {
 		return nil, errors.New("missing CBLC or CBDT")
 	}
-	if glyphIndex < 0 {
+	if glyphIndex < 0 || glyphIndex > 0xFFFF {
 		return nil, errors.New("invalid glyph index")
 	}
 
-	var foundSizeOffset int64 = 0
+	var foundSizeOffset int64
+	hasFoundSize := false
 	var foundPPEM uint16
-	for i := uint32(0); i < cblc.NumSizes; i++ {
-		offset := int64(8 + i*48)
+	numSizes := cblc.NumSizes
+	if numSizes > maxCBLCSizes {
+		return nil, errors.New("CBLC size count exceeds limit")
+	}
+	for i := uint32(0); i < numSizes; i++ {
+		offset := 8 + int64(i)*48
 		startGlyph, err := readUint16(cblc.Stream, offset+40)
 		if err != nil {
 			return nil, err
@@ -198,9 +218,10 @@ func GetCBLCImageAtPPEM(cblc CBLCTable, cbdt CBDTTable, glyphIndex int, ppem uin
 			if err != nil {
 				return nil, err
 			}
-			if foundSizeOffset == 0 || betterEmbeddedBitmapStrike(ppem, sizePPEM, foundPPEM) {
+			if !hasFoundSize || betterEmbeddedBitmapStrike(ppem, sizePPEM, foundPPEM) {
 				foundSizeOffset = offset
 				foundPPEM = sizePPEM
+				hasFoundSize = true
 				if ppem != 0 && sizePPEM == ppem {
 					break
 				}
@@ -208,7 +229,7 @@ func GetCBLCImageAtPPEM(cblc CBLCTable, cbdt CBDTTable, glyphIndex int, ppem uin
 		}
 	}
 
-	if foundSizeOffset == 0 {
+	if !hasFoundSize {
 		return nil, nil // no image for this glyph
 	}
 
@@ -220,14 +241,18 @@ func GetCBLCImageAtPPEM(cblc CBLCTable, cbdt CBDTTable, glyphIndex int, ppem uin
 	if err != nil {
 		return nil, err
 	}
+	if numberOfIndexSubTables > maxCBLCIndexSubTables {
+		return nil, errors.New("CBLC index subtable count exceeds limit")
+	}
 	if !streamHasRange(cblc.Stream, int64(indexSubTableArrayOffset), int64(numberOfIndexSubTables)*8) {
 		return nil, errors.New("CBLC index subtable array out of bounds")
 	}
 
-	var subTableOffset int64 = 0
+	var subTableOffset int64
+	hasSubTable := false
 	var firstGlyph uint16
 	for i := uint32(0); i < numberOfIndexSubTables; i++ {
-		offset := int64(indexSubTableArrayOffset) + int64(i*8)
+		offset := int64(indexSubTableArrayOffset) + int64(i)*8
 		currentFirstGlyph, err := readUint16(cblc.Stream, offset)
 		if err != nil {
 			return nil, err
@@ -244,11 +269,12 @@ func GetCBLCImageAtPPEM(cblc CBLCTable, cbdt CBDTTable, glyphIndex int, ppem uin
 			}
 			subTableOffset = int64(indexSubTableArrayOffset) + int64(addOffset)
 			firstGlyph = currentFirstGlyph
+			hasSubTable = true
 			break
 		}
 	}
 
-	if subTableOffset == 0 {
+	if !hasSubTable {
 		return nil, nil
 	}
 	if !streamHasRange(cblc.Stream, subTableOffset, 8) {
@@ -320,6 +346,9 @@ func GetCBLCImageAtPPEM(cblc CBLCTable, cbdt CBDTTable, glyphIndex int, ppem uin
 		if err != nil {
 			return nil, err
 		}
+		if numGlyphs > maxCBLCIndexGlyphCount {
+			return nil, errors.New("CBLC format 4 glyph count exceeds limit")
+		}
 		pairsOffset := subTableOffset + 12
 		if !streamHasRange(cblc.Stream, pairsOffset, (int64(numGlyphs)+1)*4) {
 			return nil, errors.New("CBLC glyph offset pairs out of bounds")
@@ -327,25 +356,42 @@ func GetCBLCImageAtPPEM(cblc CBLCTable, cbdt CBDTTable, glyphIndex int, ppem uin
 
 		var off1, off2 uint16
 		found := false
-		for i := uint32(0); i < numGlyphs; i++ {
-			pairOffset := pairsOffset + int64(i)*4
+		// OpenType CBLC Format 4 glyphArray is sorted by glyphID: try O(log N) binary search first.
+		lo, hi := uint32(0), numGlyphs
+		var readErr error
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			gid, err := readUint16(cblc.Stream, pairsOffset+int64(mid)*4)
+			if err != nil {
+				readErr = err
+				break
+			}
+			if int(gid) < glyphIndex {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+		if lo < numGlyphs {
+			pairOffset := pairsOffset + int64(lo)*4
 			gid, err := readUint16(cblc.Stream, pairOffset)
 			if err != nil {
 				return nil, err
 			}
-			if int(gid) != glyphIndex {
-				continue
+			if int(gid) == glyphIndex {
+				off1, err = readUint16(cblc.Stream, pairOffset+2)
+				if err != nil {
+					return nil, err
+				}
+				off2, err = readUint16(cblc.Stream, pairOffset+6)
+				if err != nil {
+					return nil, err
+				}
+				found = true
 			}
-			off1, err = readUint16(cblc.Stream, pairOffset+2)
-			if err != nil {
-				return nil, err
-			}
-			off2, err = readUint16(cblc.Stream, pairOffset+6)
-			if err != nil {
-				return nil, err
-			}
-			found = true
-			break
 		}
 		if !found {
 			return nil, nil
@@ -364,6 +410,9 @@ func GetCBLCImageAtPPEM(cblc CBLCTable, cbdt CBDTTable, glyphIndex int, ppem uin
 		if err != nil {
 			return nil, err
 		}
+		if numGlyphs > maxCBLCIndexGlyphCount {
+			return nil, errors.New("CBLC format 5 glyph count exceeds limit")
+		}
 		glyphArrayOffset := subTableOffset + 24
 		if !streamHasRange(cblc.Stream, glyphArrayOffset, int64(numGlyphs)*2) {
 			return nil, errors.New("CBLC glyph array out of bounds")
@@ -371,15 +420,33 @@ func GetCBLCImageAtPPEM(cblc CBLCTable, cbdt CBDTTable, glyphIndex int, ppem uin
 
 		var foundIndex uint32
 		found := false
-		for i := uint32(0); i < numGlyphs; i++ {
-			gid, err := readUint16(cblc.Stream, glyphArrayOffset+int64(i)*2)
+		// OpenType CBLC Format 5 glyphIdArray is sorted by glyphID: O(log N) binary search.
+		lo, hi := uint32(0), numGlyphs
+		var readErr error
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			gid, err := readUint16(cblc.Stream, glyphArrayOffset+int64(mid)*2)
+			if err != nil {
+				readErr = err
+				break
+			}
+			if int(gid) < glyphIndex {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+		if lo < numGlyphs {
+			gid, err := readUint16(cblc.Stream, glyphArrayOffset+int64(lo)*2)
 			if err != nil {
 				return nil, err
 			}
 			if int(gid) == glyphIndex {
-				foundIndex = i
+				foundIndex = lo
 				found = true
-				break
 			}
 		}
 		if !found {

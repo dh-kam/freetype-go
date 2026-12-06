@@ -13,10 +13,12 @@ import (
 )
 
 const (
-	maxPaintDepth      = 32
-	maxGlyphPaintNodes = 16384
-	maxTotalPaintNodes = 262144
-	maxCompositeMode   = 27
+	maxPaintDepth           = 32
+	maxGlyphPaintNodes      = 16384
+	maxTotalPaintNodes      = 262144
+	maxCOLRTotalColorStops  = 1 << 20
+	maxCOLRVariationEntries = 1 << 20
+	maxCompositeMode        = 27
 
 	// NoVariationIndex disables variation for COLR varIndexBase fields.
 	NoVariationIndex = uint32(0xFFFFFFFF)
@@ -791,15 +793,26 @@ type PaintComposite struct {
 
 func (p *PaintComposite) Format() uint8 { return 32 }
 
-func readColorLine(s api.Stream, offset int64) (ColorLine, error) {
-	return readColorLineAt(s, offset, false)
+func readColorLine(s api.Stream, offset int64, ctx *paintParseContext) (ColorLine, error) {
+	return readColorLineAt(s, offset, false, ctx)
 }
 
-func readVarColorLine(s api.Stream, offset int64) (ColorLine, error) {
-	return readColorLineAt(s, offset, true)
+func readVarColorLine(s api.Stream, offset int64, ctx *paintParseContext) (ColorLine, error) {
+	return readColorLineAt(s, offset, true, ctx)
 }
 
-func readColorLineAt(s api.Stream, offset int64, variable bool) (ColorLine, error) {
+type colorLineCacheKey struct {
+	offset   int64
+	variable bool
+}
+
+func readColorLineAt(s api.Stream, offset int64, variable bool, ctx *paintParseContext) (ColorLine, error) {
+	key := colorLineCacheKey{offset: offset, variable: variable}
+	if ctx != nil {
+		if cached, ok := ctx.colorLineCache[key]; ok {
+			return cached, nil
+		}
+	}
 	var buf [3]byte
 	if err := readAtExact(s, buf[:], offset); err != nil {
 		return ColorLine{}, err
@@ -812,6 +825,12 @@ func readColorLineAt(s api.Stream, offset int64, variable bool) (ColorLine, erro
 	}
 	if !streamHasBytes(s, offset+3, int64(numStops)*int64(stopSize)) {
 		return ColorLine{}, io.ErrUnexpectedEOF
+	}
+	if ctx != nil {
+		if ctx.totalColorStops+int(numStops) > maxCOLRTotalColorStops {
+			return ColorLine{}, errors.New("COLR color stop limit exceeded")
+		}
+		ctx.totalColorStops += int(numStops)
 	}
 	stops := make([]ColorStop, int(numStops))
 	for i := 0; i < int(numStops); i++ {
@@ -828,7 +847,11 @@ func readColorLineAt(s api.Stream, offset int64, variable bool) (ColorLine, erro
 			stops[i].VarIndexBase = binary.BigEndian.Uint32(sBuf[6:10])
 		}
 	}
-	return ColorLine{Extend: extend, ColorStops: stops}, nil
+	line := ColorLine{Extend: extend, ColorStops: stops}
+	if ctx != nil {
+		ctx.colorLineCache[key] = line
+	}
+	return line, nil
 }
 
 func readAffine2x3(s api.Stream, offset int64) (Affine2x3, error) {
@@ -862,16 +885,19 @@ func readVarAffine2x3(s api.Stream, offset int64) (Affine2x3, uint32, error) {
 }
 
 type paintParseContext struct {
-	cache      map[uint32]Paint
-	active     map[uint32]bool
-	totalNodes int
-	glyphNodes int
+	cache           map[uint32]Paint
+	active          map[uint32]bool
+	colorLineCache  map[colorLineCacheKey]ColorLine
+	totalNodes      int
+	glyphNodes      int
+	totalColorStops int
 }
 
 func newPaintParseContext() *paintParseContext {
 	return &paintParseContext{
-		cache:  make(map[uint32]Paint),
-		active: make(map[uint32]bool),
+		cache:          make(map[uint32]Paint),
+		active:         make(map[uint32]bool),
+		colorLineCache: make(map[colorLineCacheKey]ColorLine),
 	}
 }
 
@@ -962,7 +988,7 @@ func readPaintBody(s api.Stream, absOffset int64, depth int, ctx *paintParseCont
 			return nil, err
 		}
 		clOffset := readOffset24(buf[0:3])
-		colorLine, err := readColorLine(s, absOffset+int64(clOffset))
+		colorLine, err := readColorLine(s, absOffset+int64(clOffset), ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -981,7 +1007,7 @@ func readPaintBody(s api.Stream, absOffset int64, depth int, ctx *paintParseCont
 			return nil, err
 		}
 		clOffset := readOffset24(buf[0:3])
-		colorLine, err := readVarColorLine(s, absOffset+int64(clOffset))
+		colorLine, err := readVarColorLine(s, absOffset+int64(clOffset), ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1001,7 +1027,7 @@ func readPaintBody(s api.Stream, absOffset int64, depth int, ctx *paintParseCont
 			return nil, err
 		}
 		clOffset := readOffset24(buf[0:3])
-		colorLine, err := readColorLine(s, absOffset+int64(clOffset))
+		colorLine, err := readColorLine(s, absOffset+int64(clOffset), ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1020,7 +1046,7 @@ func readPaintBody(s api.Stream, absOffset int64, depth int, ctx *paintParseCont
 			return nil, err
 		}
 		clOffset := readOffset24(buf[0:3])
-		colorLine, err := readVarColorLine(s, absOffset+int64(clOffset))
+		colorLine, err := readVarColorLine(s, absOffset+int64(clOffset), ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1040,7 +1066,7 @@ func readPaintBody(s api.Stream, absOffset int64, depth int, ctx *paintParseCont
 			return nil, err
 		}
 		clOffset := readOffset24(buf[0:3])
-		colorLine, err := readColorLine(s, absOffset+int64(clOffset))
+		colorLine, err := readColorLine(s, absOffset+int64(clOffset), ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1057,7 +1083,7 @@ func readPaintBody(s api.Stream, absOffset int64, depth int, ctx *paintParseCont
 			return nil, err
 		}
 		clOffset := readOffset24(buf[0:3])
-		colorLine, err := readVarColorLine(s, absOffset+int64(clOffset))
+		colorLine, err := readVarColorLine(s, absOffset+int64(clOffset), ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1651,18 +1677,20 @@ func parseItemVariationStore(s api.Stream, storeOffset uint32) (*ItemVariationSt
 		return nil, errors.New("item variation data offsets out of bounds")
 	}
 
+	budget := int64(maxCOLRVariationEntries)
 	store := &ItemVariationStore{
 		Format:            format,
 		ItemVariationData: make([]ItemVariationData, int(itemVariationDataCount)),
 	}
 	if regionListOffset != 0 {
-		regionList, err := parseVariationRegionList(s, baseOffset+int64(regionListOffset))
+		regionList, err := parseVariationRegionList(s, baseOffset+int64(regionListOffset), &budget)
 		if err != nil {
 			return nil, err
 		}
 		store.VariationRegionList = regionList
 	}
 
+	dataCache := make(map[uint32]ItemVariationData)
 	for i := 0; i < int(itemVariationDataCount); i++ {
 		dataOffset, err := readUint32At(s, baseOffset+8+int64(i)*4)
 		if err != nil {
@@ -1671,16 +1699,21 @@ func parseItemVariationStore(s api.Stream, storeOffset uint32) (*ItemVariationSt
 		if dataOffset == 0 {
 			continue
 		}
-		data, err := parseItemVariationData(s, baseOffset+int64(dataOffset))
+		if cached, ok := dataCache[dataOffset]; ok {
+			store.ItemVariationData[i] = cached
+			continue
+		}
+		data, err := parseItemVariationData(s, baseOffset+int64(dataOffset), &budget)
 		if err != nil {
 			return nil, fmt.Errorf("item variation data %d: %w", i, err)
 		}
+		dataCache[dataOffset] = data
 		store.ItemVariationData[i] = data
 	}
 	return store, nil
 }
 
-func parseVariationRegionList(s api.Stream, offset int64) (VariationRegionList, error) {
+func parseVariationRegionList(s api.Stream, offset int64, budget *int64) (VariationRegionList, error) {
 	var header [4]byte
 	if err := readAtExact(s, header[:], offset); err != nil {
 		return VariationRegionList{}, err
@@ -1691,11 +1724,21 @@ func parseVariationRegionList(s api.Stream, offset int64) (VariationRegionList, 
 	if !streamHasBytes(s, offset+4, int64(regionCount)*regionSize) {
 		return VariationRegionList{}, errors.New("variation region list out of bounds")
 	}
+	cost := 1 + int64(regionCount) + int64(regionCount)*int64(axisCount)
+	if budget != nil {
+		if cost > *budget {
+			return VariationRegionList{}, errors.New("variation region list exceeds entry budget")
+		}
+		*budget -= cost
+	}
 
 	list := VariationRegionList{
 		AxisCount: axisCount,
-		Regions:   make([]VariationRegion, int(regionCount)),
 	}
+	if axisCount == 0 || regionCount == 0 {
+		return list, nil
+	}
+	list.Regions = make([]VariationRegion, int(regionCount))
 	for i := 0; i < int(regionCount); i++ {
 		region := VariationRegion{Axes: make([]VariationRegionAxis, int(axisCount))}
 		for j := 0; j < int(axisCount); j++ {
@@ -1715,7 +1758,7 @@ func parseVariationRegionList(s api.Stream, offset int64) (VariationRegionList, 
 	return list, nil
 }
 
-func parseItemVariationData(s api.Stream, offset int64) (ItemVariationData, error) {
+func parseItemVariationData(s api.Stream, offset int64, budget *int64) (ItemVariationData, error) {
 	var header [6]byte
 	if err := readAtExact(s, header[:], offset); err != nil {
 		return ItemVariationData{}, err
@@ -1733,39 +1776,54 @@ func parseItemVariationData(s api.Stream, offset int64) (ItemVariationData, erro
 	if !streamHasBytes(s, regionIndexesOffset, int64(regionIndexCount)*2) {
 		return ItemVariationData{}, errors.New("item variation region indexes out of bounds")
 	}
-	data := ItemVariationData{
-		ItemCount:        itemCount,
-		ShortDeltaCount:  wordDeltaCount,
-		WordDeltaCount:   wordDeltaCount,
-		LongWords:        longWords,
-		RegionIndexCount: regionIndexCount,
-		RegionIndexes:    make([]uint16, int(regionIndexCount)),
-		Deltas:           make([][]int32, int(itemCount)),
-	}
-	for i := 0; i < int(regionIndexCount); i++ {
-		regionIndex, err := readUint16At(s, regionIndexesOffset+int64(i)*2)
-		if err != nil {
-			return ItemVariationData{}, err
-		}
-		data.RegionIndexes[i] = regionIndex
-	}
-
 	var deltaSetSize int64
 	if longWords {
 		deltaSetSize = int64(wordDeltaCount)*4 + int64(regionIndexCount-wordDeltaCount)*2
 	} else {
 		deltaSetSize = int64(wordDeltaCount)*2 + int64(regionIndexCount-wordDeltaCount)
 	}
-	data.DeltaSetSize = uint32(deltaSetSize)
 	deltaSetsOffset := regionIndexesOffset + int64(regionIndexCount)*2
 	if !streamHasBytes(s, deltaSetsOffset, int64(itemCount)*deltaSetSize) {
 		return ItemVariationData{}, errors.New("item variation delta sets out of bounds")
 	}
 
+	cost := 1 + int64(regionIndexCount) + int64(itemCount) + int64(itemCount)*int64(regionIndexCount)
+	if budget != nil {
+		if cost > *budget {
+			return ItemVariationData{}, errors.New("item variation store exceeds entry budget")
+		}
+		*budget -= cost
+	}
+
+	data := ItemVariationData{
+		ItemCount:        itemCount,
+		ShortDeltaCount:  wordDeltaCount,
+		WordDeltaCount:   wordDeltaCount,
+		LongWords:        longWords,
+		RegionIndexCount: regionIndexCount,
+		DeltaSetSize:     uint32(deltaSetSize),
+	}
+	if regionIndexCount > 0 {
+		data.RegionIndexes = make([]uint16, int(regionIndexCount))
+		for i := 0; i < int(regionIndexCount); i++ {
+			regionIndex, err := readUint16At(s, regionIndexesOffset+int64(i)*2)
+			if err != nil {
+				return ItemVariationData{}, err
+			}
+			data.RegionIndexes[i] = regionIndex
+		}
+	}
+	if itemCount == 0 || regionIndexCount == 0 {
+		return data, nil
+	}
+
+	data.Deltas = make([][]int32, int(itemCount))
+	flat := make([]int32, int(itemCount)*int(regionIndexCount))
+	rc := int(regionIndexCount)
 	for item := 0; item < int(itemCount); item++ {
-		row := make([]int32, int(regionIndexCount))
+		row := flat[item*rc : (item+1)*rc]
 		rowOffset := deltaSetsOffset + int64(item)*deltaSetSize
-		for region := 0; region < int(regionIndexCount); region++ {
+		for region := 0; region < rc; region++ {
 			wordDelta := region < int(wordDeltaCount)
 			if longWords {
 				if wordDelta {
@@ -1827,7 +1885,6 @@ func ParseCOLR(s api.Stream) (*COLR, error) {
 	colr := &COLR{
 		Version:            version,
 		BaseGlyphRecords:   make(map[uint16]BaseGlyphRecord),
-		LayerRecords:       make([]LayerRecord, int(numLayerRecords)),
 		BaseGlyphV1Records: make(map[uint16]BaseGlyphV1Record),
 	}
 
@@ -1855,6 +1912,7 @@ func ParseCOLR(s api.Stream) (*COLR, error) {
 		if !streamHasBytes(s, int64(layerRecordsOffset), int64(numLayerRecords)*4) {
 			return nil, errors.New("COLR table too short for layer records")
 		}
+		colr.LayerRecords = make([]LayerRecord, int(numLayerRecords))
 		for i := 0; i < int(numLayerRecords); i++ {
 			var rBuf [4]byte
 			if err := readAtExact(s, rBuf[:], int64(layerRecordsOffset)+int64(i*4)); err != nil {

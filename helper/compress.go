@@ -15,6 +15,8 @@ const (
 	maxDecompressedStreamSize = 64 << 20
 	maxDecodedFontSize        = 64 << 20
 	maxCompressedFontDataSize = 64 << 20
+	maxExactInitialAlloc      = 64 << 10
+	maxConsecutiveZeroReads   = 100
 )
 
 var errDecompressedDataTooLarge = errors.New("decompressed data too large")
@@ -43,37 +45,81 @@ func readAllLimited(r io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-// readExactLimited reads up to exactSize bytes into a single pre-sized buffer
-// and verifies that no extra uncompressed bytes follow.
-func readExactLimited(r io.Reader, exactSize int64) ([]byte, error) {
-	if exactSize < 0 {
-		return nil, errDecompressedDataTooLarge
+// appendExactLimited reads up to exactSize bytes from r, appending them to dst,
+// and verifies that no extra uncompressed bytes follow. It grows incrementally
+// rather than preallocating exactSize upfront and bounds consecutive zero reads.
+func appendExactLimited(dst []byte, r io.Reader, exactSize int64) ([]byte, int64, error) {
+	if exactSize < 0 || exactSize > maxDecodedFontSize {
+		return nil, 0, errDecompressedDataTooLarge
 	}
-	data := make([]byte, exactSize)
-	n, err := io.ReadFull(r, data)
-	if err == io.EOF || err == io.ErrUnexpectedEOF {
-		return data[:n], nil
-	}
-	if err != nil {
-		return nil, err
+	var chunk [32 << 10]byte
+	var total int64
+	zeroReads := 0
+	for total < exactSize {
+		rem := exactSize - total
+		toRead := len(chunk)
+		if rem < int64(toRead) {
+			toRead = int(rem)
+		}
+		n, err := r.Read(chunk[:toRead])
+		if n > 0 {
+			dst = append(dst, chunk[:n]...)
+			total += int64(n)
+			zeroReads = 0
+		}
+		if err == io.EOF {
+			return dst, total, nil
+		}
+		if err != nil {
+			return nil, total, err
+		}
+		if n == 0 {
+			zeroReads++
+			if zeroReads >= maxConsecutiveZeroReads {
+				return nil, total, io.ErrNoProgress
+			}
+		}
 	}
 	var extra [1]byte
+	zeroReads = 0
 	for {
 		m, err := r.Read(extra[:])
 		if m > 0 {
-			return nil, errDecompressedDataTooLarge
+			return nil, total, errDecompressedDataTooLarge
 		}
 		if err == io.EOF {
-			return data, nil
+			return dst, total, nil
 		}
 		if err != nil {
-			return nil, err
+			return nil, total, err
+		}
+		zeroReads++
+		if zeroReads >= maxConsecutiveZeroReads {
+			return nil, total, io.ErrNoProgress
 		}
 	}
 }
 
+// readExactLimited reads up to exactSize bytes incrementally and verifies that
+// no extra uncompressed bytes follow.
+func readExactLimited(r io.Reader, exactSize int64) ([]byte, error) {
+	if exactSize < 0 || exactSize > maxDecodedFontSize {
+		return nil, errDecompressedDataTooLarge
+	}
+	initCap := exactSize
+	if initCap > maxExactInitialAlloc {
+		initCap = maxExactInitialAlloc
+	}
+	dst := make([]byte, 0, int(initCap))
+	data, _, err := appendExactLimited(dst, r, exactSize)
+	return data, err
+}
+
 // NewGzipStream wraps the input stream and transparently decompresses it using gzip.
 func NewGzipStream(in api.Stream) (api.Stream, error) {
+	if in == nil {
+		return nil, errors.New("nil stream")
+	}
 	r, err := gzip.NewReader(streamToReader(in))
 	if err != nil {
 		return nil, err
@@ -89,6 +135,9 @@ func NewGzipStream(in api.Stream) (api.Stream, error) {
 
 // NewBzip2Stream wraps the input stream and transparently decompresses it using bzip2.
 func NewBzip2Stream(in api.Stream) (api.Stream, error) {
+	if in == nil {
+		return nil, errors.New("nil stream")
+	}
 	r := bzip2.NewReader(streamToReader(in))
 	data, err := readAllLimited(r, maxDecompressedStreamSize)
 	if err != nil {
@@ -99,6 +148,9 @@ func NewBzip2Stream(in api.Stream) (api.Stream, error) {
 
 // NewZlibStream wraps the input stream and transparently decompresses it using zlib.
 func NewZlibStream(in api.Stream) (api.Stream, error) {
+	if in == nil {
+		return nil, errors.New("nil stream")
+	}
 	r, err := zlib.NewReader(streamToReader(in))
 	if err != nil {
 		return nil, err

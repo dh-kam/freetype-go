@@ -1,6 +1,10 @@
 package core
 
-import "github.com/dh-kam/freetype-go/api"
+import (
+	"math"
+
+	"github.com/dh-kam/freetype-go/api"
+)
 
 // PixelModeLCDV is kept for existing callers. New code should use
 // api.MODE_LCD_V.
@@ -71,6 +75,17 @@ func (b *Bitmap) GetTop() int {
 
 func (b *Bitmap) HasPlacement() bool {
 	return b != nil && b.placed
+}
+
+// SetPlacement assigns FreeType-style bitmap placement coordinates and marks
+// them as valid for HasPlacement / api.GetBitmapPlacement.
+func (b *Bitmap) SetPlacement(left, top int) {
+	if b == nil {
+		return
+	}
+	b.Left = left
+	b.Top = top
+	b.placed = true
 }
 
 func (b *Bitmap) SetPixelMode(mode uint8) {
@@ -166,6 +181,9 @@ func BitmapPitch(width int, pixelMode uint8) int {
 	case api.MODE_NONE:
 		return 0
 	case api.MODE_MONO:
+		if width > math.MaxInt-15 {
+			return 0
+		}
 		return ((width + 15) >> 4) << 1
 	case api.MODE_LCD:
 		return padBitmapDimension(width, 4)
@@ -223,13 +241,14 @@ func (b *Bitmap) IsPackedMono() bool {
 // SetMonoPixel writes one packed mono pixel using FreeType's MSB-first bit
 // order. It returns false when the target position is outside the buffer.
 func SetMonoPixel(buffer []byte, pitch, x, y int, on bool) bool {
-	if pitch <= 0 || x < 0 || y < 0 {
+	if pitch <= 0 || pitch > len(buffer) || x < 0 || y < 0 {
 		return false
 	}
-	offset := y*pitch + (x >> 3)
-	if offset < 0 || offset >= len(buffer) {
+	byteCol := x >> 3
+	if byteCol >= pitch || y > (len(buffer)-pitch)/pitch {
 		return false
 	}
+	offset := y*pitch + byteCol
 	mask := byte(0x80 >> uint(x&7))
 	if on {
 		buffer[offset] |= mask
@@ -241,20 +260,24 @@ func SetMonoPixel(buffer []byte, pitch, x, y int, on bool) bool {
 
 // MonoPixel reads one packed mono pixel using FreeType's MSB-first bit order.
 func MonoPixel(buffer []byte, pitch, x, y int) bool {
-	if pitch <= 0 || x < 0 || y < 0 {
+	if pitch <= 0 || pitch > len(buffer) || x < 0 || y < 0 {
 		return false
 	}
-	offset := y*pitch + (x >> 3)
-	if offset < 0 || offset >= len(buffer) {
+	byteCol := x >> 3
+	if byteCol >= pitch || y > (len(buffer)-pitch)/pitch {
 		return false
 	}
+	offset := y*pitch + byteCol
 	return buffer[offset]&(0x80>>uint(x&7)) != 0
 }
 
 // FillMonoSpan sets a packed mono half-open span [x1, x2) on one scanline.
 // The caller is responsible for clipping x2 to the logical bitmap width.
 func FillMonoSpan(buffer []byte, pitch, y, x1, x2 int) bool {
-	if pitch <= 0 || y < 0 || x1 >= x2 {
+	if pitch <= 0 || pitch > len(buffer) || pitch > math.MaxInt/8 || y < 0 || x1 >= x2 {
+		return false
+	}
+	if y > (len(buffer)-pitch)/pitch {
 		return false
 	}
 	if x1 < 0 {
@@ -268,14 +291,7 @@ func FillMonoSpan(buffer []byte, pitch, y, x1, x2 int) bool {
 		return false
 	}
 	rowStart := y * pitch
-	if rowStart < 0 || rowStart >= len(buffer) {
-		return false
-	}
-	rowEnd := rowStart + pitch
-	if rowEnd > len(buffer) {
-		return false
-	}
-	line := buffer[rowStart:rowEnd]
+	line := buffer[rowStart : rowStart+pitch]
 	firstByte := x1 >> 3
 	lastByte := (x2 - 1) >> 3
 	if firstByte < 0 || firstByte >= len(line) {
@@ -307,10 +323,10 @@ func (b *Bitmap) SetMonoPixel(x, y int, on bool) bool {
 	if b.IsPackedMono() {
 		return SetMonoPixel(b.Buffer, b.Pitch, x, y, on)
 	}
-	offset := y*b.Pitch + x
-	if offset < 0 || offset >= len(b.Buffer) {
+	if b.Pitch <= 0 || b.Pitch > len(b.Buffer) || x >= b.Pitch || y > (len(b.Buffer)-b.Pitch)/b.Pitch {
 		return false
 	}
+	offset := y*b.Pitch + x
 	if on {
 		b.Buffer[offset] = 255
 	} else {
@@ -327,8 +343,11 @@ func (b *Bitmap) MonoPixel(x, y int) bool {
 	if b.IsPackedMono() {
 		return MonoPixel(b.Buffer, b.Pitch, x, y)
 	}
+	if b.Pitch <= 0 || b.Pitch > len(b.Buffer) || x >= b.Pitch || y > (len(b.Buffer)-b.Pitch)/b.Pitch {
+		return false
+	}
 	offset := y*b.Pitch + x
-	return offset >= 0 && offset < len(b.Buffer) && b.Buffer[offset] != 0
+	return b.Buffer[offset] != 0
 }
 
 // OutlineBitmapMetrics returns FreeType-style bitmap placement and surface
@@ -412,18 +431,25 @@ func PrepareBitmapForOutline(outline api.Outline, pointCount int, mode api.Rende
 	if _, ok := bitmapBufferBudget(metrics.SurfaceWidth, metrics.SurfaceRows, metrics.Pitch); !ok {
 		return nil, nil, BitmapMetrics{}, false
 	}
+	if metrics.Width == 0 || metrics.Rows == 0 || effectiveOutlinePointCount(outline, pointCount) == 0 {
+		bitmap := NewBitmapWithPixelMode(metrics.SurfaceWidth, metrics.SurfaceRows, metrics.PixelMode)
+		bitmap.Left = metrics.Left
+		bitmap.Top = metrics.Top
+		bitmap.placed = true
+		return nil, bitmap, metrics, true
+	}
+	renderOutline, ok := translatedBitmapOutline(outline, int64(metrics.Left)<<6, int64(metrics.Top)<<6)
+	if !ok {
+		return nil, nil, BitmapMetrics{}, false
+	}
 	bitmap := NewBitmapWithPixelMode(metrics.SurfaceWidth, metrics.SurfaceRows, metrics.PixelMode)
 	bitmap.Left = metrics.Left
 	bitmap.Top = metrics.Top
 	bitmap.placed = true
-	if metrics.Width == 0 || metrics.Rows == 0 || effectiveOutlinePointCount(outline, pointCount) == 0 {
-		return nil, bitmap, metrics, true
-	}
-	renderOutline := translatedBitmapOutline(outline, int32(metrics.Left)<<6, int32(metrics.Top)<<6)
 	return renderOutline, bitmap, metrics, true
 }
 
-func translatedBitmapOutline(outline api.Outline, minX26Dot6, maxY26Dot6 int32) *Outline {
+func translatedBitmapOutline(outline api.Outline, minX26Dot6, maxY26Dot6 int64) (*Outline, bool) {
 	points := outline.GetPoints()
 	renderOutline := &Outline{
 		Points:   make([]api.Vector, len(points)),
@@ -432,12 +458,17 @@ func translatedBitmapOutline(outline api.Outline, minX26Dot6, maxY26Dot6 int32) 
 		Flags:    OutlineFlags(outline),
 	}
 	for i, p := range points {
+		tx := int64(p.X) - minX26Dot6
+		ty := maxY26Dot6 - int64(p.Y)
+		if tx < math.MinInt32 || tx > math.MaxInt32 || ty < math.MinInt32 || ty > math.MaxInt32 {
+			return nil, false
+		}
 		renderOutline.Points[i] = api.Vector{
-			X: p.X - minX26Dot6,
-			Y: maxY26Dot6 - p.Y,
+			X: int32(tx),
+			Y: int32(ty),
 		}
 	}
-	return renderOutline
+	return renderOutline, true
 }
 
 func effectiveOutlinePointCount(outline api.Outline, pointCount int) int {
@@ -559,7 +590,10 @@ func clampBitmapDimension(v int) int {
 }
 
 func padBitmapDimension(v, alignment int) int {
-	if v <= 0 {
+	if v <= 0 || alignment <= 0 {
+		return 0
+	}
+	if v > math.MaxInt-(alignment-1) {
 		return 0
 	}
 	return (v + alignment - 1) &^ (alignment - 1)

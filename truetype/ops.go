@@ -727,8 +727,17 @@ func (e *ExecutionEnv) interpolateUntouched(axis int) error {
 }
 
 func (e *ExecutionEnv) interpolateContour(first, last int, axis int, zone *Zone) {
-	if last < first || last >= len(zone.Points) {
+	if first < 0 || last < first || last >= len(zone.Points) || last >= len(zone.OriginalPoints) {
 		return
+	}
+	if axis == 0 {
+		if last >= len(zone.TouchedY) {
+			return
+		}
+	} else {
+		if last >= len(zone.TouchedX) {
+			return
+		}
 	}
 
 	touched := make([]int, 0)
@@ -1556,7 +1565,7 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 			return fmt.Errorf("CVT index out of bounds: %d", cvtIdx)
 		}
 		zone := &e.Zones[e.ZP0]
-		if pIdx < 0 || int(pIdx) >= len(zone.Points) {
+		if pIdx < 0 || int(pIdx) >= len(zone.Points) || int(pIdx) >= len(zone.OriginalPoints) {
 			return fmt.Errorf("point index out of bounds: %d", pIdx)
 		}
 		targetDist := e.readCVT(int(cvtIdx))
@@ -1594,7 +1603,8 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		zone1 := &e.Zones[e.ZP1]
 		zone0 := &e.Zones[e.ZP0]
 
-		if e.RP0 < 0 || e.RP0 >= len(zone0.Points) || pIdx < 0 || int(pIdx) >= len(zone1.Points) {
+		if e.RP0 < 0 || e.RP0 >= len(zone0.Points) || e.RP0 >= len(zone0.OriginalPoints) ||
+			pIdx < 0 || int(pIdx) >= len(zone1.Points) || int(pIdx) >= len(zone1.OriginalPoints) {
 			return fmt.Errorf("index out of bounds in MDRP: rp0=%d, p=%d", e.RP0, pIdx)
 		}
 
@@ -1650,7 +1660,8 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		zone1 := &e.Zones[e.ZP1]
 		zone0 := &e.Zones[e.ZP0]
 
-		if e.RP0 < 0 || e.RP0 >= len(zone0.Points) || pIdx < 0 || int(pIdx) >= len(zone1.Points) {
+		if e.RP0 < 0 || e.RP0 >= len(zone0.Points) || e.RP0 >= len(zone0.OriginalPoints) ||
+			pIdx < 0 || int(pIdx) >= len(zone1.Points) || int(pIdx) >= len(zone1.OriginalPoints) {
 			return fmt.Errorf("index out of bounds in MIRP: rp0=%d, p=%d", e.RP0, pIdx)
 		}
 
@@ -1972,7 +1983,8 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		}
 		zone1 := &e.Zones[e.ZP1]
 		zone0 := &e.Zones[e.ZP0]
-		if e.RP0 < 0 || e.RP0 >= len(zone0.Points) || pIdx < 0 || int(pIdx) >= len(zone1.Points) {
+		if e.RP0 < 0 || e.RP0 >= len(zone0.Points) || pIdx < 0 || int(pIdx) >= len(zone1.Points) ||
+			(e.ZP1 == 0 && (e.RP0 >= len(zone0.OriginalPoints) || int(pIdx) >= len(zone1.OriginalPoints))) {
 			return fmt.Errorf("index out of bounds in MSIRP: rp0=%d, p=%d", e.RP0, pIdx)
 		}
 		if e.ZP1 == 0 {
@@ -2289,9 +2301,15 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		}
 
 	case opcode == 0x2C: // FDEF
+		if e.DisallowFunctionDefs {
+			return fmt.Errorf("FDEF is only allowed in fpgm")
+		}
 		funcID, err := e.pop()
 		if err != nil {
 			return err
+		}
+		if _, exists := e.Functions[funcID]; !exists && len(e.Functions) >= maxFunctionDefsHardCap {
+			return fmt.Errorf("too many function definitions: limit %d", maxFunctionDefsHardCap)
 		}
 		startIP := e.IP + 1
 		nesting := 1
@@ -2331,6 +2349,9 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 		e.IP++
 
 	case opcode == 0x89: // IDEF
+		if e.DisallowFunctionDefs {
+			return fmt.Errorf("IDEF is only allowed in fpgm")
+		}
 		opID, err := e.pop()
 		if err != nil {
 			return err
@@ -2950,6 +2971,11 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 			return nil
 		}
 		return fmt.Errorf("reserved or undefined opcode 0x%02x", opcode)
+	}
+	if e.pendingErr != nil {
+		err := e.pendingErr
+		e.pendingErr = nil
+		return err
 	}
 	return nil
 }

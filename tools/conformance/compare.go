@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sort"
 	"strconv"
@@ -1080,17 +1081,14 @@ func compareOutlineTags(path string, reference, candidate []int, add func(path, 
 }
 
 func compareSlotMetrics(path string, reference, candidate *SlotMetricsRecord, opts compareOptions, add func(path, want, got string)) {
-	if reference == nil && candidate == nil {
-		return
-	}
 	if reference == nil {
 		return
 	}
-	if reference == nil || candidate == nil {
+	if candidate == nil {
 		if opts.AllowMissingSlotMetrics {
 			return
 		}
-		add(path, present(reference != nil), present(candidate != nil))
+		add(path, "present", "missing")
 		return
 	}
 	if reference.Available != candidate.Available {
@@ -1239,17 +1237,42 @@ func bitmapRowDiffSummaries(reference, candidate BitmapRecord, referenceBuffer, 
 	if reference.Rows <= 0 || reference.Rows != candidate.Rows {
 		return nil, 0, 0
 	}
+	if reference.Pitch == math.MinInt || candidate.Pitch == math.MinInt {
+		return nil, 0, 0
+	}
 	referenceStride := absInt(reference.Pitch)
 	candidateStride := absInt(candidate.Pitch)
 	if referenceStride <= 0 || referenceStride != candidateStride {
 		return nil, 0, 0
 	}
+	maxBufLen := len(referenceBuffer)
+	if len(candidateBuffer) > maxBufLen {
+		maxBufLen = len(candidateBuffer)
+	}
+	if maxBufLen == 0 {
+		return nil, 0, 0
+	}
+	maxRowsInBufU := (uint64(maxBufLen)-1)/uint64(referenceStride) + 1
+	rowsToCheck := reference.Rows
+	if uint64(rowsToCheck) > maxRowsInBufU {
+		rowsToCheck = int(maxRowsInBufU)
+	}
 
 	var rows []string
 	rowDiffRows := 0
-	for row := 0; row < reference.Rows; row++ {
+	for row := 0; row < rowsToCheck; row++ {
+		if row > math.MaxInt/referenceStride {
+			break
+		}
 		start := row * referenceStride
-		count, firstCol := byteDiffStatsInRange(referenceBuffer, candidateBuffer, start, referenceStride)
+		if start >= maxBufLen {
+			break
+		}
+		rowLen := referenceStride
+		if rowLen > maxBufLen-start {
+			rowLen = maxBufLen - start
+		}
+		count, firstCol := byteDiffStatsInRange(referenceBuffer, candidateBuffer, start, rowLen)
 		if count == 0 {
 			continue
 		}

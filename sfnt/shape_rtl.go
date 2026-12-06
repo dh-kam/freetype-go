@@ -23,7 +23,7 @@ type ShapedFallbackGlyph struct {
 
 // shapePreparedRunLocked shapes a single already-mirrored, mark-reordered rune
 // slice using f. Caller must hold f.mu.
-func (f *Face) shapePreparedRunLocked(runRunes []rune, rawMasks []uint32, scriptTag uint32, dir layout.Direction) ([]int, []ShapedPosition) {
+func (f *Face) shapePreparedRunLocked(runRunes []rune, rawMasks []uint32, scriptTag uint32, dir layout.Direction, maxOutputGlyphs int, opsBudget *int) ([]int, []ShapedPosition) {
 	glyphs := make([]int, 0, len(runRunes))
 	var glyphMasks []uint32
 	if rawMasks != nil {
@@ -45,7 +45,7 @@ func (f *Face) shapePreparedRunLocked(runRunes []rune, rawMasks []uint32, script
 
 	var ligComps []int
 	if f.gsub != nil {
-		glyphs, ligComps = f.gsub.SubstituteRunDetailed(glyphs, scriptTag, dir, glyphMasks)
+		glyphs, ligComps = f.gsub.SubstituteRunDetailedWithBudget(glyphs, scriptTag, dir, glyphMasks, maxOutputGlyphs, opsBudget)
 	}
 	if len(glyphs) == 0 {
 		return nil, nil
@@ -63,7 +63,7 @@ func (f *Face) shapePreparedRunLocked(runRunes []rune, rawMasks []uint32, script
 	}
 
 	if f.gpos != nil {
-		f.gpos.PositionDefaultDetailedForRunWithLigCompsInto(glyphs, ligComps, scriptTag, dir, gposPos)
+		f.gpos.PositionDefaultDetailedForRunWithLigCompsBudgetInto(glyphs, ligComps, scriptTag, dir, gposPos, opsBudget)
 		if dir == layout.DirRTL {
 			for a, b := 0, len(origAdvFU)-1; a < b; a, b = a+1, b-1 {
 				origAdvFU[a], origAdvFU[b] = origAdvFU[b], origAdvFU[a]
@@ -131,6 +131,8 @@ func (f *Face) ShapeWithOptions(text string, opts ShapeOptions) ([]int, []Shaped
 
 	allGlyphs := make([]int, 0, len(text))
 	allPositions := make([]ShapedPosition, 0, len(text))
+	maxTotalGlyphs := layout.GSUBGlyphLimit(len(text))
+	opsBudget := layout.LayoutOpBudget(len(text))
 
 	for _, run := range runs {
 		runText := text[run.Start:run.End]
@@ -163,7 +165,11 @@ func (f *Face) ShapeWithOptions(text string, opts ShapeOptions) ([]int, []Shaped
 			rawMasks = layout.ArabicJoiningMasks(runRunes)
 		}
 
-		glyphs, positions := f.shapePreparedRunLocked(runRunes, rawMasks, scriptTag, run.Direction)
+		remainingGlyphs := maxTotalGlyphs - len(allGlyphs)
+		if remainingGlyphs < len(runRunes) {
+			remainingGlyphs = len(runRunes)
+		}
+		glyphs, positions := f.shapePreparedRunLocked(runRunes, rawMasks, scriptTag, run.Direction, remainingGlyphs, &opsBudget)
 		allGlyphs = append(allGlyphs, glyphs...)
 		allPositions = append(allPositions, positions...)
 	}
@@ -211,6 +217,8 @@ func ShapeWithFallback(faces []*Face, text string, opts ShapeOptions) []ShapedFa
 	}
 
 	out := make([]ShapedFallbackGlyph, 0, len(text))
+	maxTotalGlyphs := layout.GSUBGlyphLimit(len(text))
+	opsBudget := layout.LayoutOpBudget(len(text))
 
 	for _, run := range runs {
 		runText := text[run.Start:run.End]
@@ -289,8 +297,12 @@ func ShapeWithFallback(faces []*Face, text string, opts ShapeOptions) []ShapedFa
 			if rawMasks != nil {
 				subMasks = rawMasks[sr.start:sr.end]
 			}
+			remainingGlyphs := maxTotalGlyphs - len(out)
+			if remainingGlyphs < sr.end-sr.start {
+				remainingGlyphs = sr.end - sr.start
+			}
 			face.mu.Lock()
-			glyphs, positions := face.shapePreparedRunLocked(runRunes[sr.start:sr.end], subMasks, scriptTag, run.Direction)
+			glyphs, positions := face.shapePreparedRunLocked(runRunes[sr.start:sr.end], subMasks, scriptTag, run.Direction, remainingGlyphs, &opsBudget)
 			face.mu.Unlock()
 			for i, gid := range glyphs {
 				out = append(out, ShapedFallbackGlyph{

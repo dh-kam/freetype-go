@@ -216,8 +216,8 @@ func TestVariationDeltasRoundInsteadOfTruncate(t *testing.T) {
 	writeUint16(buf, 4) // variationDataSize: 2 bytes X + 2 bytes Y
 	writeUint16(buf, tupleEmbeddedPeak)
 	writeF2Dot14(buf, 1.0)
-	buf.Write([]byte{0, 1})        // X delta: +1
-	buf.Write([]byte{0, 0xff})     // Y delta: -1
+	buf.Write([]byte{0, 1})    // X delta: +1
+	buf.Write([]byte{0, 0xff}) // Y delta: -1
 	gvarBytes := buf.Bytes()
 
 	ve.Gvar = &GvarTable{
@@ -233,4 +233,159 @@ func TestVariationDeltasRoundInsteadOfTruncate(t *testing.T) {
 	if deltas[0].X != 1 || deltas[0].Y != -1 {
 		t.Fatalf("gvar rounded delta = (%d, %d), want (1, -1)", deltas[0].X, deltas[0].Y)
 	}
+}
+
+func TestParseItemVariationStore_ZeroItemCountCannotBypassBudget(t *testing.T) {
+	// 200 unique ItemVariationData blocks each with itemCount=0, regionIndexCount=25000
+	// -> 200 * 25001 = 5,000,200 > maxIVSTotalDeltaEntries (4,194,304).
+	const distinctCount = 200
+	const regionIndexCount = 25000
+	const regionCount = 1
+	headerSize := 8 + distinctCount*4
+	rlOff := headerSize
+	rlSize := 4 + 6 // 1 axis, 1 region
+	dataStart := rlOff + rlSize
+	// Pack headers every 6 bytes overlapping a single region-index array of zeros at the tail.
+	buf := make([]byte, dataStart+distinctCount*6+regionIndexCount*2)
+	binary.BigEndian.PutUint16(buf[0:2], 1)
+	binary.BigEndian.PutUint32(buf[2:6], uint32(rlOff))
+	binary.BigEndian.PutUint16(buf[6:8], distinctCount)
+	binary.BigEndian.PutUint16(buf[rlOff:rlOff+2], 1)
+	binary.BigEndian.PutUint16(buf[rlOff+2:rlOff+4], regionCount)
+	binary.BigEndian.PutUint16(buf[rlOff+6:rlOff+8], 0x4000)
+	binary.BigEndian.PutUint16(buf[rlOff+8:rlOff+10], 0x4000)
+	for i := 0; i < distinctCount; i++ {
+		dOff := dataStart + i*6
+		binary.BigEndian.PutUint32(buf[8+i*4:12+i*4], uint32(dOff))
+		binary.BigEndian.PutUint16(buf[dOff:dOff+2], 0) // itemCount = 0
+		binary.BigEndian.PutUint16(buf[dOff+2:dOff+4], 0)
+		binary.BigEndian.PutUint16(buf[dOff+4:dOff+6], regionIndexCount)
+	}
+	if _, err := ParseItemVariationStore(&memStream{data: buf}, 0); err == nil {
+		t.Fatal("expected itemCount=0 with excessive regionIndexCount to exceed maxIVSTotalDeltaEntries")
+	}
+}
+
+func TestCvar_TupleBoundsAndHeaderOffsetChecks(t *testing.T) {
+	t.Run("header_exceeds_data_offset", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		writeUint16(buf, 1)  // major
+		writeUint16(buf, 0)  // minor
+		writeUint16(buf, 1)  // 1 tuple
+		writeUint16(buf, 10) // dataOffset too small (header needs 8 + 4 + 2 = 14)
+		writeUint16(buf, 2)
+		writeUint16(buf, tupleEmbeddedPeak)
+		writeF2Dot14(buf, 1.0)
+		buf.Write([]byte{0, 10})
+		if _, err := ParseCvar(&memStream{data: buf.Bytes()}, 1); err == nil {
+			t.Fatal("expected ParseCvar to reject headers exceeding dataOffset")
+		}
+	})
+
+	t.Run("deltas_exceed_variation_data_size", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		writeUint16(buf, 1) // major
+		writeUint16(buf, 0) // minor
+		writeUint16(buf, 1) // 1 tuple (all CVTs)
+		writeUint16(buf, 14)
+		writeUint16(buf, 2) // variationDataSize = 2 bytes, only enough for 1 byte delta
+		writeUint16(buf, tupleEmbeddedPeak)
+		writeF2Dot14(buf, 1.0)
+		// Tuple payload (2 bytes) + trailing bytes belonging to another tuple/data
+		buf.Write([]byte{1, 10})     // claims 2 byte deltas (needs 3 bytes!), crossing variationDataSize=2!
+		buf.Write([]byte{20, 0, 30}) // trailing bytes outside tupleEnd
+
+		cvar, err := ParseCvar(&memStream{data: buf.Bytes()}, 1)
+		if err != nil {
+			t.Fatalf("ParseCvar failed: %v", err)
+		}
+		if _, err := cvar.GetCVTDeltas(2, []float32{1.0}); err == nil {
+			t.Fatal("expected GetCVTDeltas to reject tuple reading past VariationDataSize")
+		}
+	})
+
+	t.Run("zero_or_empty_peak_scalar_is_zero", func(t *testing.T) {
+		if s := calculateTupleScalar(nil, nil, nil, []float32{1.0}); s != 0 {
+			t.Fatalf("calculateTupleScalar(nil) = %v, want 0", s)
+		}
+		if s := calculateTupleScalar([]float32{0, 0}, nil, nil, []float32{0.5, 0.5}); s != 0 {
+			t.Fatalf("calculateTupleScalar([0,0]) = %v, want 0", s)
+		}
+	})
+}
+
+func TestVar_M08HardeningChecks(t *testing.T) {
+	t.Run("hvar_vvar_dedup_delta_set_index_map", func(t *testing.T) {
+		ivs := buildSimpleItemVariationStore([]int16{10, 20})
+		dsMap := buildDeltaSetIndexMap(0, 1)
+		mapOff := uint32(20 + len(ivs))
+
+		buf := &bytes.Buffer{}
+		writeUint16(buf, 1)
+		writeUint16(buf, 0)
+		writeUint32(buf, 20)
+		writeUint32(buf, mapOff) // adv
+		writeUint32(buf, mapOff) // lsb (duplicate)
+		writeUint32(buf, mapOff) // rsb (duplicate)
+		buf.Write(ivs)
+		buf.Write(dsMap)
+
+		hvar, err := ParseHVAR(&memStream{data: buf.Bytes()})
+		if err != nil {
+			t.Fatalf("ParseHVAR failed: %v", err)
+		}
+		if hvar.AdvanceWidthMapping != hvar.LsbMapping || hvar.AdvanceWidthMapping != hvar.RsbMapping {
+			t.Fatal("expected ParseHVAR to deduplicate identical DeltaSetIndexMap offsets")
+		}
+	})
+
+	t.Run("delta_set_index_map_caps_and_outer_index_overflow", func(t *testing.T) {
+		// Format 1 claiming mapCount > maxDeltaSetIndexMapCount
+		tooMany := []byte{1, 0x00, 0x00, 0x20, 0x00, 0x00}
+		if _, err := ParseDeltaSetIndexMap(&memStream{data: tooMany}, 0); err == nil {
+			t.Fatal("expected oversized DeltaSetIndexMap mapCount to fail")
+		}
+		// entrySize=4 (0x30), innerIndexBitCount=1 (0x00) -> outerIndex can exceed 0xFFFF!
+		outerOverflow := []byte{0, 0x30, 0, 1, 0x01, 0x00, 0x00, 0x00}
+		if _, err := ParseDeltaSetIndexMap(&memStream{data: outerOverflow}, 0); err == nil {
+			t.Fatal("expected DeltaSetIndexMap outerIndex > 0xFFFF to fail")
+		}
+	})
+
+	t.Run("avar_truncated_axis_count_rejected", func(t *testing.T) {
+		// 8-byte header claiming 65535 axes
+		hdr := []byte{0, 1, 0, 0, 0, 0, 0xFF, 0xFF}
+		if _, err := ParseAvar(&memStream{data: hdr}); err == nil {
+			t.Fatal("expected ParseAvar to reject truncated axis segment maps")
+		}
+	})
+
+	t.Run("nil_fvar_normalize_overflow_point_count_and_round_clamp", func(t *testing.T) {
+		ve := NewVariationEngine(nil, nil, nil, nil)
+		if len(ve.Axes) != 0 {
+			t.Fatalf("expected 0 axes for nil fvar, got %d", len(ve.Axes))
+		}
+		axis := AxisRecord{
+			MinValue:     Fixed(math.MinInt32),
+			DefaultValue: Fixed(math.MaxInt32),
+			MaxValue:     Fixed(math.MaxInt32),
+		}
+		gotNorm := ve.normalize(Fixed(math.MinInt32), axis)
+		if math.Abs(float64(gotNorm)-(-1.0)) > 1e-5 {
+			t.Fatalf("normalize(MinInt32) = %v, want -1.0 without int32 overflow", gotNorm)
+		}
+
+		// 2-byte zero point count 0x80 0x00 -> all points (nil slice)
+		pts, next, err := unpackVariationPointIndices(&memStream{data: []byte{0x80, 0x00}}, 0)
+		if err != nil || pts != nil || next != 2 {
+			t.Fatalf("unpackVariationPointIndices(0x80,0x00) = (%v, %d, %v), want (nil, 2, nil)", pts, next, err)
+		}
+
+		if got := roundVariationDelta64(1e20); got != math.MaxInt32 {
+			t.Fatalf("roundVariationDelta64(+1e20) = %d, want MaxInt32", got)
+		}
+		if got := roundVariationDelta64(-1e20); got != math.MinInt32 {
+			t.Fatalf("roundVariationDelta64(-1e20) = %d, want MinInt32", got)
+		}
+	})
 }

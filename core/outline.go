@@ -1,8 +1,9 @@
 package core
 
 import (
+	"math"
+
 	"github.com/dh-kam/freetype-go/api"
-	ftmath "github.com/dh-kam/freetype-go/math"
 )
 
 // Outline implements api.Outline.
@@ -62,28 +63,54 @@ func OutlineFlags(outline api.Outline) int {
 	return 0
 }
 
+func clampInt64ToInt32(v int64) int32 {
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if v < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(v)
+}
+
+func mulFix64(a, b int32) int64 {
+	prod := int64(a) * int64(b)
+	if prod >= 0 {
+		return (prod + 0x8000) >> 16
+	}
+	return -((-prod + 0x8000) >> 16)
+}
+
 func (o *Outline) Scale(xScale, yScale int32) {
+	if o == nil {
+		return
+	}
 	for i := range o.Points {
-		o.Points[i].X = ftmath.MulFix(o.Points[i].X, xScale)
-		o.Points[i].Y = ftmath.MulFix(o.Points[i].Y, yScale)
+		o.Points[i].X = clampInt64ToInt32(mulFix64(o.Points[i].X, xScale))
+		o.Points[i].Y = clampInt64ToInt32(mulFix64(o.Points[i].Y, yScale))
 	}
 }
 
 func (o *Outline) Translate(x, y int32) {
+	if o == nil {
+		return
+	}
 	for i := range o.Points {
-		o.Points[i].X += x
-		o.Points[i].Y += y
+		o.Points[i].X = clampInt64ToInt32(int64(o.Points[i].X) + int64(x))
+		o.Points[i].Y = clampInt64ToInt32(int64(o.Points[i].Y) + int64(y))
 	}
 }
 
 func (o *Outline) Transform(matrix *api.Matrix) {
-	if matrix == nil {
+	if o == nil || matrix == nil {
 		return
 	}
 	for i := range o.Points {
 		x := o.Points[i].X
 		y := o.Points[i].Y
-		o.Points[i].X = int32((int64(x)*int64(matrix.XX) + int64(y)*int64(matrix.XY)) >> 16)
-		o.Points[i].Y = int32((int64(x)*int64(matrix.YX) + int64(y)*int64(matrix.YY)) >> 16)
+		nx := mulFix64(x, matrix.XX) + mulFix64(y, matrix.XY)
+		ny := mulFix64(x, matrix.YX) + mulFix64(y, matrix.YY)
+		o.Points[i].X = clampInt64ToInt32(nx)
+		o.Points[i].Y = clampInt64ToInt32(ny)
 	}
 }

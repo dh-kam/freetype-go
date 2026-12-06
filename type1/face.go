@@ -170,6 +170,9 @@ func (f *Face) SetBlendCoordinates(coords []float64) error {
 	if err != nil {
 		return err
 	}
+	if err := f.font.MultipleMasters.ValidateWeights(weights); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.applyWeightVectorLocked(weights)
@@ -184,6 +187,9 @@ func (f *Face) SetDesignCoordinates(coords []float64) error {
 	}
 	weights, err := f.font.MultipleMasters.WeightsForDesignCoords(coords)
 	if err != nil {
+		return err
+	}
+	if err := f.font.MultipleMasters.ValidateWeights(weights); err != nil {
 		return err
 	}
 	f.mu.Lock()
@@ -272,7 +278,7 @@ func (f *Face) SetPixelSizes(width, height int) error {
 	if height == 0 {
 		height = width
 	}
-	if width == 0 || height == 0 || width > 1<<25 || height > 1<<25 {
+	if width == 0 || height == 0 || width >= 1<<25 || height >= 1<<25 {
 		return errors.New("invalid Type 1 pixel size")
 	}
 	f.mu.Lock()
@@ -488,6 +494,9 @@ func (gs *GlyphSlot) GetOutline() api.Outline {
 }
 
 func (gs *GlyphSlot) SetOutline(outline api.Outline) {
+	if gs == nil {
+		return
+	}
 	if o, ok := outline.(*core.Outline); ok {
 		gs.outline = o
 	}
