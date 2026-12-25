@@ -104,14 +104,19 @@ func (f *Face) scaleCVT() error {
 		f.scaledCVT = nil
 		return nil
 	}
-	cvt := make([]int32, len(f.cvt))
-	copy(cvt, f.cvt)
-	if f.varEngine != nil {
+	cvt := f.cvt
+	if f.varEngine != nil && f.varEngine.Cvar != nil {
+		cvt = make([]int32, len(f.cvt))
+		copy(cvt, f.cvt)
 		if err := f.varEngine.ApplyCVTDeltas(cvt); err != nil {
 			return err
 		}
 	}
-	f.scaledCVT = make([]int32, len(f.cvt))
+	if cap(f.scaledCVT) < len(f.cvt) {
+		f.scaledCVT = make([]int32, len(f.cvt))
+	} else {
+		f.scaledCVT = f.scaledCVT[:len(f.cvt)]
+	}
 	cvtScale266 := f.ttMetricsScale266()
 	cvtScale := cvtScale266 >> 6
 	for i, v := range cvt {

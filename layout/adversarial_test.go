@@ -3,6 +3,7 @@ package layout
 import (
 	"encoding/binary"
 	"testing"
+	"time"
 )
 
 func TestGSUB_ExtensionLookupBeyond64KB(t *testing.T) {
@@ -671,4 +672,587 @@ func TestBiDi_AdversarialUnmatchedFSIAndIsolateRunsLinearAndCorrect(t *testing.T
 		}
 	}
 	ReorderCombiningMarks(marks)
+}
+
+func TestParseGDEF_AdversarialOverlappingMarkGlyphSetsBudget(t *testing.T) {
+	// C1.1: Many distinct Coverage offsets overlapping the SAME large glyph/range array.
+	// Offset-keyed covCache[covOff] alone cannot catch overlapping headers; cumulative
+	// entry budget must reject both Format 1 and Format 2 amplification cleanly.
+	t.Run("Format1Overlapping", func(t *testing.T) {
+		const numSets = 100
+		const glyphsPerSet = 4000 // 100 * 4000 = 400,000 > maxGDEFMarkGlyphSetTotalEntries (262,144)
+		headersStart := 4 + numSets*4
+		// Place 100 distinct 4-byte headers (format=1, count=4000), each shifted by 4 bytes,
+		// followed by enough payload bytes for all of them to overlap cleanly.
+		data := make([]byte, headersStart+numSets*4+glyphsPerSet*2+16)
+		binary.BigEndian.PutUint16(data[0:2], 1)
+		binary.BigEndian.PutUint16(data[2:4], numSets)
+		for i := 0; i < numSets; i++ {
+			off := headersStart + i*4
+			binary.BigEndian.PutUint32(data[4+i*4:8+i*4], uint32(off))
+			binary.BigEndian.PutUint16(data[off:off+2], 1)
+			binary.BigEndian.PutUint16(data[off+2:off+4], glyphsPerSet)
+		}
+		if _, err := parseMarkGlyphSets(data, 0); err == nil {
+			t.Fatal("expected parseMarkGlyphSets to reject overlapping Format 1 coverages exceeding entry budget")
+		}
+	})
+
+	t.Run("Format2Overlapping", func(t *testing.T) {
+		const numSets = 100
+		const rangesPerSet = 4000 // 100 * 4000 = 400,000 > maxGDEFMarkGlyphSetTotalEntries
+		headersStart := 4 + numSets*4
+		data := make([]byte, headersStart+numSets*4+rangesPerSet*6+16)
+		binary.BigEndian.PutUint16(data[0:2], 1)
+		binary.BigEndian.PutUint16(data[2:4], numSets)
+		for i := 0; i < numSets; i++ {
+			off := headersStart + i*4
+			binary.BigEndian.PutUint32(data[4+i*4:8+i*4], uint32(off))
+			binary.BigEndian.PutUint16(data[off:off+2], 2)
+			binary.BigEndian.PutUint16(data[off+2:off+4], rangesPerSet)
+		}
+		if _, err := parseMarkGlyphSets(data, 0); err == nil {
+			t.Fatal("expected parseMarkGlyphSets to reject overlapping Format 2 coverages exceeding range budget")
+		}
+	})
+}
+
+func TestLayout_AdversarialContextOverlappingRulesElementBudget(t *testing.T) {
+	// C1.2: Craft Context/ChainingContext Format 1 & 2 subtables with 100 distinct
+	// overlapping rule offsets, each declaring 4000 elements (> 131072 total).
+	// Parsing must cap total allocated elements both per subtable and across table cache.
+	const numRules = 100
+	const elemsPerRule = 4000
+
+	buildContextOverlapping := func(format uint16, chained bool) []byte {
+		headerSize := 6
+		if format == 2 && !chained {
+			headerSize = 8
+		} else if format == 2 && chained {
+			headerSize = 12
+		}
+		covOff := headerSize + 2
+		ruleSetOff := covOff + 6
+		rulesStart := ruleSetOff + 2 + numRules*2
+		stride := 4
+		if chained {
+			stride = 8
+		}
+		data := make([]byte, rulesStart+numRules*stride+elemsPerRule*4+64)
+		binary.BigEndian.PutUint16(data[0:2], format)
+		binary.BigEndian.PutUint16(data[2:4], uint16(covOff))
+		if format == 1 {
+			binary.BigEndian.PutUint16(data[4:6], 1) // 1 RuleSet
+			binary.BigEndian.PutUint16(data[6:8], uint16(ruleSetOff))
+		} else if !chained {
+			binary.BigEndian.PutUint16(data[4:6], 0)
+			binary.BigEndian.PutUint16(data[6:8], 1)
+			binary.BigEndian.PutUint16(data[8:10], uint16(ruleSetOff))
+		} else {
+			binary.BigEndian.PutUint16(data[4:6], 0)
+			binary.BigEndian.PutUint16(data[6:8], 0)
+			binary.BigEndian.PutUint16(data[8:10], 0)
+			binary.BigEndian.PutUint16(data[10:12], 1)
+			binary.BigEndian.PutUint16(data[12:14], uint16(ruleSetOff))
+		}
+		putCoverageFormat1(data, covOff, 10)
+		binary.BigEndian.PutUint16(data[ruleSetOff:ruleSetOff+2], numRules)
+		for i := 0; i < numRules; i++ {
+			rOff := rulesStart + i*stride
+			binary.BigEndian.PutUint16(data[ruleSetOff+2+i*2:ruleSetOff+4+i*2], uint16(rOff-ruleSetOff))
+			if !chained {
+				// glyphCount = elemsPerRule, substCount = 0
+				binary.BigEndian.PutUint16(data[rOff:rOff+2], elemsPerRule)
+				binary.BigEndian.PutUint16(data[rOff+2:rOff+4], 0)
+			} else {
+				// backCount=0, inputCount=elemsPerRule, lookCount=0, substCount=0
+				// Note: for chaining rules, put distinct offsets inside a shared large zero array
+				// by setting backCount=elemsPerRule, inputCount=1 (at offset +2+elemsPerRule*2), etc.
+				// Here lay out non-overlapping headers with overlapping zero tails via backCount=0:
+				// actually backCount = elemsPerRule - i*4 so each header sits cleanly at rOff and
+				// lands on inputCount=1 at a shared marker!
+				targetInputPos := rulesStart + numRules*stride + elemsPerRule*2
+				backWords := (targetInputPos - (rOff + 2)) / 2
+				binary.BigEndian.PutUint16(data[rOff:rOff+2], uint16(backWords))
+				binary.BigEndian.PutUint16(data[targetInputPos:targetInputPos+2], 1) // inputCount=1
+			}
+		}
+		return data
+	}
+
+	cases := []struct {
+		name    string
+		format  uint16
+		chained bool
+	}{
+		{"ContextF1", 1, false},
+		{"ContextF2", 2, false},
+		{"ChainContextF1", 1, true},
+		{"ChainContextF2", 2, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := buildContextOverlapping(tc.format, tc.chained)
+			meta := newLayoutMetaCache()
+			var st parsedContextSubtable
+			var ok bool
+			if tc.chained {
+				st, ok = parseChainingContextSubtableDataCached(data, 0, &meta)
+			} else {
+				st, ok = parseContextSubtableDataCached(data, 0, &meta)
+			}
+			if !ok {
+				t.Fatalf("expected partial bounded parse to succeed before hitting budget")
+			}
+			totalElems := 0
+			for _, r := range st.ruleSets[0] {
+				totalElems += len(r.backtrack) + len(r.input) + len(r.lookahead) + len(r.substRecords)
+			}
+			if totalElems > maxContextSubtableElements {
+				t.Fatalf("parsed %d elements, exceeds maxContextSubtableElements (%d)", totalElems, maxContextSubtableElements)
+			}
+			if len(st.ruleSets[0]) >= numRules {
+				t.Fatalf("expected budget cap to stop parsing before all %d overlapping rules, got %d", numRules, len(st.ruleSets[0]))
+			}
+		})
+	}
+
+	// Table-wide element budget across multiple subtables sharing meta cache.
+	data := buildContextOverlapping(1, false)
+	meta := newLayoutMetaCache()
+	parsedCount := 0
+	for i := 0; i < 10; i++ {
+		if _, ok := parseContextSubtableDataCached(data, 0, &meta); ok {
+			parsedCount++
+		}
+	}
+	if meta.remainingContextElements < 0 {
+		t.Fatalf("negative remainingContextElements: %d", meta.remainingContextElements)
+	}
+	if parsedCount >= 10 {
+		t.Fatalf("expected table-wide context element budget to cap repeated subtable parses, parsed %d/10", parsedCount)
+	}
+}
+
+func TestLayout_AdversarialCrossSubtableCoverageClassDefCachingAndBudget(t *testing.T) {
+	// C1.3: Multiple subtables in GSUB & GPOS referencing the SAME Coverage/ClassDef
+	// must share the cached table-level instances; overlapping distinct offsets exceeding
+	// maxTableMetaEntries must be bounded without OOM.
+	data := make([]byte, 256)
+	covOff := 120
+	cdOff := 160
+	putCoverageFormat1(data, covOff, 10, 20, 30)
+	putClassDefFormat1(data, cdOff, 10, []uint16{1, 2})
+
+	// Two GSUB SingleSubst Format 1 subtables at 0 and 8 both pointing to covOff.
+	for i, off := range []int{0, 8} {
+		binary.BigEndian.PutUint16(data[off:off+2], 1)
+		binary.BigEndian.PutUint16(data[off+2:off+4], uint16(covOff-off))
+		binary.BigEndian.PutUint16(data[off+4:off+6], uint16(i+1))
+	}
+	gsub := &GSUB{
+		Data:       data,
+		LookupList: &LookupList{Lookups: []*LookupTable{{Type: 1, SubtableOffsets: []uint16{0, 8}}}},
+	}
+	stGSUB := gsub.getSingleSubstSubtables(gsub.LookupList.Lookups[0])
+	if len(stGSUB) != 2 || stGSUB[0].coverage != stGSUB[1].coverage {
+		t.Fatal("expected GSUB subtables sharing a Coverage offset to share the same cached CoverageTable")
+	}
+
+	// Two GPOS PairPos Format 2 subtables at 20 and 40 sharing covOff and cdOff.
+	for _, off := range []int{20, 40} {
+		binary.BigEndian.PutUint16(data[off:off+2], 2)
+		binary.BigEndian.PutUint16(data[off+2:off+4], uint16(covOff-off))
+		binary.BigEndian.PutUint16(data[off+4:off+6], 0) // valFormat1
+		binary.BigEndian.PutUint16(data[off+6:off+8], 0) // valFormat2
+		binary.BigEndian.PutUint16(data[off+8:off+10], uint16(cdOff-off))
+		binary.BigEndian.PutUint16(data[off+10:off+12], uint16(cdOff-off))
+		binary.BigEndian.PutUint16(data[off+12:off+14], 2)
+		binary.BigEndian.PutUint16(data[off+14:off+16], 2)
+	}
+	gpos := &GPOS{
+		Data:       data,
+		LookupList: &LookupList{Lookups: []*LookupTable{{Type: 2, SubtableOffsets: []uint16{20, 40}}}},
+	}
+	stGPOS := gpos.getPairPosSubtables(gpos.LookupList.Lookups[0])
+	if len(stGPOS) != 2 || stGPOS[0].coverage != stGPOS[1].coverage || stGPOS[0].classDef1 != stGPOS[1].classDef2 {
+		t.Fatal("expected GPOS subtables sharing Coverage/ClassDef offsets to share cached instances")
+	}
+
+	// Overlapping distinct Coverage offsets exceeding maxTableMetaEntries must fail once budget runs out.
+	const numCovs = 300
+	const glyphsPerCov = 5000 // 300 * 5000 = 1.5M > maxTableMetaEntries (1M)
+	bigData := make([]byte, numCovs*6+numCovs*4+glyphsPerCov*2+32)
+	covBase := numCovs * 6
+	subOffs := make([]int, numCovs)
+	for i := 0; i < numCovs; i++ {
+		stOff := i * 6
+		cOff := covBase + i*4
+		subOffs[i] = stOff
+		binary.BigEndian.PutUint16(bigData[stOff:stOff+2], 1)
+		binary.BigEndian.PutUint16(bigData[stOff+2:stOff+4], uint16(cOff-stOff))
+		binary.BigEndian.PutUint16(bigData[stOff+4:stOff+6], 1)
+		binary.BigEndian.PutUint16(bigData[cOff:cOff+2], 1)
+		binary.BigEndian.PutUint16(bigData[cOff+2:cOff+4], glyphsPerCov)
+	}
+	bigGSUB := &GSUB{
+		Data:       bigData,
+		LookupList: &LookupList{Lookups: []*LookupTable{{Type: 1, subtableOffsets: subOffs}}},
+	}
+	parsedSubs := bigGSUB.getSingleSubstSubtables(bigGSUB.LookupList.Lookups[0])
+	if len(parsedSubs) >= numCovs {
+		t.Fatalf("expected table-level coverage entry budget to reject amplification, parsed %d/%d", len(parsedSubs), numCovs)
+	}
+}
+
+func TestLayout_AdversarialFeatureAndScriptAliasingBounded(t *testing.T) {
+	// C1.4: 4000 FeatureRecords all aliasing a single FeatureTable with 1000 lookup refs,
+	// plus aliased ScriptList / LangSys / RuleSet in CollectOutputGlyphsForScripts.
+	const numFeats = 4000
+	const lookupsPerFeat = 1000
+
+	featOff := 64
+	data := make([]byte, featOff+4+lookupsPerFeat*2+64)
+	binary.BigEndian.PutUint16(data[featOff:featOff+2], 0)
+	binary.BigEndian.PutUint16(data[featOff+2:featOff+4], lookupsPerFeat)
+	for i := 0; i < lookupsPerFeat; i++ {
+		binary.BigEndian.PutUint16(data[featOff+4+i*2:featOff+6+i*2], 0)
+	}
+
+	// SingleSubst at 0: 10 -> 11
+	binary.BigEndian.PutUint16(data[0:2], 1)
+	binary.BigEndian.PutUint16(data[2:4], 6)
+	binary.BigEndian.PutUint16(data[4:6], 1)
+	putCoverageFormat1(data, 6, 10)
+
+	// ScriptTable at 20 with 1 default LangSys at 32 referencing features 0..99
+	scriptOff := 20
+	langSysOff := 32
+	binary.BigEndian.PutUint16(data[scriptOff:scriptOff+2], uint16(langSysOff-scriptOff))
+	binary.BigEndian.PutUint16(data[scriptOff+2:scriptOff+4], 0)
+	binary.BigEndian.PutUint16(data[langSysOff:langSysOff+2], 0)
+	binary.BigEndian.PutUint16(data[langSysOff+2:langSysOff+4], noRequiredFeature)
+	binary.BigEndian.PutUint16(data[langSysOff+4:langSysOff+6], 1)
+	binary.BigEndian.PutUint16(data[langSysOff+6:langSysOff+8], 0)
+
+	features := make([]FeatureRecord, numFeats)
+	featIndices := make([]int, numFeats)
+	for i := 0; i < numFeats; i++ {
+		features[i] = FeatureRecord{Tag: 0x6c696761, Offset: featOff}
+		featIndices[i] = i
+	}
+	scripts := make([]ScriptRecord, 2000)
+	for i := range scripts {
+		scripts[i] = ScriptRecord{Tag: TagScriptArab, Offset: scriptOff}
+	}
+
+	gsub := &GSUB{
+		Data:        data,
+		ScriptList:  &ScriptList{Scripts: scripts},
+		FeatureList: &FeatureList{Features: features},
+		LookupList:  &LookupList{Lookups: []*LookupTable{{Type: 1, SubtableOffsets: []uint16{0}}}},
+	}
+
+	start := time.Now()
+	got := gsub.SubstituteFeatures([]int{10}, featIndices)
+	if len(got) != 1 || got[0] != 11 {
+		t.Fatalf("SubstituteFeatures = %v, want [11]", got)
+	}
+	budget := 100
+	gotRun, _ := gsub.SubstituteRunDetailedWithBudget([]int{10}, TagScriptArab, DirRTL, nil, 0, &budget)
+	if len(gotRun) != 1 {
+		t.Fatalf("SubstituteRunDetailedWithBudget len = %d, want 1", len(gotRun))
+	}
+	collected := gsub.CollectOutputGlyphsForScripts([]uint32{TagScriptArab})
+	if len(collected) != 1 || collected[0] != 11 {
+		t.Fatalf("CollectOutputGlyphsForScripts = %v, want [11]", collected)
+	}
+
+	// Same aliased features on GPOS.
+	gpos := &GPOS{
+		Data:        data,
+		ScriptList:  &ScriptList{Scripts: scripts},
+		FeatureList: &FeatureList{Features: features},
+		LookupList:  &LookupList{Lookups: []*LookupTable{{Type: 1, SubtableOffsets: []uint16{0}}}},
+	}
+	pos := make([]GlyphPosition, 1)
+	gposBudget := 100
+	gpos.PositionDefaultDetailedForRunWithLigCompsBudgetInto([]int{10}, nil, TagScriptArab, DirLTR, pos, &gposBudget)
+	gpos.PositionFeaturesDetailedInto([]int{10}, featIndices, pos)
+
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("aliased feature/script traversal took too long: %v", elapsed)
+	}
+}
+
+func TestLayout_AdversarialUnsortedCoverageAndClassDefBinarySearch(t *testing.T) {
+	// H11: Unsorted/overlapping CoverageFormat1, CoverageFormat2, and ClassDefFormat2
+	// must build a sorted index at parse time, preserve first-match semantics, and run in O(log N).
+	t.Run("CoverageFormat1", func(t *testing.T) {
+		const n = 4096
+		data := make([]byte, 4+n*2)
+		binary.BigEndian.PutUint16(data[0:2], 1)
+		binary.BigEndian.PutUint16(data[2:4], n)
+		// Reverse order with duplicate glyph 100 appearing at index 10 and index 500.
+		for i := 0; i < n; i++ {
+			g := uint16(n - i)
+			if i == 10 || i == 500 {
+				g = 100
+			}
+			binary.BigEndian.PutUint16(data[4+i*2:6+i*2], g)
+		}
+		cov, err := parseCoverage(data, 0)
+		if err != nil {
+			t.Fatalf("parseCoverage Format1 failed: %v", err)
+		}
+		// Duplicate glyph 100 must return its FIRST index (10).
+		if got := cov.GetIndex(100); got != 10 {
+			t.Fatalf("GetIndex(100) = %d, want 10 (first occurrence)", got)
+		}
+		if got := cov.GetIndex(n); got != 0 {
+			t.Fatalf("GetIndex(%d) = %d, want 0", n, got)
+		}
+		if got := cov.GetIndex(9999); got != -1 {
+			t.Fatalf("GetIndex(9999) = %d, want -1", got)
+		}
+	})
+
+	t.Run("CoverageFormat2Overlapping", func(t *testing.T) {
+		// Unsorted + overlapping ranges:
+		// range 0: [50..60] startCov=100
+		// range 1: [40..55] startCov=200 (overlaps 50..55, but range 0 has priority!)
+		// range 2: [80..70] invalid inverted range (must be ignored)
+		// range 3: [10..20] startCov=0
+		ranges := []RangeRecord{
+			{Start: 50, End: 60, StartCoverageIndex: 100},
+			{Start: 40, End: 55, StartCoverageIndex: 200},
+			{Start: 80, End: 70, StartCoverageIndex: 300},
+			{Start: 10, End: 20, StartCoverageIndex: 0},
+		}
+		data := make([]byte, 4+len(ranges)*6)
+		binary.BigEndian.PutUint16(data[0:2], 2)
+		binary.BigEndian.PutUint16(data[2:4], uint16(len(ranges)))
+		for i, r := range ranges {
+			binary.BigEndian.PutUint16(data[4+i*6:6+i*6], r.Start)
+			binary.BigEndian.PutUint16(data[6+i*6:8+i*6], r.End)
+			binary.BigEndian.PutUint16(data[8+i*6:10+i*6], r.StartCoverageIndex)
+		}
+		cov, err := parseCoverage(data, 0)
+		if err != nil {
+			t.Fatalf("parseCoverage Format2 failed: %v", err)
+		}
+		// Compare against reference linear scan for every glyph 0..100.
+		ref := func(g int) int {
+			for _, r := range ranges {
+				if g >= int(r.Start) && g <= int(r.End) {
+					return int(r.StartCoverageIndex) + (g - int(r.Start))
+				}
+			}
+			return -1
+		}
+		for g := 0; g <= 100; g++ {
+			if got, want := cov.GetIndex(g), ref(g); got != want {
+				t.Fatalf("CoverageFormat2 GetIndex(%d) = %d, want %d", g, got, want)
+			}
+		}
+	})
+
+	t.Run("ClassDefFormat2Overlapping", func(t *testing.T) {
+		ranges := []ClassRangeRecord{
+			{Start: 50, End: 60, Class: 3},
+			{Start: 45, End: 55, Class: 0}, // class 0 earlier than range 2 must still override range 2 on [45..49]!
+			{Start: 40, End: 65, Class: 7},
+			{Start: 90, End: 80, Class: 9}, // inverted, ignored
+			{Start: 5, End: 10, Class: 2},
+		}
+		data := make([]byte, 4+len(ranges)*6)
+		binary.BigEndian.PutUint16(data[0:2], 2)
+		binary.BigEndian.PutUint16(data[2:4], uint16(len(ranges)))
+		for i, r := range ranges {
+			binary.BigEndian.PutUint16(data[4+i*6:6+i*6], r.Start)
+			binary.BigEndian.PutUint16(data[6+i*6:8+i*6], r.End)
+			binary.BigEndian.PutUint16(data[8+i*6:10+i*6], r.Class)
+		}
+		cd, err := parseClassDef(data, 0)
+		if err != nil {
+			t.Fatalf("parseClassDef Format2 failed: %v", err)
+		}
+		ref := func(g int) int {
+			for _, r := range ranges {
+				if g >= int(r.Start) && g <= int(r.End) {
+					return int(r.Class)
+				}
+			}
+			return 0
+		}
+		for g := 0; g <= 100; g++ {
+			if got, want := cd.GetClass(g), ref(g); got != want {
+				t.Fatalf("ClassDefFormat2 GetClass(%d) = %d, want %d", g, got, want)
+			}
+		}
+	})
+}
+
+func TestGSUB_AdversarialNestedSliceCopyAndPreCapAllocationAndBudget(t *testing.T) {
+	// H11:
+	// 1. Nested MultipleSubst with len(replacement)==1 updates in-place (no full buffer copy).
+	// 2. MultipleSubst with huge glyphCount > maxReplacementLen is rejected BEFORE allocating.
+	// 3. Nested MultipleSubst with length change charges tail-copy cost and terminates quickly on large buffer.
+	// 4. Context matching with thousands of ignored glyphs charges budget in next/prevLookupGlyphIndex.
+	data := make([]byte, 128)
+
+	// Subtable 0 at 0: ChainingContext Format 3 matching [10] -> calls Lookup 1 (MultipleSubst 1->1)
+	binary.BigEndian.PutUint16(data[0:2], 3)
+	binary.BigEndian.PutUint16(data[2:4], 0)
+	binary.BigEndian.PutUint16(data[4:6], 1)
+	binary.BigEndian.PutUint16(data[6:8], 16) // cov at 16
+	binary.BigEndian.PutUint16(data[8:10], 0)
+	binary.BigEndian.PutUint16(data[10:12], 1)
+	binary.BigEndian.PutUint16(data[12:14], 0)
+	binary.BigEndian.PutUint16(data[14:16], 1) // Lookup 1
+	putCoverageFormat1(data, 16, 10)
+
+	// Subtable 1 at 32: MultipleSubst 10 -> [11] (len 1 in-place fast path)
+	binary.BigEndian.PutUint16(data[32:34], 1)
+	binary.BigEndian.PutUint16(data[34:36], 8)  // cov at 40
+	binary.BigEndian.PutUint16(data[36:38], 1)  // seqCount
+	binary.BigEndian.PutUint16(data[38:40], 14) // seq at 46
+	putCoverageFormat1(data, 40, 10)
+	binary.BigEndian.PutUint16(data[46:48], 1)
+	binary.BigEndian.PutUint16(data[48:50], 11)
+
+	// Subtable 2 at 64: MultipleSubst 10 -> [10, 10] (length-changing)
+	binary.BigEndian.PutUint16(data[64:66], 1)
+	binary.BigEndian.PutUint16(data[66:68], 8)  // cov at 72
+	binary.BigEndian.PutUint16(data[68:70], 1)  // seqCount
+	binary.BigEndian.PutUint16(data[70:72], 14) // seq at 78
+	putCoverageFormat1(data, 72, 10)
+	binary.BigEndian.PutUint16(data[78:80], 2)
+	binary.BigEndian.PutUint16(data[80:82], 10)
+	binary.BigEndian.PutUint16(data[82:84], 10)
+
+	// Subtable 3 at 96: ChainingContext Format 3 matching [10] -> calls Lookup 2 (expanding)
+	binary.BigEndian.PutUint16(data[96:98], 3)
+	binary.BigEndian.PutUint16(data[98:100], 0)
+	binary.BigEndian.PutUint16(data[100:102], 1)
+	binary.BigEndian.PutUint16(data[102:104], 16) // cov at 112
+	binary.BigEndian.PutUint16(data[104:106], 0)
+	binary.BigEndian.PutUint16(data[106:108], 1)
+	binary.BigEndian.PutUint16(data[108:110], 0)
+	binary.BigEndian.PutUint16(data[110:112], 2) // Lookup 2
+	putCoverageFormat1(data, 112, 10)
+
+	lCtx1 := &LookupTable{Type: 6, SubtableOffsets: []uint16{0}}
+	lMult1 := &LookupTable{Type: 2, SubtableOffsets: []uint16{32}}
+	lMult2 := &LookupTable{Type: 2, SubtableOffsets: []uint16{64}}
+	lCtx2 := &LookupTable{Type: 6, SubtableOffsets: []uint16{96}}
+	lExt := &LookupTable{Type: 7, SubtableOffsets: []uint16{}} // test empty ext cache
+
+	gsub := &GSUB{
+		Data:       data,
+		LookupList: &LookupList{Lookups: []*LookupTable{lCtx1, lMult1, lMult2, lCtx2, lExt}},
+	}
+
+	// Verify 1->1 nested MultipleSubst produces exact result.
+	in := make([]int, 500)
+	for i := range in {
+		in[i] = 10
+	}
+	out := gsub.applyLookup(lCtx1, in)
+	if len(out) != 500 || out[0] != 11 || out[499] != 11 {
+		t.Fatalf("nested 1->1 MultipleSubst failed: len=%d first=%d last=%d", len(out), out[0], out[len(out)-1])
+	}
+
+	// Verify tail-copy cost charges session.opsLeft on length-changing nested MultipleSubst.
+	session := newGSUBSession(4096)
+	session.opsLeft = 100
+	bigIn := make([]int, 4096)
+	bigIn[0] = 10
+	res := gsub.applyContextLookupAt(lMult2, bigIn, 0, len(bigIn), 0, session)
+	if res.matched {
+		t.Fatalf("expected length-changing nested MultipleSubst with huge tail and small budget (100) to be rejected by tail-copy budget")
+	}
+
+	// Verify MultipleSubst rejects glyphCount > maxReplacementLen BEFORE allocating.
+	hugeMult := make([]byte, 14+2+60000*2)
+	binary.BigEndian.PutUint16(hugeMult[0:2], 1)
+	binary.BigEndian.PutUint16(hugeMult[2:4], 8)
+	binary.BigEndian.PutUint16(hugeMult[4:6], 1)
+	binary.BigEndian.PutUint16(hugeMult[6:8], 14)
+	putCoverageFormat1(hugeMult, 8, 10)
+	binary.BigEndian.PutUint16(hugeMult[14:16], 60000)
+	hugeGSUB := &GSUB{
+		Data:       hugeMult,
+		LookupList: &LookupList{Lookups: []*LookupTable{{Type: 2, SubtableOffsets: []uint16{0}}}},
+	}
+	subs := hugeGSUB.getMultipleSubstSubtables(hugeGSUB.LookupList.Lookups[0])
+	if repl, ok := hugeGSUB.firstMultipleSubstitutionFrom(subs, 10, 100, newGSUBSession(1)); ok || repl != nil {
+		t.Fatalf("expected firstMultipleSubstitutionFrom to reject glyphCount 60000 > maxReplacementLen 100")
+	}
+
+	// Verify ignored-glyph scan in nextLookupGlyphIndexBudgeted / matchIndexesBudgeted consumes ops.
+	gdef := &GDEF{
+		GlyphClassDef: &ClassDefFormat1{StartGlyph: 50, Classes: []uint16{gdefGlyphClassMark}},
+	}
+	ignoreMarksLookup := &LookupTable{Flag: lookupFlagIgnoreMarks}
+	glyphsWithMarks := make([]int, 5000)
+	glyphsWithMarks[0] = 10
+	for i := 1; i < len(glyphsWithMarks)-1; i++ {
+		glyphsWithMarks[i] = 50 // mark (ignored)
+	}
+	glyphsWithMarks[len(glyphsWithMarks)-1] = 20
+	ops := 50
+	rule := &contextSubstRule{
+		input: []glyphMatcher{exactGlyphMatcher(10), exactGlyphMatcher(20)},
+	}
+	if _, ok := rule.matchIndexesBudgeted(gdef, ignoreMarksLookup, glyphsWithMarks, 0, len(glyphsWithMarks), &ops); ok {
+		t.Fatal("expected matchIndexesBudgeted to stop when ops budget is exhausted while skipping ignored glyphs")
+	}
+	if ops != 0 {
+		t.Fatalf("expected ops to be drained to 0, got %d", ops)
+	}
+}
+
+func TestGPOS_Adversarial32BitOverflowSafety(t *testing.T) {
+	// L-GPOS32: Large index * count products (which could overflow signed 32-bit int)
+	// must safely fail bounds checks using uint64 arithmetic without panicking.
+	data := make([]byte, 32)
+	// BaseArray / Mark2Array / LigatureArray at offset 0 with count = 65535
+	binary.BigEndian.PutUint16(data[0:2], 65535)
+	gpos := &GPOS{Data: data}
+
+	if _, ok := gpos.readBaseArrayAnchor(0, 65534, 65534, 65535); ok {
+		t.Fatal("expected readBaseArrayAnchor with huge index*markClassCount to fail bounds check")
+	}
+	if _, ok := gpos.readMark2ArrayAnchor(0, 65534, 65534, 65535); ok {
+		t.Fatal("expected readMark2ArrayAnchor with huge index*markClassCount to fail bounds check")
+	}
+	// LigatureArray at 0 pointing to LigatureAttach at 4 with componentCount=65535
+	binary.BigEndian.PutUint16(data[2:4], 4)
+	binary.BigEndian.PutUint16(data[4:6], 65535)
+	if _, ok := gpos.readLigatureArrayAnchor(0, 0, 65534, 65534, 65535); ok {
+		t.Fatal("expected readLigatureArrayAnchor with huge component*markClassCount to fail bounds check")
+	}
+
+	// PairPos Format 2 with class1Count=65535, class2Count=65535, class2RecordSize=16.
+	// 65534 * 65535 * 16 = ~68.7 billion (overflows 32-bit int!).
+	st := parsedPairPosSubtable{
+		valid:              true,
+		format:             2,
+		coverage:           &CoverageFormat1{Glyphs: []uint16{10}},
+		valFormat1:         0x000F,
+		valFormat2:         0x000F,
+		valueSize1:         8,
+		valueSize2:         8,
+		class2RecordSize:   16,
+		classDef1:          &ClassDefFormat1{StartGlyph: 10, Classes: []uint16{65534}},
+		classDef2:          &ClassDefFormat1{StartGlyph: 20, Classes: []uint16{65534}},
+		class1Count:        65535,
+		class2Count:        65535,
+		classRecordsOffset: 16,
+	}
+	positions := make([]GlyphPosition, 2)
+	if matched, _ := gpos.applyPairPosSubtablesAt([]parsedPairPosSubtable{st}, []int{10, 20}, positions, 0, 1, newGPOSSession(2)); matched {
+		t.Fatal("expected PairPos Format 2 with huge class product to fail bounds check cleanly")
+	}
 }

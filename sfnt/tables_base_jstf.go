@@ -125,6 +125,9 @@ func (st *baseParseState) consume(n int) error {
 func ParseBASE(s api.Stream) (BASETable, error) {
 	var t BASETable
 	var err error
+	if s == nil {
+		return t, errors.New("nil BASE stream")
+	}
 	if s.Size() < 8 {
 		return t, errors.New("BASE table too short")
 	}
@@ -720,6 +723,9 @@ func (st *jstfParseState) consume(n int) error {
 func ParseJstf(s api.Stream) (JstfTable, error) {
 	var t JstfTable
 	var err error
+	if s == nil {
+		return t, errors.New("nil Jstf stream")
+	}
 	if s.Size() < 6 {
 		return t, errors.New("Jstf table too short")
 	}

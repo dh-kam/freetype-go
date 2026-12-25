@@ -44,9 +44,6 @@ func hintAFCJKOutlineLight(points []api.Vector, tags []byte, contours []int, siz
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= nPts {
-			if end >= 0 && end < nPts {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
@@ -70,9 +67,6 @@ func hintAFCJKOutlineLight(points []api.Vector, tags []byte, contours []int, siz
 	start = 0
 	for _, end := range contours {
 		if end < start || end >= nPts {
-			if end >= 0 && end < nPts {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
@@ -250,9 +244,6 @@ func hintAFCJKAxisFU(
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= nPts {
-			if end >= 0 && end < nPts {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
@@ -305,9 +296,6 @@ func detectAFCJKSegmentsAxisFU(points []api.Vector, tags []byte, contours []int,
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= len(points) {
-			if end >= 0 && end < len(points) {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
@@ -1184,9 +1172,6 @@ func hintAFCJKAxis(
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= nPts {
-			if end >= 0 && end < nPts {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
@@ -1235,9 +1220,6 @@ func detectAFCJKSegmentsAxis(
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= len(origMain) {
-			if end >= 0 && end < len(origMain) {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1

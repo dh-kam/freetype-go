@@ -138,6 +138,37 @@ func TestReadBoundedFontFileGuardsSizeAndRegularFiles(t *testing.T) {
 	}
 }
 
+func TestRunEnforcesConsistentSizeAndRegularFileLimitsForFaceZero(t *testing.T) {
+	dir := t.TempDir()
+	var out bytes.Buffer
+	if err := run([]string{"-font", dir, "-char", "A", "-face-index", "0"}, &out); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("run(dir, face-index=0) err = %v, want regular-file check", err)
+	}
+
+	fontPath := filepath.Join(dir, "square.ttf")
+	fontBytes := buildMinimalCLITTF(t)
+	if err := os.WriteFile(fontPath, fontBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	origCap := maxCLIFontBytes
+	maxCLIFontBytes = int64(len(fontBytes) - 1)
+	t.Cleanup(func() { maxCLIFontBytes = origCap })
+
+	out.Reset()
+	if err := run([]string{"-font", fontPath, "-char", "A", "-face-index", "0"}, &out); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("run(oversized, face-index=0) err = %v, want size limit error", err)
+	}
+	out.Reset()
+	if err := run([]string{"-font", fontPath, "-char", "A", "-face-index", "1"}, &out); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("run(oversized, face-index=1) err = %v, want size limit error", err)
+	}
+	out.Reset()
+	if err := run([]string{"-font", fontPath, "-char", "A", "-face-index", "-1"}, &out); err == nil || !strings.Contains(err.Error(), "invalid face index") {
+		t.Fatalf("run(negative face-index) err = %v, want invalid face index error", err)
+	}
+}
+
 func TestPrintASCIIHandlesPackedMonoAndNegativePitch(t *testing.T) {
 	mono := core.NewBitmapWithPixelMode(4, 2, api.MODE_MONO)
 	mono.SetMonoPixel(0, 0, true)

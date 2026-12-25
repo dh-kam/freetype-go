@@ -36,11 +36,11 @@ type Font struct {
 	HasForceBold     bool
 	LanguageGroup    int
 	HasLanguageGroup bool
-	Subrs           [][]byte
-	OtherSubrsCount int
-	GlyphNames      []string
-	CharStrings     map[string][]byte
-	MultipleMasters *MultipleMasters
+	Subrs            [][]byte
+	OtherSubrsCount  int
+	GlyphNames       []string
+	CharStrings      map[string][]byte
+	MultipleMasters  *MultipleMasters
 }
 
 // ParseFont parses a PFA/PFB Type 1 font far enough to expose dictionaries,
@@ -139,15 +139,15 @@ func splitType1Sections(data []byte) ([]byte, []byte, error) {
 
 func parseType1ClearDict(data []byte, font *Font) {
 	tokens := Lexer(data)
-	if value, ok := tokensAfterName(tokens, "FontName"); ok && len(value) > 0 {
+	if value, ok := tokensAfterName(tokens, "FontName", 1); ok && len(value) > 0 {
 		font.FontName = value[0].Value
 	}
-	if value, ok := tokensAfterName(tokens, "FontMatrix"); ok && len(value) >= 6 {
+	if value, ok := tokensAfterName(tokens, "FontMatrix", 6); ok && len(value) >= 6 {
 		if values, err := parseFloatTokens(value[:6], 6); err == nil {
 			copy(font.FontMatrix[:], values)
 		}
 	}
-	if value, ok := tokensAfterName(tokens, "FontBBox"); ok && len(value) >= 4 {
+	if value, ok := tokensAfterName(tokens, "FontBBox", 4); ok && len(value) >= 4 {
 		if values, err := parseFloatTokens(value[:4], 4); err == nil {
 			copy(font.FontBBox[:], values)
 		}
@@ -179,7 +179,10 @@ func parseType1PrivateDict(data []byte, font *Font) error {
 	return nil
 }
 
-func tokensAfterName(tokens []Token, name string) ([]Token, bool) {
+func tokensAfterName(tokens []Token, name string, maxLen int) ([]Token, bool) {
+	if maxLen <= 0 || maxLen > maxType1ArrayElements {
+		maxLen = maxType1ArrayElements
+	}
 	for i := 0; i < len(tokens); i++ {
 		if tokens[i].Type != "Name" || tokens[i].Value != name || i+1 >= len(tokens) {
 			continue
@@ -208,6 +211,9 @@ func tokensAfterName(tokens []Token, name string) ([]Token, bool) {
 				}
 				if depth == 1 {
 					out = append(out, t)
+					if len(out) >= maxLen {
+						return out, true
+					}
 				}
 			}
 			return out, true
@@ -293,7 +299,10 @@ func parseType1LenIV(data []byte) (int, bool, error) {
 	return lenIV, true, nil
 }
 
-const maxType1Subrs = 65536
+const (
+	maxType1Subrs       = 65536
+	maxType1CharStrings = 65536
+)
 
 func parseType1Subrs(data []byte, lenIV int) ([][]byte, error) {
 	start := findPSToken(data, "/Subrs", 0)
@@ -315,6 +324,7 @@ func parseType1Subrs(data []byte, lenIV int) ([][]byte, error) {
 		}
 	}
 	subrs := make([][]byte, declaredCount)
+	parsedEntries := 0
 	for pos := start; pos < limit; {
 		tok, _, end, ok := readPSToken(data, pos)
 		if !ok {
@@ -337,6 +347,10 @@ func parseType1Subrs(data []byte, lenIV int) ([][]byte, error) {
 			pos = idxEnd
 			continue
 		}
+		if parsedEntries >= maxType1Subrs {
+			return nil, fmt.Errorf("Type 1 Subrs count exceeds limit %d", maxType1Subrs)
+		}
+		parsedEntries++
 		idx, err := strconv.Atoi(idxTok)
 		if err != nil || idx < 0 || idx >= maxType1Subrs {
 			return nil, errors.New("invalid Type 1 Subrs index")
@@ -369,6 +383,7 @@ func parseType1CharStrings(data []byte, lenIV int) (map[string][]byte, []string,
 	}
 	charStrings := make(map[string][]byte)
 	var glyphNames []string
+	parsedEntries := 0
 	for pos := start + len("/CharStrings"); pos < len(data); {
 		tok, _, end, ok := readPSToken(data, pos)
 		if !ok {
@@ -390,6 +405,10 @@ func parseType1CharStrings(data []byte, lenIV int) (map[string][]byte, []string,
 			pos = lengthEnd
 			continue
 		}
+		if parsedEntries >= maxType1CharStrings {
+			return nil, nil, fmt.Errorf("Type 1 CharStrings count exceeds limit %d", maxType1CharStrings)
+		}
+		parsedEntries++
 		length, err := strconv.Atoi(lengthTok)
 		if err != nil || length < 0 {
 			return nil, nil, errors.New("invalid Type 1 CharStrings length")

@@ -46,7 +46,8 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 	if r == nil {
 		return nil, fmt.Errorf("nil BDF reader")
 	}
-	scanner := bufio.NewScanner(r)
+	limited := &io.LimitedReader{R: r, N: maxBitmapStreamBytes + 1}
+	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 4096), maxBDFScannerLineBytes)
 	bdf := &BDF{
 		Properties: make(map[string]string),
@@ -252,6 +253,9 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 			currentGlyph = nil
 			hasBBX = false
 		case "ENDFONT":
+			if limited.N == 0 {
+				return nil, fmt.Errorf("BDF stream exceeds maximum size %d", maxBitmapStreamBytes)
+			}
 			return bdf, nil
 		default:
 			if len(fields) >= 2 {
@@ -270,6 +274,9 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 
 	if err := scanner.Err(); err != nil {
 		return nil, err
+	}
+	if limited.N == 0 {
+		return nil, fmt.Errorf("BDF stream exceeds maximum size %d", maxBitmapStreamBytes)
 	}
 
 	return bdf, nil

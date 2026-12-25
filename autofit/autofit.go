@@ -8,8 +8,9 @@ import (
 )
 
 const (
-	maxAutofitEdges = 1000
-	maxAutofitStems = 4000
+	maxAutofitEdges      = 1000
+	maxAutofitEdgePoints = 16384
+	maxAutofitStems      = 4000
 )
 
 // Edge represents a collection of segments sharing a similar coordinate.
@@ -71,11 +72,19 @@ func isOnCurve(tags []byte, index int) bool {
 	return tags[index]&3 == 1
 }
 
+func absDiff32(a, b int32) int64 {
+	d := int64(a) - int64(b)
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
 // Hint applies auto-hinting to the given outline.
 // It detects horizontal and vertical edges, identifies stems, snaps them to the pixel grid,
 // and interpolates untouched contour points to preserve curve continuity.
 func (h *AutoHinter) Hint(outline api.Outline, size int32) error {
-	if outline == nil {
+	if h == nil || outline == nil {
 		return nil
 	}
 	points := outline.GetPoints()
@@ -104,12 +113,10 @@ func (h *AutoHinter) Hint(outline api.Outline, size int32) error {
 // detectEdges identifies nearly horizontal or vertical on-curve segments.
 func (h *AutoHinter) detectEdges(points []api.Vector, tags []byte, contours []int, vertical bool) []Edge {
 	var edges []Edge
+	totalPts := 0
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= len(points) {
-			if end >= 0 && end < len(points) {
-				start = end + 1
-			}
 			continue
 		}
 		for i := start; i <= end; i++ {
@@ -125,13 +132,16 @@ func (h *AutoHinter) detectEdges(points []api.Vector, tags []byte, contours []in
 			p2 := points[next]
 
 			if vertical {
-				if abs(p1.X-p2.X) < 8 && abs(p1.Y-p2.Y) >= 8 { // Nearly vertical (within 1/8th of a pixel)
-					h.addEdge(&edges, (p1.X+p2.X)/2, i, next)
+				if absDiff32(p1.X, p2.X) < 8 && absDiff32(p1.Y, p2.Y) >= 8 { // Nearly vertical (within 1/8th of a pixel)
+					h.addEdge(&edges, &totalPts, int32((int64(p1.X)+int64(p2.X))/2), i, next)
 				}
 			} else {
-				if abs(p1.Y-p2.Y) < 8 && abs(p1.X-p2.X) >= 8 { // Nearly horizontal
-					h.addEdge(&edges, (p1.Y+p2.Y)/2, i, next)
+				if absDiff32(p1.Y, p2.Y) < 8 && absDiff32(p1.X, p2.X) >= 8 { // Nearly horizontal
+					h.addEdge(&edges, &totalPts, int32((int64(p1.Y)+int64(p2.Y))/2), i, next)
 				}
+			}
+			if totalPts >= maxAutofitEdgePoints {
+				return edges
 			}
 		}
 		start = end + 1
@@ -139,10 +149,14 @@ func (h *AutoHinter) detectEdges(points []api.Vector, tags []byte, contours []in
 	return edges
 }
 
-func (h *AutoHinter) addEdge(edges *[]Edge, pos int32, p1, p2 int) {
+func (h *AutoHinter) addEdge(edges *[]Edge, totalPts *int, pos int32, p1, p2 int) {
+	if *totalPts >= maxAutofitEdgePoints {
+		return
+	}
 	for i := range *edges {
-		if abs((*edges)[i].Pos-pos) < 32 { // Within 0.5 pixel
+		if absDiff32((*edges)[i].Pos, pos) < 32 { // Within 0.5 pixel
 			(*edges)[i].Points = append((*edges)[i].Points, p1, p2)
+			*totalPts += 2
 			return
 		}
 	}
@@ -150,6 +164,7 @@ func (h *AutoHinter) addEdge(edges *[]Edge, pos int32, p1, p2 int) {
 		return
 	}
 	*edges = append(*edges, Edge{Pos: pos, Points: []int{p1, p2}})
+	*totalPts += 2
 }
 
 // detectStems identifies pairs of parallel edges that are likely to be stems.
@@ -266,9 +281,6 @@ func (h *AutoHinter) applySnapping(points []api.Vector, origPoints []api.Vector,
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= len(points) {
-			if end >= 0 && end < len(points) {
-				start = end + 1
-			}
 			continue
 		}
 		var touched []int

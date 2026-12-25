@@ -13,10 +13,20 @@ import (
 // 16.16 fixed-point coordinate limit (< 32768).
 var ErrSkiaBitmapTooLarge = errors.New("raster: bitmap dimensions exceed Skia fixed-point limit")
 
+// ErrSkiaEdgeOverflow is returned when an outline expands to more analytic
+// edges than the Skia rasterizer's safety budget allows.
+var ErrSkiaEdgeOverflow = errors.New("raster: Skia analytic edge limit exceeded")
+
+// ErrSkiaWorkLimit is returned when Skia AAA scan conversion exceeds the
+// per-render edge-walk work budget.
+var ErrSkiaWorkLimit = errors.New("raster: Skia AAA edge walk work limit exceeded")
+
 const (
 	skMaxBitmapDim           = 32767
 	skMaxEdgeCoord   float32 = 8191.0
 	skMaxBoundsCoord float32 = 32767.0
+	maxSkiaEdges             = 262144
+	maxSkiaWalkOps           = 8_000_000
 )
 
 func skIsFinite32(v float32) bool {
@@ -121,19 +131,17 @@ func (r *SkiaSuperScanRasterizer) RenderFloat(pts [][2]float32, tags []byte, con
 	if bitmap == nil {
 		return nil
 	}
-	w := bitmap.GetWidth()
-	h := bitmap.GetRows()
-	if w <= 0 || h <= 0 {
+	vb, ok, err := validateRasterBitmap(bitmap, false, skMaxBitmapDim, ErrSkiaBitmapTooLarge)
+	if err != nil {
+		return err
+	}
+	if !ok {
 		return nil
 	}
-	if w > skMaxBitmapDim || h > skMaxBitmapDim {
-		return ErrSkiaBitmapTooLarge
-	}
-	pitch := bitmap.GetPitch()
-	buf := bitmap.GetBuffer()
-	if pitch < w || len(buf) < (h-1)*pitch+w {
-		return nil
-	}
+	w := vb.width
+	h := vb.rows
+	pitch := vb.pitch
+	buf := vb.buffer
 	for y := 0; y < h; y++ {
 		clear(buf[y*pitch : y*pitch+w])
 	}
@@ -223,7 +231,10 @@ func (r *SkiaSuperScanRasterizer) RenderFloat(pts [][2]float32, tags []byte, con
 	isConvex := skPathIsConvex(pts, tags, contours)
 
 	// Build SkAnalyticEdges from contours (chopping quads/cubics at Y extrema).
-	edges := buildSkAnalyticEdges(pts, tags, contours, !isConvex)
+	edges, err := buildSkAnalyticEdges(pts, tags, contours, !isConvex)
+	if err != nil {
+		return err
+	}
 	if len(edges) == 0 {
 		return nil
 	}
@@ -325,7 +336,10 @@ func (r *SkiaSuperScanRasterizer) RenderFloat(pts [][2]float32, tags []byte, con
 		skAAAWalkConvexEdges(&headEdge, &blitter, startY, stopY, leftBound, rightBound, isUsingMask)
 	} else {
 		skipIntersect := skPathPointCount(pts, tags, contours) > (stopY-startY)*2
-		skAAAWalkEdges(&headEdge, &tailEdge, &blitter, startY, stopY, leftBound, rightBound, isUsingMask, skipIntersect)
+		if err := skAAAWalkEdges(&headEdge, &tailEdge, &blitter, startY, stopY, leftBound, rightBound, isUsingMask, skipIntersect); err != nil {
+			blitter.flush()
+			return err
+		}
 	}
 	blitter.flush()
 	return nil
@@ -369,9 +383,6 @@ func skPathPointCount(pts [][2]float32, tags []byte, contours []int) int {
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= len(pts) {
-			if end >= 0 && end < len(pts) {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
@@ -715,6 +726,16 @@ func (e *skAnalyticEdge) keepCubicContinuous() {
 	e.fSnappedY = e.fY
 }
 
+func skClampS32(v int64) int32 {
+	if v > int64(skMaxS32) {
+		return skMaxS32
+	}
+	if v < int64(skMinS32) {
+		return skMinS32
+	}
+	return int32(v)
+}
+
 func (e *skAnalyticEdge) setQuadraticWithoutUpdate(pts [3]skPoint, shift int) bool {
 	for i := range pts {
 		if !skIsFinite32(pts[i].x) || !skIsFinite32(pts[i].y) {
@@ -722,12 +743,12 @@ func (e *skAnalyticEdge) setQuadraticWithoutUpdate(pts [3]skPoint, shift int) bo
 		}
 	}
 	scale := float32(int32(1) << (shift + 6))
-	x0 := int32(skClampFloat32(pts[0].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
-	y0 := int32(skClampFloat32(pts[0].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
-	x1 := int32(skClampFloat32(pts[1].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
-	y1 := int32(skClampFloat32(pts[1].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
-	x2 := int32(skClampFloat32(pts[2].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
-	y2 := int32(skClampFloat32(pts[2].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
+	x0 := int64(int32(skClampFloat32(pts[0].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale))
+	y0 := int64(int32(skClampFloat32(pts[0].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale))
+	x1 := int64(int32(skClampFloat32(pts[1].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale))
+	y1 := int64(int32(skClampFloat32(pts[1].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale))
+	x2 := int64(int32(skClampFloat32(pts[2].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale))
+	y2 := int64(int32(skClampFloat32(pts[2].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale))
 
 	winding := int8(1)
 	if y0 > y2 {
@@ -736,14 +757,14 @@ func (e *skAnalyticEdge) setQuadraticWithoutUpdate(pts [3]skPoint, shift int) bo
 		winding = -1
 	}
 
-	top := skFDot6Round(y0)
-	bot := skFDot6Round(y2)
+	top := skFDot6Round(int32(y0))
+	bot := skFDot6Round(int32(y2))
 	if top == bot {
 		return false
 	}
 
-	dx := ((x1 << 1) - x0 - x2) >> 2
-	dy := ((y1 << 1) - y0 - y2) >> 2
+	dx := skClampS32(((x1 << 1) - x0 - x2) >> 2)
+	dy := skClampS32(((y1 << 1) - y0 - y2) >> 2)
 	shift = skDiffToShift(dx, dy, shift)
 	if shift == 0 {
 		shift = 1
@@ -756,20 +777,20 @@ func (e *skAnalyticEdge) setQuadraticWithoutUpdate(pts [3]skPoint, shift int) bo
 	e.fCurveCount = int8(1 << shift)
 	e.fCurveShift = uint8(shift - 1)
 
-	A := skFDot6ToFixedDiv2(x0 - x1 - x1 + x2)
-	B := skFDot6ToFixed(x1 - x0)
-	e.fQx = skFDot6ToFixed(x0)
-	e.fQDx = B + (A >> shift)
-	e.fQDDx = A >> (shift - 1)
+	A := (x0 - x1 - x1 + x2) << 9
+	B := (x1 - x0) << 10
+	e.fQx = skClampS32(x0 << 10)
+	e.fQDx = skClampS32(B + (A >> shift))
+	e.fQDDx = skClampS32(A >> (shift - 1))
 
-	A = skFDot6ToFixedDiv2(y0 - y1 - y1 + y2)
-	B = skFDot6ToFixed(y1 - y0)
-	e.fQy = skFDot6ToFixed(y0)
-	e.fQDy = B + (A >> shift)
-	e.fQDDy = A >> (shift - 1)
+	A = (y0 - y1 - y1 + y2) << 9
+	B = (y1 - y0) << 10
+	e.fQy = skClampS32(y0 << 10)
+	e.fQDy = skClampS32(B + (A >> shift))
+	e.fQDDy = skClampS32(A >> (shift - 1))
 
-	e.fQLastX = skFDot6ToFixed(x2)
-	e.fQLastY = skFDot6ToFixed(y2)
+	e.fQLastX = skClampS32(x2 << 10)
+	e.fQLastY = skClampS32(y2 << 10)
 	return true
 }
 
@@ -896,14 +917,14 @@ func (e *skAnalyticEdge) setCubicWithoutUpdate(pts [4]skPoint, shift int) bool {
 		}
 	}
 	scale := float32(int32(1) << (shift + 6))
-	x0 := int32(skClampFloat32(pts[0].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
-	y0 := int32(skClampFloat32(pts[0].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
-	x1 := int32(skClampFloat32(pts[1].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
-	y1 := int32(skClampFloat32(pts[1].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
-	x2 := int32(skClampFloat32(pts[2].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
-	y2 := int32(skClampFloat32(pts[2].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
-	x3 := int32(skClampFloat32(pts[3].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
-	y3 := int32(skClampFloat32(pts[3].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale)
+	x0 := int64(int32(skClampFloat32(pts[0].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale))
+	y0 := int64(int32(skClampFloat32(pts[0].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale))
+	x1 := int64(int32(skClampFloat32(pts[1].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale))
+	y1 := int64(int32(skClampFloat32(pts[1].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale))
+	x2 := int64(int32(skClampFloat32(pts[2].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale))
+	y2 := int64(int32(skClampFloat32(pts[2].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale))
+	x3 := int64(int32(skClampFloat32(pts[3].x, -skMaxEdgeCoord, skMaxEdgeCoord) * scale))
+	y3 := int64(int32(skClampFloat32(pts[3].y, -skMaxEdgeCoord, skMaxEdgeCoord) * scale))
 
 	winding := int8(1)
 	if y0 > y3 {
@@ -914,14 +935,14 @@ func (e *skAnalyticEdge) setCubicWithoutUpdate(pts [4]skPoint, shift int) bool {
 		winding = -1
 	}
 
-	top := skFDot6Round(y0)
-	bot := skFDot6Round(y3)
+	top := skFDot6Round(int32(y0))
+	bot := skFDot6Round(int32(y3))
 	if top == bot {
 		return false
 	}
 
-	dx := skCubicDeltaFromLine(x0, x1, x2, x3)
-	dy := skCubicDeltaFromLine(y0, y1, y2, y3)
+	dx := skCubicDeltaFromLine(int32(x0), int32(x1), int32(x2), int32(x3))
+	dy := skCubicDeltaFromLine(int32(y0), int32(y1), int32(y2), int32(y3))
 	shift = skDiffToShift(dx, dy, 2) + 1
 	if shift > skMaxCoeffShift {
 		shift = skMaxCoeffShift
@@ -940,26 +961,26 @@ func (e *skAnalyticEdge) setCubicWithoutUpdate(pts [4]skPoint, shift int) bool {
 	e.fCurveShift = uint8(shift)
 	e.fToFixedShift = uint8(downShift)
 
-	B := int32(uint32(3*(x1-x0)) << upShift)
-	C := int32(uint32(3*(x0-x1-x1+x2)) << upShift)
-	D := int32(uint32(x3+3*(x1-x2)-x0) << upShift)
+	B := (3 * (x1 - x0)) << upShift
+	C := (3 * (x0 - x1 - x1 + x2)) << upShift
+	D := (x3 + 3*(x1-x2) - x0) << upShift
 
-	e.fCx = skFDot6ToFixed(x0)
-	e.fCDx = B + (C >> shift) + (D >> (2 * shift))
-	e.fCDDx = int32(2*int64(C) + ((3 * int64(D)) >> (shift - 1)))
-	e.fCDDDx = int32((3 * int64(D)) >> (shift - 1))
+	e.fCx = skClampS32(x0 << 10)
+	e.fCDx = skClampS32(B + (C >> shift) + (D >> (2 * shift)))
+	e.fCDDx = skClampS32(2*C + ((3 * D) >> (shift - 1)))
+	e.fCDDDx = skClampS32((3 * D) >> (shift - 1))
 
-	B = int32(uint32(3*(y1-y0)) << upShift)
-	C = int32(uint32(3*(y0-y1-y1+y2)) << upShift)
-	D = int32(uint32(y3+3*(y1-y2)-y0) << upShift)
+	B = (3 * (y1 - y0)) << upShift
+	C = (3 * (y0 - y1 - y1 + y2)) << upShift
+	D = (y3 + 3*(y1-y2) - y0) << upShift
 
-	e.fCy = skFDot6ToFixed(y0)
-	e.fCDy = B + (C >> shift) + (D >> (2 * shift))
-	e.fCDDy = int32(2*int64(C) + ((3 * int64(D)) >> (shift - 1)))
-	e.fCDDDy = int32((3 * int64(D)) >> (shift - 1))
+	e.fCy = skClampS32(y0 << 10)
+	e.fCDy = skClampS32(B + (C >> shift) + (D >> (2 * shift)))
+	e.fCDDy = skClampS32(2*C + ((3 * D) >> (shift - 1)))
+	e.fCDDDy = skClampS32((3 * D) >> (shift - 1))
 
-	e.fCLastX = skFDot6ToFixed(x3)
-	e.fCLastY = skFDot6ToFixed(y3)
+	e.fCLastX = skClampS32(x3 << 10)
+	e.fCLastY = skClampS32(y3 << 10)
 	return true
 }
 
@@ -1308,10 +1329,21 @@ func skCombineVertical(edge, last *skAnalyticEdge, canCullToTheRight bool) skCom
 	return skNoCombine
 }
 
-func buildSkAnalyticEdges(pts [][2]float32, tags []byte, contours []int, canCullToTheRight bool) []skAnalyticEdge {
-	edges := make([]skAnalyticEdge, 0, len(pts)*2)
+func buildSkAnalyticEdges(pts [][2]float32, tags []byte, contours []int, canCullToTheRight bool) ([]skAnalyticEdge, error) {
+	initCap := len(pts) * 2
+	if initCap > maxSkiaEdges {
+		initCap = maxSkiaEdges
+	}
+	if initCap > 4096 {
+		initCap = 4096
+	}
+	edges := make([]skAnalyticEdge, 0, initCap)
+	var overflowErr error
 
 	addLine := func(p0, p1 skPoint) {
+		if overflowErr != nil {
+			return
+		}
 		var e skAnalyticEdge
 		if !e.setLine(p0, p1) {
 			return
@@ -1325,26 +1357,44 @@ func buildSkAnalyticEdges(pts [][2]float32, tags []byte, contours []int, canCull
 				return
 			}
 		}
+		if len(edges) >= maxSkiaEdges {
+			overflowErr = ErrSkiaEdgeOverflow
+			return
+		}
 		edges = append(edges, e)
 	}
 
 	addQuad := func(q [3]skPoint) {
+		if overflowErr != nil {
+			return
+		}
 		mono, n := skChopQuadAtYExtrema(q)
 		for i := 0; i <= n; i++ {
 			var e skAnalyticEdge
 			sub := [3]skPoint{mono[i*2], mono[i*2+1], mono[i*2+2]}
 			if e.setQuadratic(sub) {
+				if len(edges) >= maxSkiaEdges {
+					overflowErr = ErrSkiaEdgeOverflow
+					return
+				}
 				edges = append(edges, e)
 			}
 		}
 	}
 
 	addCubic := func(c [4]skPoint) {
+		if overflowErr != nil {
+			return
+		}
 		mono, n := skChopCubicAtYExtrema(c)
 		for i := 0; i <= n; i++ {
 			var e skAnalyticEdge
 			sub := [4]skPoint{mono[i*3], mono[i*3+1], mono[i*3+2], mono[i*3+3]}
 			if e.setCubic(sub) {
+				if len(edges) >= maxSkiaEdges {
+					overflowErr = ErrSkiaEdgeOverflow
+					return
+				}
 				edges = append(edges, e)
 			}
 		}
@@ -1372,10 +1422,10 @@ func buildSkAnalyticEdges(pts [][2]float32, tags []byte, contours []int, canCull
 
 	start := 0
 	for _, end := range contours {
+		if overflowErr != nil {
+			return nil, overflowErr
+		}
 		if end < start || end >= len(pts) {
-			if end >= 0 && end < len(pts) {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
@@ -1401,6 +1451,9 @@ func buildSkAnalyticEdges(pts [][2]float32, tags []byte, contours []int, canCull
 		startPt := cur
 
 		for k := iStart; k < n; k++ {
+			if overflowErr != nil {
+				return nil, overflowErr
+			}
 			idx := start + k
 			p := ptAt(idx)
 			if isOn(idx) {
@@ -1436,5 +1489,8 @@ func buildSkAnalyticEdges(pts [][2]float32, tags []byte, contours []int, canCull
 		start = end + 1
 	}
 
-	return edges
+	if overflowErr != nil {
+		return nil, overflowErr
+	}
+	return edges, nil
 }

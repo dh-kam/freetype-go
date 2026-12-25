@@ -119,10 +119,11 @@ func (r *FreeTypeRenderer) SupportsSubpixelPositioning() bool {
 }
 
 func (r *FreeTypeRenderer) QuantizeSubpixelOffset(pos26Dot6 int32) (wholePx int, subpixel26Dot6 int32) {
-	if pos26Dot6 >= 0 {
-		return int((pos26Dot6 + 32) >> 6), 0
+	v := int64(pos26Dot6)
+	if v >= 0 {
+		return int((v + 32) >> 6), 0
 	}
-	return -int((-pos26Dot6 + 32) >> 6), 0
+	return -int((-v + 32) >> 6), 0
 }
 
 // Canvas2DRenderer implements api.GlyphRenderer with a Linux Chromium/Skia
@@ -468,21 +469,33 @@ func (r *Canvas2DRenderer) renderFloatOutline(
 		return bitmap, nil
 	}
 
-	darkenX, darkenY := r.StemDarkening()
-	if darkenX > 0 || darkenY > 0 {
-		fpts = emboldenFloatPoints(fpts, contours, ptCount, float32(darkenX), float32(darkenY))
+	// Validate finite coordinates for all active points before bounds/embolden.
+	for i := 0; i < ptCount; i++ {
+		if !skIsFinite32(fpts[i][0]) || !skIsFinite32(fpts[i][1]) {
+			return nil, nil
+		}
 	}
 
-	dx := float32(req.SubpixelX26) * (1.0 / 64.0)
-	dy := float32(req.SubpixelY26) * (1.0 / 64.0)
+	darkenX, darkenY := r.StemDarkening()
+	if darkenX > 0 || darkenY > 0 {
+		fpts = emboldenFloatPoints(fpts[:ptCount], contours, ptCount, float32(darkenX), float32(darkenY))
+		for i := 0; i < ptCount; i++ {
+			if !skIsFinite32(fpts[i][0]) || !skIsFinite32(fpts[i][1]) {
+				return nil, nil
+			}
+		}
+	}
 
-	minX := fpts[0][0] + dx
+	dx := float64(req.SubpixelX26) * (1.0 / 64.0)
+	dy := float64(req.SubpixelY26) * (1.0 / 64.0)
+
+	minX := float64(fpts[0][0]) + dx
 	maxX := minX
-	minY := fpts[0][1] + dy
+	minY := float64(fpts[0][1]) + dy
 	maxY := minY
 	for i := 1; i < ptCount; i++ {
-		x := fpts[i][0] + dx
-		y := fpts[i][1] + dy
+		x := float64(fpts[i][0]) + dx
+		y := float64(fpts[i][1]) + dy
 		if x < minX {
 			minX = x
 		}
@@ -497,17 +510,32 @@ func (r *Canvas2DRenderer) renderFloatOutline(
 		}
 	}
 
-	left := int(math.Floor(float64(minX)))
-	right := int(math.Ceil(float64(maxX)))
-	bottom := int(math.Floor(float64(minY)))
-	top := int(math.Ceil(float64(maxY)))
+	const (
+		minPixelCoord = -(1 << 25)
+		maxPixelCoord = (1 << 25) - 1
+	)
+	leftF64 := math.Floor(minX)
+	rightF64 := math.Ceil(maxX)
+	bottomF64 := math.Floor(minY)
+	topF64 := math.Ceil(maxY)
+	if leftF64 < minPixelCoord || rightF64 > maxPixelCoord || bottomF64 < minPixelCoord || topF64 > maxPixelCoord {
+		return nil, nil
+	}
+	left := int64(leftF64)
+	right := int64(rightF64)
+	bottom := int64(bottomF64)
+	top := int64(topF64)
+	width64 := right - left
+	rows64 := top - bottom
+	if width64 < 0 || rows64 < 0 || width64 > maxRasterBitmapDim || rows64 > maxRasterBitmapDim {
+		return nil, nil
+	}
 
-	// Use core.PrepareBitmapForOutline with integer-pixel bounds so we obtain a
-	// properly placed *core.Bitmap (with bitmap.placed = true).
+	// Allocate properly placed *core.Bitmap using validated integer pixel bounds.
 	boundsOutline := &core.Outline{
 		Points: []api.Vector{
-			{X: int32(left) << 6, Y: int32(bottom) << 6},
-			{X: int32(right) << 6, Y: int32(top) << 6},
+			{X: int32(left << 6), Y: int32(bottom << 6)},
+			{X: int32(right << 6), Y: int32(top << 6)},
 		},
 		Tags:     []byte{1, 1},
 		Contours: []int{1},
@@ -520,18 +548,19 @@ func (r *Canvas2DRenderer) renderFloatOutline(
 		return bitmap, nil
 	}
 
-	// Translate into bitmap-local Y-down float32 coordinates.
-	leftF := float32(left)
-	topF := float32(top)
-	bmpPts := make([][2]float32, len(fpts))
-	for i, p := range fpts {
-		bmpPts[i] = [2]float32{
-			(p[0] + dx) - leftF,
-			topF - (p[1] + dy),
+	// Translate active points [0..ptCount) into bitmap-local Y-down float32
+	// coordinates so trailing phantom/garbage points cannot leak into RenderFloat.
+	bmpPts := make([][2]float32, ptCount)
+	for i := 0; i < ptCount; i++ {
+		px := float32((float64(fpts[i][0]) + dx) - leftF64)
+		py := float32(topF64 - (float64(fpts[i][1]) + dy))
+		if !skIsFinite32(px) || !skIsFinite32(py) {
+			return nil, nil
 		}
+		bmpPts[i] = [2]float32{px, py}
 	}
 
-	if err := skiaRast.RenderFloat(bmpPts, tags, contours, bitmap); err != nil {
+	if err := skiaRast.RenderFloat(bmpPts, tags[:ptCount], contours, bitmap); err != nil {
 		return nil, err
 	}
 	if bitmap.GetPixelMode() == api.MODE_GRAY {
@@ -556,11 +585,12 @@ func (r *Canvas2DRenderer) SupportsSubpixelPositioning() bool {
 // origin and an optional discrete subpixel phase (defaulting to 4 phases /
 // 1/4-pixel = 16 units in 26.6) when subpixel positioning is enabled.
 func (r *Canvas2DRenderer) QuantizeSubpixelOffset(pos26Dot6 int32) (wholePx int, subpixel26Dot6 int32) {
+	v := int64(pos26Dot6)
 	if r == nil {
-		if pos26Dot6 >= 0 {
-			return int((pos26Dot6 + 32) >> 6), 0
+		if v >= 0 {
+			return int((v + 32) >> 6), 0
 		}
-		return -int((-pos26Dot6 + 32) >> 6), 0
+		return -int((-v + 32) >> 6), 0
 	}
 	r.mu.RLock()
 	enabled := r.subpixelPositioning
@@ -570,19 +600,19 @@ func (r *Canvas2DRenderer) QuantizeSubpixelOffset(pos26Dot6 int32) (wholePx int,
 		phases = api.DefaultSubpixelPhases
 	}
 	if !enabled || phases <= 1 {
-		if pos26Dot6 >= 0 {
-			return int((pos26Dot6 + 32) >> 6), 0
+		if v >= 0 {
+			return int((v + 32) >> 6), 0
 		}
-		return -int((-pos26Dot6 + 32) >> 6), 0
+		return -int((-v + 32) >> 6), 0
 	}
 	if phases == 4 {
-		// Round to nearest 1/4 pixel (16 units in 26.6) using floor-half arithmetic.
-		q := floorDiv16(pos26Dot6+8) << 4
+		// Round to nearest 1/4 pixel (16 units in 26.6) using floor-half arithmetic in int64.
+		q := floorDiv16(v+8) << 4
 		whole := q >> 6
 		sub := q & 63
-		return int(whole), sub
+		return int(whole), int32(sub)
 	}
-	num := int64(pos26Dot6)*int64(phases) + 32
+	num := v*int64(phases) + 32
 	p := floorDiv64(num, 64)
 	whole := floorDiv64(p, int64(phases))
 	rem := p - whole*int64(phases)
@@ -590,7 +620,7 @@ func (r *Canvas2DRenderer) QuantizeSubpixelOffset(pos26Dot6 int32) (wholePx int,
 	return int(whole), int32(sub)
 }
 
-func floorDiv16(v int32) int32 {
+func floorDiv16(v int64) int64 {
 	if v >= 0 {
 		return v >> 4
 	}
@@ -643,9 +673,6 @@ func cloneOutlineWithF26Dot6MidpointsAndShift(outline api.Outline, reqPointCount
 		start := 0
 		for _, end := range contours {
 			if end < start || end >= ptCount {
-				if end >= 0 && end < ptCount {
-					start = end + 1
-				}
 				continue
 			}
 			n := end - start + 1
@@ -681,9 +708,6 @@ func cloneOutlineWithF26Dot6MidpointsAndShift(outline api.Outline, reqPointCount
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= ptCount {
-			if end >= 0 && end < ptCount {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1

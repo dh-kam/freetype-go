@@ -297,6 +297,18 @@ func decodeCharString(data []byte, opts charStringDecodeOptions) (*charStringRes
 	}, nil
 }
 
+func (c *charStringContext) consumeSteps(n int) error {
+	if n <= 0 {
+		return nil
+	}
+	if n > maxCharStringSteps-c.steps {
+		c.steps = maxCharStringSteps + 1
+		return errors.New("charstring instruction budget exceeded")
+	}
+	c.steps += n
+	return nil
+}
+
 func (c *charStringContext) interpret(data []byte) error {
 	if c.nesting > 10 {
 		return errors.New("charstring subroutine nesting too deep")
@@ -699,8 +711,14 @@ func (c *charStringContext) interpret(data []byte) error {
 					return errors.New("negative operand count in blend")
 				}
 				k := len(blendVector)
-				if n == 0 || n > len(c.stack) || (k > 0 && n > len(c.stack)/(k+1)) {
+				if k == 0 {
+					return errors.New("invalid zero region count in blend")
+				}
+				if n == 0 || n > len(c.stack)/(k+1) {
 					return errors.New("stack underflow in blend")
+				}
+				if err := c.consumeSteps(n * (k + 1)); err != nil {
+					return err
 				}
 
 				baseIdx := len(c.stack) - n - n*k
@@ -892,6 +910,9 @@ func (c *charStringContext) roll() error {
 	if n <= 1 {
 		return nil
 	}
+	if err := c.consumeSteps(n); err != nil {
+		return err
+	}
 
 	shift := j % n
 	if shift < 0 {
@@ -901,11 +922,17 @@ func (c *charStringContext) roll() error {
 		return nil
 	}
 
-	start := len(c.stack) - n
-	rolled := append([]float64(nil), c.stack[start+n-shift:]...)
-	rolled = append(rolled, c.stack[start:start+n-shift]...)
-	copy(c.stack[start:], rolled)
+	s := c.stack[len(c.stack)-n:]
+	reverseFloats(s[:n-shift])
+	reverseFloats(s[n-shift:])
+	reverseFloats(s)
 	return nil
+}
+
+func reverseFloats(s []float64) {
+	for i, j := 0, len(s)-1; i < j; i, j = i+1, j-1 {
+		s[i], s[j] = s[j], s[i]
+	}
 }
 
 func (c *charStringContext) put() error {

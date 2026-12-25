@@ -177,8 +177,8 @@ func divRound(num, den int64) int64 {
 }
 
 func normalizeLineVector(p1, p2 api.Vector, perpendicular bool) (api.Vector, error) {
-	dx := int64(p2.X - p1.X)
-	dy := int64(p2.Y - p1.Y)
+	dx := int64(p2.X) - int64(p1.X)
+	dy := int64(p2.Y) - int64(p1.Y)
 	if dx == 0 && dy == 0 {
 		return api.Vector{}, fmt.Errorf("cannot set vector from coincident points")
 	}

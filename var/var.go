@@ -16,6 +16,11 @@ const (
 	tupleIntermediateRegion = 0x4000
 	tuplePrivatePoints      = 0x2000
 	tupleCountMask          = 0x0FFF
+
+	maxVarTableStreamBytes  = 256 << 20
+	maxGvarSharedTupleBytes = 32 << 20
+	maxGvarTuplePointOps    = 16_000_000
+	maxCvarTupleDeltaOps    = 16_000_000
 )
 
 // Fixed is a 16.16 fixed-point number.
@@ -437,6 +442,17 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 	deltasX := make([]float32, numPoints)
 	deltasY := make([]float32, numPoints)
 
+	// Reusable per-tuple scratch buffers allocated once outside the tuple loop.
+	var tupleDeltasX []float32
+	var tupleDeltasY []float32
+	var touched []bool
+	var deltaValsScratch []int16
+	var interpRefs []int
+	var peakScratch []float32
+	var startScratch []float32
+	var endScratch []float32
+	var totalTuplePointOps int64
+
 	for i := 0; i < int(count); i++ {
 		if currHeaderOffset+4 > sharedDataOffset {
 			return nil, errors.New("gvar tuple variation header out of bounds")
@@ -460,7 +476,10 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 			if currHeaderOffset+tupleBytes > sharedDataOffset {
 				return nil, errors.New("gvar embedded peak tuple out of bounds")
 			}
-			peakTuple = make([]float32, ve.Gvar.AxisCount)
+			if len(peakScratch) < ve.Gvar.AxisCount {
+				peakScratch = make([]float32, ve.Gvar.AxisCount)
+			}
+			peakTuple = peakScratch[:ve.Gvar.AxisCount]
 			for j := 0; j < ve.Gvar.AxisCount; j++ {
 				v, err := readInt16(s, currHeaderOffset)
 				if err != nil {
@@ -482,7 +501,11 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 			if currHeaderOffset+regionBytes > sharedDataOffset {
 				return nil, errors.New("gvar intermediate region out of bounds")
 			}
-			intermediateStart = make([]float32, ve.Gvar.AxisCount)
+			if len(startScratch) < ve.Gvar.AxisCount {
+				startScratch = make([]float32, ve.Gvar.AxisCount)
+				endScratch = make([]float32, ve.Gvar.AxisCount)
+			}
+			intermediateStart = startScratch[:ve.Gvar.AxisCount]
 			for j := 0; j < ve.Gvar.AxisCount; j++ {
 				v, err := readInt16(s, currHeaderOffset)
 				if err != nil {
@@ -491,7 +514,7 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 				intermediateStart[j] = float32(v) / 16384.0
 				currHeaderOffset += 2
 			}
-			intermediateEnd = make([]float32, ve.Gvar.AxisCount)
+			intermediateEnd = endScratch[:ve.Gvar.AxisCount]
 			for j := 0; j < ve.Gvar.AxisCount; j++ {
 				v, err := readInt16(s, currHeaderOffset)
 				if err != nil {
@@ -512,18 +535,34 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 			continue
 		}
 
+		if tupleDeltasX == nil && numPoints > 0 {
+			tupleDeltasX = make([]float32, numPoints)
+			tupleDeltasY = make([]float32, numPoints)
+			touched = make([]bool, numPoints)
+		} else {
+			clear(tupleDeltasX)
+			clear(tupleDeltasY)
+			clear(touched)
+		}
+
 		tupleDataOffset := currDataOffset
 		tupleEnd := tupleDataOffset + int64(variationDataSize)
-		tupleDeltasX, tupleDeltasY, touched, nextDataOffset, err := ve.unpackDeltas(s, tupleDataOffset, tupleEnd, numPoints, tupleIndex, sharedPointIndices)
+		var nextDataOffset int64
+		var tupleWork int64
+		deltaValsScratch, nextDataOffset, tupleWork, err = ve.unpackDeltasInto(s, tupleDataOffset, tupleEnd, numPoints, tupleIndex, sharedPointIndices, tupleDeltasX, tupleDeltasY, touched, deltaValsScratch, maxGvarTuplePointOps-totalTuplePointOps)
 		if err != nil {
 			return nil, err
+		}
+		totalTuplePointOps += tupleWork
+		if totalTuplePointOps > maxGvarTuplePointOps {
+			return nil, errors.New("gvar glyph variation work budget exceeded")
 		}
 		if nextDataOffset > tupleEnd {
 			return nil, errors.New("gvar unpacked tuple deltas exceed variationDataSize")
 		}
 		currDataOffset = tupleEnd
 
-		interpolateUntouchedDeltas(points, contours, tupleDeltasX, tupleDeltasY, touched)
+		interpRefs = interpolateUntouchedDeltasInto(points, contours, tupleDeltasX, tupleDeltasY, touched, interpRefs)
 		for j := 0; j < numPoints; j++ {
 			deltasX[j] += tupleDeltasX[j] * scalar
 			deltasY[j] += tupleDeltasY[j] * scalar
@@ -545,61 +584,100 @@ func (ve *VariationEngine) unpackDeltas(s api.Stream, offset, limit int64, numPo
 	dx := make([]float32, numPoints)
 	dy := make([]float32, numPoints)
 	touched := make([]bool, numPoints)
+	_, next, _, err := ve.unpackDeltasInto(s, offset, limit, numPoints, tupleIndex, sharedPointIndices, dx, dy, touched, nil, maxGvarTuplePointOps)
+	if err != nil {
+		return nil, nil, nil, 0, err
+	}
+	return dx, dy, touched, next, nil
+}
 
+func (ve *VariationEngine) unpackDeltasInto(s api.Stream, offset, limit int64, numPoints int, tupleIndex uint16, sharedPointIndices []int, dx, dy []float32, touched []bool, deltaScratch []int16, remainingOps int64) ([]int16, int64, int64, error) {
 	curr := offset
 	pointIndices := sharedPointIndices
 
 	if tupleIndex&0x2000 != 0 { // PRIVATE_POINT_NUMBERS
 		count, next, err := unpackVariationPointIndicesLimit(s, curr, limit)
 		if err != nil {
-			return nil, nil, nil, 0, err
+			return deltaScratch, 0, 0, err
 		}
 		pointIndices = count
 		curr = next
 	}
 
-	// Unpack X deltas
-	dxValues, next, err := unpackVariationDeltaValuesLimit(s, curr, limit, len(pointIndices), numPoints)
-	if err != nil {
-		return nil, nil, nil, 0, err
+	work := int64(numPoints)
+	if pointIndices != nil && int64(len(pointIndices)) > work {
+		work = int64(len(pointIndices))
 	}
-	curr = next
+	if work == 0 {
+		work = 1
+	}
+	if work > remainingOps {
+		return deltaScratch, 0, work, errors.New("gvar glyph variation work budget exceeded")
+	}
 
-	// Unpack Y deltas
-	dyValues, next, err := unpackVariationDeltaValuesLimit(s, curr, limit, len(pointIndices), numPoints)
+	// Unpack X deltas
+	dxValues, next, err := unpackVariationDeltaValuesLimitInto(s, curr, limit, len(pointIndices), numPoints, deltaScratch)
 	if err != nil {
-		return nil, nil, nil, 0, err
+		return deltaScratch, 0, work, err
+	}
+	if cap(dxValues) > cap(deltaScratch) {
+		deltaScratch = dxValues
 	}
 	curr = next
 
 	if pointIndices == nil {
 		for i := 0; i < numPoints; i++ {
 			dx[i] = float32(dxValues[i])
-			dy[i] = float32(dyValues[i])
 			touched[i] = true
 		}
 	} else {
 		for i, idx := range pointIndices {
-			if idx < numPoints {
+			if idx >= 0 && idx < numPoints {
 				dx[idx] = float32(dxValues[i])
-				dy[idx] = float32(dyValues[i])
 				touched[idx] = true
 			}
 		}
 	}
 
-	return dx, dy, touched, curr, nil
+	// Unpack Y deltas (safely reuses deltaScratch after X deltas are copied)
+	dyValues, next, err := unpackVariationDeltaValuesLimitInto(s, curr, limit, len(pointIndices), numPoints, deltaScratch)
+	if err != nil {
+		return deltaScratch, 0, work, err
+	}
+	if cap(dyValues) > cap(deltaScratch) {
+		deltaScratch = dyValues
+	}
+	curr = next
+
+	if pointIndices == nil {
+		for i := 0; i < numPoints; i++ {
+			dy[i] = float32(dyValues[i])
+		}
+	} else {
+		for i, idx := range pointIndices {
+			if idx >= 0 && idx < numPoints {
+				dy[idx] = float32(dyValues[i])
+			}
+		}
+	}
+
+	return deltaScratch, curr, work, nil
 }
 
 func interpolateUntouchedDeltas(points []api.Vector, contours []int, dx, dy []float32, touched []bool) {
-	if len(points) == 0 || len(contours) == 0 {
-		return
-	}
-	interpolateUntouchedDeltaAxis(points, contours, dx, touched, true)
-	interpolateUntouchedDeltaAxis(points, contours, dy, touched, false)
+	_ = interpolateUntouchedDeltasInto(points, contours, dx, dy, touched, nil)
 }
 
-func interpolateUntouchedDeltaAxis(points []api.Vector, contours []int, deltas []float32, touched []bool, useX bool) {
+func interpolateUntouchedDeltasInto(points []api.Vector, contours []int, dx, dy []float32, touched []bool, refs []int) []int {
+	if len(points) == 0 || len(contours) == 0 {
+		return refs
+	}
+	refs = interpolateUntouchedDeltaAxis(points, contours, dx, touched, true, refs)
+	refs = interpolateUntouchedDeltaAxis(points, contours, dy, touched, false, refs)
+	return refs
+}
+
+func interpolateUntouchedDeltaAxis(points []api.Vector, contours []int, deltas []float32, touched []bool, useX bool, refs []int) []int {
 	start := 0
 	for _, end := range contours {
 		if start < 0 || start >= len(points) {
@@ -613,7 +691,7 @@ func interpolateUntouchedDeltaAxis(points []api.Vector, contours []int, deltas [
 			continue
 		}
 
-		var refs []int
+		refs = refs[:0]
 		for i := start; i <= end; i++ {
 			if touched[i] {
 				refs = append(refs, i)
@@ -640,6 +718,7 @@ func interpolateUntouchedDeltaAxis(points []api.Vector, contours []int, deltas [
 		}
 		start = end + 1
 	}
+	return refs
 }
 
 func nextContourPoint(point, start, end int) int {
@@ -803,6 +882,9 @@ func ParseGvar(s api.Stream) (*GvarTable, error) {
 	if s == nil || !hasRange(s, 0, 20) {
 		return nil, errors.New("gvar table too short")
 	}
+	if s.Size() > maxVarTableStreamBytes {
+		return nil, fmt.Errorf("gvar table size %d exceeds maximum allowed table size", s.Size())
+	}
 	major, err := readUint16(s, 0)
 	if err != nil {
 		return nil, err
@@ -849,6 +931,10 @@ func ParseGvar(s api.Stream) (*GvarTable, error) {
 	}
 	if sharedTupleCount > 0 {
 		sharedBytes := int64(sharedTupleCount) * int64(axisCount) * 2
+		sharedAllocBytes := int64(sharedTupleCount)*24 + int64(sharedTupleCount)*int64(axisCount)*4
+		if sharedBytes > maxGvarSharedTupleBytes || sharedAllocBytes > maxGvarSharedTupleBytes {
+			return nil, errors.New("gvar shared tuples exceed maximum allowed size")
+		}
 		if !hasRange(s, int64(sharedTuplesOffset), sharedBytes) {
 			return nil, errors.New("gvar shared tuples out of bounds")
 		}
@@ -861,11 +947,21 @@ func ParseGvar(s api.Stream) (*GvarTable, error) {
 		AxisCount:        int(axisCount),
 	}
 	if sharedTupleCount > 0 {
+		ac := int(axisCount)
 		gvar.SharedTuples = make([][]float32, int(sharedTupleCount))
+		var flat []float32
+		if ac > 0 {
+			flat = make([]float32, int(sharedTupleCount)*ac)
+		}
 		for i := 0; i < int(sharedTupleCount); i++ {
-			gvar.SharedTuples[i] = make([]float32, int(axisCount))
-			for j := 0; j < int(axisCount); j++ {
-				v, err := readInt16(s, int64(sharedTuplesOffset)+int64(i)*int64(axisCount)*2+int64(j)*2)
+			if ac > 0 {
+				base := i * ac
+				gvar.SharedTuples[i] = flat[base : base+ac : base+ac]
+			} else {
+				gvar.SharedTuples[i] = []float32{}
+			}
+			for j := 0; j < ac; j++ {
+				v, err := readInt16(s, int64(sharedTuplesOffset)+int64(i)*int64(ac)*2+int64(j)*2)
 				if err != nil {
 					return nil, err
 				}
@@ -1045,6 +1141,8 @@ func (t *CvarTable) GetCVTDeltas(cvtCount int, coords []float32) ([]float32, err
 		return nil, errors.New("cvar stream is nil")
 	}
 
+	var deltaScratch []int16
+	var totalOps int64
 	for i := range t.Tuples {
 		tuple := &t.Tuples[i]
 		scalar := calculateTupleScalar(tuple.PeakTuple, tuple.IntermediateStart, tuple.IntermediateEnd, coords)
@@ -1075,9 +1173,20 @@ func (t *CvarTable) GetCVTDeltas(cvtCount int, coords []float32) ([]float32, err
 		if pointIndices == nil {
 			deltaCount = cvtCount
 		}
-		values, next, err := unpackVariationDeltaValuesLimit(t.Stream, curr, tupleEnd, deltaCount, cvtCount)
+		work := int64(deltaCount)
+		if work == 0 {
+			work = 1
+		}
+		totalOps += work
+		if totalOps > maxCvarTupleDeltaOps {
+			return nil, errors.New("cvar variation work budget exceeded")
+		}
+		values, next, err := unpackVariationDeltaValuesLimitInto(t.Stream, curr, tupleEnd, deltaCount, cvtCount, deltaScratch)
 		if err != nil {
 			return nil, err
+		}
+		if cap(values) > cap(deltaScratch) {
+			deltaScratch = values
 		}
 		if next > tupleEnd {
 			return nil, errors.New("cvar unpacked tuple deltas exceed variationDataSize")
@@ -2094,6 +2203,10 @@ func unpackVariationDeltaValues(s api.Stream, offset int64, count int, numPoints
 }
 
 func unpackVariationDeltaValuesLimit(s api.Stream, offset, limit int64, count int, numPoints int) ([]int16, int64, error) {
+	return unpackVariationDeltaValuesLimitInto(s, offset, limit, count, numPoints, nil)
+}
+
+func unpackVariationDeltaValuesLimitInto(s api.Stream, offset, limit int64, count int, numPoints int, dst []int16) ([]int16, int64, error) {
 	if s == nil {
 		return nil, offset, errors.New("nil stream")
 	}
@@ -2109,7 +2222,18 @@ func unpackVariationDeltaValuesLimit(s api.Stream, offset, limit int64, count in
 	if offset < 0 || offset > limit {
 		return nil, offset, errors.New("delta run truncated")
 	}
-	values := make([]int16, count)
+	if count > 0 {
+		minBytes := (int64(count)-1)/64 + 1
+		if minBytes > limit-offset {
+			return nil, offset, errors.New("delta run truncated")
+		}
+	}
+	var values []int16
+	if cap(dst) >= count {
+		values = dst[:count]
+	} else {
+		values = make([]int16, count)
+	}
 	for i := 0; i < count; {
 		if offset >= limit {
 			return nil, offset, errors.New("delta run truncated")

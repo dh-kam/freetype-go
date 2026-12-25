@@ -241,7 +241,15 @@ func parsePrep(s api.Stream) ([]byte, error) {
 	return readStreamData(s)
 }
 
+const (
+	maxCVTEntries     = 65536
+	maxHdmxTotalBytes = 32 << 20
+)
+
 func parseCvt(s api.Stream) ([]int32, error) {
+	if s == nil {
+		return nil, errors.New("nil cvt stream")
+	}
 	size := s.Size()
 	if size < 0 {
 		return nil, errors.New("negative cvt table size")
@@ -250,6 +258,9 @@ func parseCvt(s api.Stream) ([]int32, error) {
 		return nil, fmt.Errorf("cvt table size %d exceeds maximum allowed table size", size)
 	}
 	n := size / 2
+	if n > maxCVTEntries {
+		return nil, fmt.Errorf("cvt table entry count %d exceeds maximum allowed %d", n, maxCVTEntries)
+	}
 	cvt := make([]int32, n)
 	for i := int64(0); i < n; i++ {
 		val, err := readInt16(s, i*2)
@@ -1120,8 +1131,15 @@ type HdmxTable struct {
 func parseHdmx(s api.Stream, numGlyphs int) (HdmxTable, error) {
 	var t HdmxTable
 	var err error
-	if s.Size() < 8 {
+	if s == nil {
+		return t, errors.New("nil hdmx stream")
+	}
+	size := s.Size()
+	if size < 8 {
 		return t, errors.New("hdmx table too short")
+	}
+	if size > maxSFNTTableStreamBytes {
+		return t, fmt.Errorf("hdmx table size %d exceeds maximum allowed table size", size)
 	}
 	t.Version, err = readUint16(s, 0)
 	if err != nil {
@@ -1145,12 +1163,17 @@ func parseHdmx(s api.Stream, numGlyphs int) (HdmxTable, error) {
 	if t.NumRecords < 0 {
 		return t, fmt.Errorf("invalid hdmx record count: %d", t.NumRecords)
 	}
-	if t.SizeDeviceRecord < int32(2+numGlyphs) {
+	if int64(t.SizeDeviceRecord) < 2+int64(numGlyphs) {
 		return t, fmt.Errorf("invalid hdmx device record size: %d", t.SizeDeviceRecord)
 	}
 	recordSize := int64(t.SizeDeviceRecord)
-	if s.Size() < 8+int64(t.NumRecords)*recordSize {
+	totalRecordBytes := int64(t.NumRecords) * recordSize
+	if totalRecordBytes < 0 || size < 8+totalRecordBytes {
 		return t, errors.New("hdmx table too short for declared records")
+	}
+	totalWidthBytes := int64(t.NumRecords) * int64(numGlyphs)
+	if totalRecordBytes > maxHdmxTotalBytes || totalWidthBytes > maxHdmxTotalBytes {
+		return t, fmt.Errorf("hdmx table size %d exceeds maximum allowed %d", totalRecordBytes, maxHdmxTotalBytes)
 	}
 
 	t.Records = make([]HdmxDeviceRecord, int(t.NumRecords))

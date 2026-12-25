@@ -106,7 +106,11 @@ func (c *CFF) parseCFFCharset(stream api.Stream, tableOffset int64, topDict map[
 	case 2:
 		return predefinedCFFCharset(cffExpertSubsetCharsetNames, glyphCount), nil
 	default:
-		return c.parseCFFCustomCharset(stream, tableOffset+charsetOffset, glyphCount, isCID)
+		charsetAbs, err := addOffset(tableOffset, charsetOffset)
+		if err != nil {
+			return nil, err
+		}
+		return c.parseCFFCustomCharset(stream, charsetAbs, glyphCount, isCID)
 	}
 }
 
@@ -232,7 +236,11 @@ func (c *CFF) parseCFFEncoding(stream api.Stream, tableOffset int64, topDict map
 		fillCFFPredefinedEncoding(encodingOffset, glyphIndexByName, &encoding, codeToGID, codeToName)
 		return encoding, codeToGID, codeToName, nil
 	default:
-		if err := c.parseCFFCustomEncoding(stream, tableOffset+encodingOffset, charset, glyphIndexByName, &encoding, codeToGID, codeToName); err != nil {
+		encodingAbs, err := addOffset(tableOffset, encodingOffset)
+		if err != nil {
+			return encoding, nil, nil, err
+		}
+		if err := c.parseCFFCustomEncoding(stream, encodingAbs, charset, glyphIndexByName, &encoding, codeToGID, codeToName); err != nil {
 			return encoding, nil, nil, err
 		}
 		return encoding, codeToGID, codeToName, nil

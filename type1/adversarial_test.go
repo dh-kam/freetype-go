@@ -469,3 +469,216 @@ func TestType1Face_PixelSizeBoundaryAndNilGlyphSlot(t *testing.T) {
 	var nilSlot *GlyphSlot
 	nilSlot.SetOutline(nil) // must not panic
 }
+
+func TestType1_LexerPrivateTokensMMArrayAndCharStringsCaps(t *testing.T) {
+	t.Run("lexer_token_cap", func(t *testing.T) {
+		data := bytes.Repeat([]byte("1 "), maxType1Tokens+500)
+		tokens := Lexer(data)
+		if len(tokens) != maxType1Tokens {
+			t.Fatalf("Lexer token count = %d, want %d", len(tokens), maxType1Tokens)
+		}
+	})
+
+	t.Run("private_tokens_stops_at_charstrings_and_caps", func(t *testing.T) {
+		var buf bytes.Buffer
+		buf.WriteString("/BlueValues [-10 0] def\n/CharStrings 200000 dict dup begin\n")
+		buf.Write(bytes.Repeat([]byte("/A 1 RD x ND\n"), 1000))
+		tokens := type1PrivateTokens(buf.Bytes())
+		for _, tok := range tokens {
+			if tok.Type == "Name" && tok.Value == "CharStrings" {
+				t.Fatal("expected type1PrivateTokens to stop before /CharStrings")
+			}
+		}
+		if len(tokens) > 20 {
+			t.Fatalf("expected few tokens before /CharStrings, got %d", len(tokens))
+		}
+
+		huge := bytes.Repeat([]byte("1 "), maxType1Tokens+500)
+		if got := len(type1PrivateTokens(huge)); got != maxType1Tokens {
+			t.Fatalf("type1PrivateTokens capped len = %d, want %d", got, maxType1Tokens)
+		}
+	})
+
+	t.Run("parse_ps_array_value_element_and_nested_caps", func(t *testing.T) {
+		flat := make([]Token, 0, maxType1ArrayElements+3)
+		flat = append(flat, Token{Type: "Delim", Value: "["})
+		for i := 0; i < maxType1ArrayElements+1; i++ {
+			flat = append(flat, Token{Type: "Number", Value: "1"})
+		}
+		flat = append(flat, Token{Type: "Delim", Value: "]"})
+		if _, _, ok := parsePSArrayValue(flat, 0, 0); ok {
+			t.Fatal("expected flat array exceeding maxType1ArrayElements to be rejected")
+		}
+
+		// Nested arrays: 300 sub-arrays * 250 elements each = 75,000 > 65,536
+		nested := []Token{{Type: "Delim", Value: "["}}
+		for i := 0; i < 300; i++ {
+			nested = append(nested, Token{Type: "Delim", Value: "["})
+			for j := 0; j < 250; j++ {
+				nested = append(nested, Token{Type: "Number", Value: "1"})
+			}
+			nested = append(nested, Token{Type: "Delim", Value: "]"})
+		}
+		nested = append(nested, Token{Type: "Delim", Value: "]"})
+		if _, _, ok := parsePSArrayValue(nested, 0, 0); ok {
+			t.Fatal("expected nested arrays exceeding cumulative maxType1ArrayElements to be rejected")
+		}
+	})
+
+	t.Run("tokens_after_name_bounded", func(t *testing.T) {
+		toks := []Token{{Type: "Name", Value: "FontMatrix"}, {Type: "Delim", Value: "["}}
+		for i := 0; i < 1000; i++ {
+			toks = append(toks, Token{Type: "Number", Value: "0"})
+		}
+		toks = append(toks, Token{Type: "Delim", Value: "]"})
+		got, ok := tokensAfterName(toks, "FontMatrix", 6)
+		if !ok || len(got) != 6 {
+			t.Fatalf("tokensAfterName(FontMatrix, 6) = (len=%d, ok=%v), want (6, true)", len(got), ok)
+		}
+	})
+
+	t.Run("charstrings_count_cap", func(t *testing.T) {
+		var buf bytes.Buffer
+		buf.WriteString("/CharStrings 70000 dict dup begin\n")
+		entry := []byte("/a 0 RD ND\n")
+		for i := 0; i <= maxType1CharStrings; i++ {
+			buf.Write(entry)
+		}
+		buf.WriteString("end\n")
+		if _, _, err := parseType1CharStrings(buf.Bytes(), -1); err == nil {
+			t.Fatal("expected parseType1CharStrings to reject > maxType1CharStrings entries")
+		}
+	})
+}
+
+func TestParseAFM_CapsAndNaNInfRejection(t *testing.T) {
+	t.Run("oversized_direct_input", func(t *testing.T) {
+		oversized := make([]byte, maxAFMBytes+1)
+		if _, err := ParseAFM(oversized); err == nil {
+			t.Fatal("expected ParseAFM to reject input exceeding maxAFMBytes")
+		}
+	})
+
+	t.Run("char_metrics_cap", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("StartFontMetrics 4.1\nStartCharMetrics 70000\n")
+		for i := 0; i <= maxAFMCharMetrics; i++ {
+			sb.WriteString("C 65 ; WX 500 ; N A\n")
+		}
+		sb.WriteString("EndCharMetrics\nEndFontMetrics\n")
+		if _, err := ParseAFM([]byte(sb.String())); err == nil {
+			t.Fatal("expected ParseAFM to reject > maxAFMCharMetrics entries")
+		}
+	})
+
+	t.Run("kern_pairs_cap", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("StartFontMetrics 4.1\nStartKernPairs 300000\n")
+		for i := 0; i <= maxAFMKernPairs; i++ {
+			sb.WriteString("KPX A B 1\n")
+		}
+		sb.WriteString("EndKernPairs\nEndFontMetrics\n")
+		if _, err := ParseAFM([]byte(sb.String())); err == nil {
+			t.Fatal("expected ParseAFM to reject > maxAFMKernPairs entries")
+		}
+	})
+
+	t.Run("nan_and_inf_rejected", func(t *testing.T) {
+		cases := []string{
+			"ItalicAngle NaN\n",
+			"ItalicAngle +Inf\n",
+			"ItalicAngle -Inf\n",
+			"FontBBox 0 0 Inf 100\n",
+			"StartCharMetrics 1\nC 65 ; WX NaN ; N A\nEndCharMetrics\n",
+			"StartCharMetrics 1\nC 65 ; WX 500 ; N A ; B 0 0 -Inf 10\nEndCharMetrics\n",
+			"StartKernPairs 1\nKPX A V NaN\nEndKernPairs\n",
+		}
+		for _, src := range cases {
+			if _, err := ParseAFM([]byte(src)); err == nil {
+				t.Fatalf("expected ParseAFM to reject non-finite float in %q", src)
+			}
+		}
+	})
+}
+
+func TestType1Face_MetricsCachingAndInvalidation(t *testing.T) {
+	loaded, err := NewLoader(nil).LoadFace(type1TestStream{data: testType1FacePFA()})
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	face := loaded.(*Face)
+
+	gid, err := face.GetGlyphIndex('A')
+	if err != nil || gid == 0 {
+		t.Fatalf("GetGlyphIndex('A') = (%d, %v)", gid, err)
+	}
+	if len(face.loadedMetrics) != 0 {
+		t.Fatalf("expected empty loadedMetrics initially, got %d", len(face.loadedMetrics))
+	}
+
+	_, _ = face.Shape("AAAA")
+	if _, ok := face.loadedMetrics[gid]; !ok {
+		t.Fatal("expected Shape/getGlyphMetricsLocked to cache computed metrics")
+	}
+
+	// Verify SetPixelSizes invalidates cache.
+	if err := face.SetPixelSizes(500, 500); err != nil {
+		t.Fatalf("SetPixelSizes failed: %v", err)
+	}
+	if len(face.loadedMetrics) != 0 {
+		t.Fatal("expected SetPixelSizes to clear loadedMetrics cache")
+	}
+
+	adv1, _, err := face.GetGlyphMetrics(gid)
+	if err != nil {
+		t.Fatalf("GetGlyphMetrics failed: %v", err)
+	}
+	if _, ok := face.loadedMetrics[gid]; !ok {
+		t.Fatal("expected GetGlyphMetrics to populate loadedMetrics cache")
+	}
+
+	// Verify SetAFM invalidates cache and updates metrics.
+	face.SetAFM(&AFM{
+		CharMetrics: []AFMCharMetric{{Name: "A", WidthX: 800}},
+	})
+	if len(face.loadedMetrics) != 0 {
+		t.Fatal("expected SetAFM to clear loadedMetrics cache")
+	}
+	adv2, _, err := face.GetGlyphMetrics(gid)
+	if err != nil {
+		t.Fatalf("GetGlyphMetrics after SetAFM failed: %v", err)
+	}
+	if adv2 == adv1 || adv2 != 400*64 {
+		t.Fatalf("advance after SetAFM = %d, want %d (prev %d)", adv2, 400*64, adv1)
+	}
+
+	face.SetPFM(nil)
+	if len(face.loadedMetrics) != 0 {
+		t.Fatal("expected SetPFM to clear loadedMetrics cache")
+	}
+	_, _, _ = face.GetGlyphMetrics(gid)
+	face.SetCompanionMetrics(nil)
+	if len(face.loadedMetrics) != 0 {
+		t.Fatal("expected SetCompanionMetrics to clear loadedMetrics cache")
+	}
+}
+
+func TestLoadFace_DotfilePathSkipsCompanionDiscovery(t *testing.T) {
+	dir := t.TempDir()
+	dotFontPath := filepath.Join(dir, ".pfb")
+	pfb := testType1PFB(testType1FacePFA())
+	if err := os.WriteFile(dotFontPath, pfb, 0o600); err != nil {
+		t.Fatalf("WriteFile(.pfb) failed: %v", err)
+	}
+
+	loaded, err := NewLoader(nil).LoadFace(companionLoaderTestStream{
+		data: pfb,
+		path: dotFontPath,
+	})
+	if err != nil {
+		t.Fatalf("LoadFace on dotfile .pfb unexpectedly failed: %v", err)
+	}
+	if loaded == nil || loaded.GetNumGlyphs() == 0 {
+		t.Fatal("expected valid face loaded from .pfb path")
+	}
+}

@@ -6,18 +6,43 @@ import (
 	"strings"
 )
 
+const maxCFFDictOps = 1_000_000
+
 // ParseDict parses a CFF DICT structure.
 func ParseDict(data []byte) (map[int][]float64, error) {
-	return parseDict(data, nil, nil)
+	return parseDictWithBudget(data, nil, nil, nil)
 }
 
 func parseDict(data []byte, varStore *VariationStore, varCoords []float64) (map[int][]float64, error) {
+	return parseDictWithBudget(data, varStore, varCoords, nil)
+}
+
+func consumeDictOps(budget *int, n int) error {
+	if n <= 0 {
+		return nil
+	}
+	if n > *budget {
+		*budget = 0
+		return fmt.Errorf("CFF DICT operation budget exceeded")
+	}
+	*budget -= n
+	return nil
+}
+
+func parseDictWithBudget(data []byte, varStore *VariationStore, varCoords []float64, opsBudget *int) (map[int][]float64, error) {
+	if opsBudget == nil {
+		budget := maxCFFDictOps
+		opsBudget = &budget
+	}
 	dict := make(map[int][]float64)
 	var stack []float64
 	vsIndex := 0
 
 	i := 0
 	for i < len(data) {
+		if err := consumeDictOps(opsBudget, 1); err != nil {
+			return nil, err
+		}
 		b0 := data[i]
 		i++
 
@@ -55,8 +80,14 @@ func parseDict(data []byte, varStore *VariationStore, varCoords []float64) (map[
 					blendVector = make([]float64, k)
 				}
 				k := len(blendVector)
-				if n <= 0 || n > len(stack) || (k > 0 && n > len(stack)/(k+1)) {
+				if k <= 0 {
+					return nil, fmt.Errorf("invalid zero region count in DICT blend")
+				}
+				if n <= 0 || n > len(stack)/(k+1) {
 					return nil, fmt.Errorf("stack underflow in DICT blend")
+				}
+				if err := consumeDictOps(opsBudget, n*(k+1)); err != nil {
+					return nil, err
 				}
 				baseIdx := len(stack) - n - n*k
 				deltasIdx := len(stack) - n*k
@@ -110,6 +141,9 @@ func parseDict(data []byte, varStore *VariationStore, varCoords []float64) (map[
 			for !done {
 				if i >= len(data) {
 					return nil, fmt.Errorf("unexpected EOF reading BCD")
+				}
+				if err := consumeDictOps(opsBudget, 1); err != nil {
+					return nil, err
 				}
 				b := data[i]
 				i++

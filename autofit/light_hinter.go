@@ -61,7 +61,7 @@ type LightFontMetrics struct {
 // afhints.c FT_LOAD_TARGET_LIGHT pipeline. Horizontal (X-axis) coordinates are
 // never modified.
 func (h *LightHinter) HintWithMetrics(outline api.Outline, size int32, metrics *LightFontMetrics) error {
-	if outline == nil || size < 6 {
+	if h == nil || outline == nil || size < 6 {
 		return nil
 	}
 	if metrics != nil && metrics.DisableHinting {
@@ -113,7 +113,7 @@ func (h *LightHinter) HintWithMetrics(outline api.Outline, size int32, metrics *
 // HintWithStdHW applies Y-axis-only light hinting using an optional font-level
 // standard horizontal stem width (in 26.6 fixed-point pixels).
 func (h *LightHinter) HintWithStdHW(outline api.Outline, size int32, stdHW26 int32) error {
-	if outline == nil || size < 6 {
+	if h == nil || outline == nil || size < 6 {
 		return nil
 	}
 	points := outline.GetPoints()
@@ -148,6 +148,9 @@ func (h *LightHinter) HintWithStdHW(outline api.Outline, size int32, stdHW26 int
 
 // Hint implements api.Hinter.
 func (h *LightHinter) Hint(outline api.Outline, size int32) error {
+	if h == nil {
+		return nil
+	}
 	return h.HintWithStdHW(outline, size, h.stdHW26)
 }
 
@@ -202,9 +205,6 @@ func detectHorizontalFeatures(points []api.Vector, tags []byte, contours []int) 
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= len(points) {
-			if end >= 0 && end < len(points) {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1

@@ -70,12 +70,20 @@ func Mul26(a, b int32) int32 {
 	return int32(ret >> 6)
 }
 
-// Div26 computes (a * 64) / b truncated toward zero, matching FreeType's Ins_DIV (FT_MulDiv_No_Round).
+// Div26 computes (a * 64) / b truncated toward zero, matching FreeType's Ins_DIV (FT_MulDiv_No_Round),
+// saturating on int32 overflow.
 func Div26(a, b int32) int32 {
 	if b == 0 {
 		return 0
 	}
-	return int32((int64(a) << 6) / int64(b))
+	q := (int64(a) << 6) / int64(b)
+	if q > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if q < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(q)
 }
 
 type mathEngine struct{}

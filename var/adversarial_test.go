@@ -389,3 +389,166 @@ func TestVar_M08HardeningChecks(t *testing.T) {
 		}
 	})
 }
+
+func TestGvar_H7TuplePointBudgetAndScratchReuse(t *testing.T) {
+	// Build a gvar glyph variation stream with 1000 active tuples over 20,000 points
+	// (20,000,000 tuple*point ops > maxGvarTuplePointOps = 16,000,000), using compact
+	// zero-delta runs (control byte 0xBF = 64 zeros per byte).
+	const (
+		numPoints = 20000
+		numTuples = 1000
+	)
+	// Each axis delta stream for 20,000 zero deltas needs ceil(20000/64) = 313 bytes.
+	// Total per tuple = 626 bytes (X + Y).
+	zeroRunBytes := (numPoints + 63) / 64
+	singleTupleData := bytes.Repeat([]byte{0xBF}, zeroRunBytes*2)
+	headerSize := 4 + numTuples*(4+2) // tupleVariationHeader (4) + embedded peak (2)
+	buf := &bytes.Buffer{}
+	writeUint16(buf, uint16(numTuples))
+	writeUint16(buf, uint16(headerSize))
+	for i := 0; i < numTuples; i++ {
+		writeUint16(buf, uint16(len(singleTupleData)))
+		writeUint16(buf, tupleEmbeddedPeak)
+		writeF2Dot14(buf, 1.0)
+	}
+	for i := 0; i < numTuples; i++ {
+		buf.Write(singleTupleData)
+	}
+	gvarBytes := buf.Bytes()
+
+	ve := &VariationEngine{
+		Coords: []float32{1.0},
+		Gvar: &GvarTable{
+			Stream:           &memStream{data: gvarBytes},
+			GlyphDataOffsets: []uint32{0, uint32(len(gvarBytes))},
+			AxisCount:        1,
+		},
+	}
+	pts := make([]api.Vector, numPoints)
+	if _, err := ve.GetGlyphDeltas(0, pts, []int{numPoints - 1}); err == nil {
+		t.Fatal("expected GetGlyphDeltas to reject glyph exceeding maxGvarTuplePointOps")
+	}
+
+	// Verify a moderate multi-tuple glyph succeeds accurately with reused scratch buffers.
+	const okTuples = 4
+	okBuf := &bytes.Buffer{}
+	writeUint16(okBuf, okTuples)
+	writeUint16(okBuf, uint16(4+okTuples*6))
+	for i := 0; i < okTuples; i++ {
+		writeUint16(okBuf, 4) // 2 bytes X + 2 bytes Y
+		writeUint16(okBuf, tupleEmbeddedPeak)
+		writeF2Dot14(okBuf, 1.0)
+	}
+	for i := 0; i < okTuples; i++ {
+		okBuf.Write([]byte{0, 2}) // X += 2
+		okBuf.Write([]byte{0, 3}) // Y += 3
+	}
+	okBytes := okBuf.Bytes()
+	ve.Gvar = &GvarTable{
+		Stream:           &memStream{data: okBytes},
+		GlyphDataOffsets: []uint32{0, uint32(len(okBytes))},
+		AxisCount:        1,
+	}
+	got, err := ve.GetGlyphDeltas(0, []api.Vector{{X: 0, Y: 0}}, []int{0})
+	if err != nil {
+		t.Fatalf("GetGlyphDeltas moderate multi-tuple failed: %v", err)
+	}
+	if got[0].X != 8*64 || got[0].Y != 12*64 {
+		t.Fatalf("got delta (%d, %d), want (%d, %d)", got[0].X, got[0].Y, 8*64, 12*64)
+	}
+}
+
+func TestVar_H9UnpackPreallocAndCvarBudgetAndGvarSharedTupleCap(t *testing.T) {
+	t.Run("unpack_delta_values_rejects_huge_count_before_alloc", func(t *testing.T) {
+		// 1-byte stream can encode at most 64 zero deltas; asking for 100000000 must fail before make().
+		if _, _, err := unpackVariationDeltaValuesLimit(&memStream{data: []byte{0xBF}}, 0, 1, 100_000_000, 100_000_000); err == nil {
+			t.Fatal("expected unpackVariationDeltaValuesLimit to reject huge count on tiny stream")
+		}
+		// Exact boundary: 64 zero deltas in 1 byte must succeed, 65 must fail.
+		vals, next, err := unpackVariationDeltaValuesLimit(&memStream{data: []byte{0xBF}}, 0, 1, 64, 64)
+		if err != nil || len(vals) != 64 || next != 1 {
+			t.Fatalf("64 zero deltas in 1 byte = (len=%d, next=%d, err=%v), want (64, 1, nil)", len(vals), next, err)
+		}
+		if _, _, err := unpackVariationDeltaValuesLimit(&memStream{data: []byte{0xBF}}, 0, 1, 65, 65); err == nil {
+			t.Fatal("expected 65 deltas in 1 byte to fail")
+		}
+	})
+
+	t.Run("cvar_work_budget_enforced", func(t *testing.T) {
+		const (
+			cvtCount  = 64000
+			numTuples = 300 // 300 * 64000 = 19,200,000 > maxCvarTupleDeltaOps (16,000,000)
+		)
+		zeroRunBytes := (cvtCount + 63) / 64 // 1000 bytes
+		tupleData := bytes.Repeat([]byte{0xBF}, zeroRunBytes)
+		headerSize := 8 + numTuples*6
+		buf := &bytes.Buffer{}
+		writeUint16(buf, 1) // major
+		writeUint16(buf, 0) // minor
+		writeUint16(buf, numTuples)
+		writeUint16(buf, uint16(headerSize))
+		for i := 0; i < numTuples; i++ {
+			writeUint16(buf, uint16(len(tupleData)))
+			writeUint16(buf, tupleEmbeddedPeak)
+			writeF2Dot14(buf, 1.0)
+		}
+		for i := 0; i < numTuples; i++ {
+			buf.Write(tupleData)
+		}
+		cvar, err := ParseCvar(&memStream{data: buf.Bytes()}, 1)
+		if err != nil {
+			t.Fatalf("ParseCvar failed: %v", err)
+		}
+		if _, err := cvar.GetCVTDeltas(cvtCount, []float32{1.0}); err == nil {
+			t.Fatal("expected CvarTable.GetCVTDeltas to reject workload exceeding maxCvarTupleDeltaOps")
+		}
+	})
+
+	t.Run("gvar_shared_tuples_cap_and_stream_size_cap", func(t *testing.T) {
+		// Fake huge stream > maxVarTableStreamBytes
+		if _, err := ParseGvar(&oversizedFakeStream{size: maxVarTableStreamBytes + 4}); err == nil {
+			t.Fatal("expected ParseGvar to reject stream exceeding maxVarTableStreamBytes")
+		}
+
+		// sharedTupleCount=60000, axisCount=1000 -> sharedAllocBytes ~ 240 MiB > maxGvarSharedTupleBytes (32 MiB)
+		hdr := make([]byte, 24)
+		binary.BigEndian.PutUint16(hdr[0:2], 1)
+		binary.BigEndian.PutUint16(hdr[2:4], 0)
+		binary.BigEndian.PutUint16(hdr[4:6], 1000)  // axisCount
+		binary.BigEndian.PutUint16(hdr[6:8], 60000) // sharedTupleCount
+		binary.BigEndian.PutUint32(hdr[8:12], 24)   // sharedTuplesOffset
+		binary.BigEndian.PutUint16(hdr[12:14], 0)   // glyphCount
+		binary.BigEndian.PutUint32(hdr[16:20], 24)  // glyphDataArrayOffset
+		if _, err := ParseGvar(&oversizedFakeStream{size: 200 << 20, prefix: hdr}); err == nil {
+			t.Fatal("expected ParseGvar to reject shared tuples exceeding maxGvarSharedTupleBytes")
+		}
+	})
+}
+
+type oversizedFakeStream struct {
+	size   int64
+	prefix []byte
+}
+
+func (s *oversizedFakeStream) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off >= s.size {
+		return 0, nil
+	}
+	n := len(p)
+	if int64(n) > s.size-off {
+		n = int(s.size - off)
+	}
+	for i := 0; i < n; i++ {
+		idx := off + int64(i)
+		if idx < int64(len(s.prefix)) {
+			p[i] = s.prefix[idx]
+		} else {
+			p[i] = 0
+		}
+	}
+	return n, nil
+}
+
+func (s *oversizedFakeStream) Size() int64 {
+	return s.size
+}

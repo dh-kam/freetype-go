@@ -146,4 +146,14 @@ func TestDiv26TruncatesTowardZero(t *testing.T) {
 			t.Errorf("Div26(%d, %d) = %d; want %d", tt.a, tt.b, got, tt.want)
 		}
 	}
+	// Overflow saturation checks.
+	if got := Div26(math.MaxInt32, 1); got != math.MaxInt32 {
+		t.Errorf("Div26(MaxInt32, 1) = %d; want MaxInt32", got)
+	}
+	if got := Div26(math.MinInt32, 1); got != math.MinInt32 {
+		t.Errorf("Div26(MinInt32, 1) = %d; want MinInt32", got)
+	}
+	if got := Div26(math.MinInt32, -1); got != math.MaxInt32 {
+		t.Errorf("Div26(MinInt32, -1) = %d; want MaxInt32", got)
+	}
 }

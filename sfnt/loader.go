@@ -59,7 +59,7 @@ func NumFaces(stream api.Stream) (int, error) {
 }
 
 func (l *loader) Handles(stream api.Stream) bool {
-	if stream.Size() < 4 {
+	if stream == nil || stream.Size() < 4 {
 		return false
 	}
 	var buf [4]byte
@@ -171,24 +171,26 @@ func (l *loader) LoadFaceIndex(stream api.Stream, faceIndex int) (api.Face, erro
 	f.instrs = make(map[int32][]byte)
 	f.recomputeSizeMetrics()
 
-	vm := f.getVM()
-	defer vm.Free()
-
 	if err := f.scaleCVT(); err != nil {
 		return nil, fmt.Errorf("failed to apply CVT variations: %w", err)
 	}
-	copyIntoVMcvt(vm, f.scaledCVT)
 
-	// Run fpgm once at load time to populate functions/instructions
+	// Run fpgm once at load time to populate functions/instructions, releasing
+	// the fpgm VM before runPrep allocates its own VM.
 	if len(f.fpgm) > 0 {
-		vm.Code = f.fpgm
-		vm.IP = 0
-		vm.Functions = f.funcs
-		vm.Instructions = f.instrs
-		f.fpgmErr = vm.Run()
-		if f.fpgmErr == nil {
-			copy(f.scaledCVT, vm.CVT[:len(f.scaledCVT)])
-		}
+		func() {
+			vm := f.getVM()
+			defer vm.Free()
+			copyIntoVMcvt(vm, f.scaledCVT)
+			vm.Code = f.fpgm
+			vm.IP = 0
+			vm.Functions = f.funcs
+			vm.Instructions = f.instrs
+			f.fpgmErr = vm.Run()
+			if f.fpgmErr == nil {
+				copy(f.scaledCVT, vm.CVT[:len(f.scaledCVT)])
+			}
+		}()
 	}
 
 	// Run prep
@@ -361,6 +363,9 @@ func (l *loader) LoadFaceIndex(stream api.Stream, faceIndex int) (api.Face, erro
 }
 
 func sfntFaceCount(stream api.Stream) (int, error) {
+	if stream == nil {
+		return 0, errors.New("nil stream")
+	}
 	if stream.Size() < 4 {
 		return 0, errors.New("stream too short for SFNT signature")
 	}
@@ -398,6 +403,9 @@ func sfntFaceCount(stream api.Stream) (int, error) {
 }
 
 func sfntDirectoryOffset(stream api.Stream, faceIndex int) (int64, error) {
+	if stream == nil {
+		return 0, errors.New("nil stream")
+	}
 	if faceIndex < 0 {
 		return 0, errors.New("negative face index")
 	}
@@ -483,6 +491,7 @@ type Face struct {
 	glyphRenderer     api.GlyphRenderer
 	cff               *cff.CFF
 	glyphSlot         *GlyphSlot
+	glyphSlotEntry    *cachedGlyphEntry
 	xPPEM             int
 	yPPEM             int
 	xScale            int32
@@ -867,7 +876,10 @@ func (f *Face) ShapeDetailed(text string) ([]int, []ShapedPosition) {
 func (f *Face) GetGlyphSlot() api.GlyphSlot {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.glyphSlot
+	if f.glyphSlotEntry != nil {
+		return cloneCachedEntryToSlot(f.glyphSlotEntry)
+	}
+	return cloneGlyphSlot(f.glyphSlot)
 }
 
 func (f *Face) GetColorLayers(glyphIndex int) ([]color.Layer, error) {

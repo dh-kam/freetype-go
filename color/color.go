@@ -13,12 +13,14 @@ import (
 )
 
 const (
-	maxPaintDepth           = 32
-	maxGlyphPaintNodes      = 16384
-	maxTotalPaintNodes      = 262144
-	maxCOLRTotalColorStops  = 1 << 20
-	maxCOLRVariationEntries = 1 << 20
-	maxCompositeMode        = 27
+	maxPaintDepth                 = 32
+	maxGlyphPaintNodes            = 16384
+	maxTotalPaintNodes            = 262144
+	maxCOLRTotalColorStops        = 1 << 20
+	maxCOLRVariationEntries       = 1 << 20
+	maxCOLRVariationAxes          = 64
+	maxCOLRVariationRegionIndexes = 4096
+	maxCompositeMode              = 27
 
 	// NoVariationIndex disables variation for COLR varIndexBase fields.
 	NoVariationIndex = uint32(0xFFFFFFFF)
@@ -371,10 +373,16 @@ type ItemVariationStore struct {
 type VariationRegionList struct {
 	AxisCount uint16
 	Regions   []VariationRegion
+
+	parsed             bool
+	hasNonZeroAtOrigin bool
 }
 
 type VariationRegion struct {
 	Axes []VariationRegionAxis
+
+	hasActiveAxes bool
+	activeAxes    []int
 }
 
 type VariationRegionAxis struct {
@@ -392,6 +400,8 @@ type ItemVariationData struct {
 	RegionIndexes    []uint16
 	DeltaSetSize     uint32
 	Deltas           [][]int32
+
+	subtableID uint32
 }
 
 type DeltaSetIndex struct {
@@ -457,8 +467,30 @@ func (c *COLR) VarIndexDelta(varIndexBase uint32, sequence uint32, coords []floa
 	return c.VariationDelta(varIndexBase+sequence, coords)
 }
 
+func coordsAllZero(coords []float32, axisCount int) bool {
+	limit := len(coords)
+	if axisCount >= 0 && axisCount < limit {
+		limit = axisCount
+	}
+	for i := 0; i < limit; i++ {
+		if coords[i] != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (ivs *ItemVariationStore) Delta(outerIndex, innerIndex uint32, coords []float32) float32 {
 	if ivs == nil || outerIndex >= uint32(len(ivs.ItemVariationData)) {
+		return 0
+	}
+	regions := ivs.VariationRegionList.Regions
+	nRegions := len(regions)
+	if nRegions == 0 {
+		return 0
+	}
+	if ivs.VariationRegionList.parsed && !ivs.VariationRegionList.hasNonZeroAtOrigin &&
+		coordsAllZero(coords, int(ivs.VariationRegionList.AxisCount)) {
 		return 0
 	}
 	data := &ivs.ItemVariationData[outerIndex]
@@ -467,12 +499,52 @@ func (ivs *ItemVariationStore) Delta(outerIndex, innerIndex uint32, coords []flo
 	}
 
 	row := data.Deltas[innerIndex]
-	var total float32
-	for i, regionIndex := range data.RegionIndexes {
-		if i >= len(row) || int(regionIndex) >= len(ivs.VariationRegionList.Regions) {
+	n := len(data.RegionIndexes)
+	if len(row) < n {
+		n = len(row)
+	}
+	var (
+		total       float32
+		hasPrev     bool
+		prevRegion  uint16
+		prevScalar  float32
+		scalarCache map[uint16]float32
+		useCache    = n > 4
+	)
+	for i := 0; i < n; i++ {
+		regionIndex := data.RegionIndexes[i]
+		if int(regionIndex) >= nRegions {
 			continue
 		}
-		scalar := variationRegionScalar(ivs.VariationRegionList.Regions[regionIndex], coords)
+		var scalar float32
+		if hasPrev && regionIndex == prevRegion {
+			scalar = prevScalar
+		} else if useCache {
+			if scalarCache == nil {
+				capHint := n
+				if nRegions < capHint {
+					capHint = nRegions
+				}
+				if capHint > 64 {
+					capHint = 64
+				}
+				scalarCache = make(map[uint16]float32, capHint)
+			}
+			if cached, ok := scalarCache[regionIndex]; ok {
+				scalar = cached
+			} else {
+				scalar = variationRegionScalar(regions[regionIndex], coords)
+				scalarCache[regionIndex] = scalar
+			}
+			prevRegion = regionIndex
+			prevScalar = scalar
+			hasPrev = true
+		} else {
+			scalar = variationRegionScalar(regions[regionIndex], coords)
+			prevRegion = regionIndex
+			prevScalar = scalar
+			hasPrev = true
+		}
 		if scalar != 0 {
 			total += float32(row[i]) * scalar
 		}
@@ -480,38 +552,231 @@ func (ivs *ItemVariationStore) Delta(outerIndex, innerIndex uint32, coords []flo
 	return total
 }
 
+func variationAxisScalar(axis VariationRegionAxis, coord float32) float32 {
+	start := float32(axis.StartCoord)
+	peak := float32(axis.PeakCoord)
+	end := float32(axis.EndCoord)
+
+	if peak == 0 || coord == peak {
+		return 1
+	}
+	if !(coord > start && coord < end) {
+		return 0
+	}
+	if coord < peak {
+		denom := peak - start
+		if denom == 0 {
+			return 0
+		}
+		return (coord - start) / denom
+	}
+	denom := end - peak
+	if denom == 0 {
+		return 0
+	}
+	return (end - coord) / denom
+}
+
 func variationRegionScalar(region VariationRegion, coords []float32) float32 {
+	if region.hasActiveAxes {
+		if len(region.activeAxes) == 0 {
+			return 1
+		}
+		scalar := float32(1)
+		for _, i := range region.activeAxes {
+			coord := float32(0)
+			if i < len(coords) {
+				coord = coords[i]
+			}
+			s := variationAxisScalar(region.Axes[i], coord)
+			if s == 0 {
+				return 0
+			}
+			scalar *= s
+		}
+		return scalar
+	}
 	scalar := float32(1)
 	for i, axis := range region.Axes {
 		coord := float32(0)
 		if i < len(coords) {
 			coord = coords[i]
 		}
-		start := float32(axis.StartCoord)
-		peak := float32(axis.PeakCoord)
-		end := float32(axis.EndCoord)
-
-		if peak == 0 || coord == peak {
-			continue
-		}
-		if coord <= start || coord >= end {
+		s := variationAxisScalar(axis, coord)
+		if s == 0 {
 			return 0
 		}
-		if coord < peak {
-			denom := peak - start
-			if denom == 0 {
-				return 0
-			}
-			scalar *= (coord - start) / denom
-		} else {
-			denom := end - peak
-			if denom == 0 {
-				return 0
-			}
-			scalar *= (end - coord) / denom
-		}
+		scalar *= s
 	}
 	return scalar
+}
+
+type variationDeltaKey struct {
+	subtable uint32
+	inner    uint32
+	byID     bool
+}
+
+// variationEvalCache caches region scalars and item deltas per (COLR, coords)
+// for the duration of a single EvaluateClipBox, EvaluatePaint, or renderV1 call.
+type variationEvalCache struct {
+	colr          *COLR
+	coords        []float32
+	allZero       bool
+	denseScalars  []float32
+	denseValid    []bool
+	sparseScalars map[uint16]float32
+	deltaCache    map[variationDeltaKey]float32
+}
+
+func newVariationEvalCache(colr *COLR, coords []float32) *variationEvalCache {
+	vc := &variationEvalCache{
+		colr:   colr,
+		coords: coords,
+	}
+	if colr == nil || colr.ItemVariationStore == nil || len(colr.ItemVariationStore.VariationRegionList.Regions) == 0 {
+		vc.allZero = true
+		return vc
+	}
+	vrl := &colr.ItemVariationStore.VariationRegionList
+	if vrl.parsed && !vrl.hasNonZeroAtOrigin && coordsAllZero(coords, int(vrl.AxisCount)) {
+		vc.allZero = true
+	}
+	return vc
+}
+
+func (vc *variationEvalCache) regionScalar(regionIndex uint16) float32 {
+	regions := vc.colr.ItemVariationStore.VariationRegionList.Regions
+	if int(regionIndex) >= len(regions) {
+		return 0
+	}
+	if len(regions) <= 256 {
+		if vc.denseScalars == nil {
+			vc.denseScalars = make([]float32, len(regions))
+			vc.denseValid = make([]bool, len(regions))
+		}
+		if vc.denseValid[regionIndex] {
+			return vc.denseScalars[regionIndex]
+		}
+		s := variationRegionScalar(regions[regionIndex], vc.coords)
+		vc.denseScalars[regionIndex] = s
+		vc.denseValid[regionIndex] = true
+		return s
+	}
+	if vc.sparseScalars == nil {
+		vc.sparseScalars = make(map[uint16]float32)
+	}
+	if s, ok := vc.sparseScalars[regionIndex]; ok {
+		return s
+	}
+	s := variationRegionScalar(regions[regionIndex], vc.coords)
+	vc.sparseScalars[regionIndex] = s
+	return s
+}
+
+func (vc *variationEvalCache) delta(outerIndex, innerIndex uint32) float32 {
+	if vc == nil || vc.allZero || vc.colr == nil || vc.colr.ItemVariationStore == nil {
+		return 0
+	}
+	ivs := vc.colr.ItemVariationStore
+	if outerIndex >= uint32(len(ivs.ItemVariationData)) {
+		return 0
+	}
+	data := &ivs.ItemVariationData[outerIndex]
+	if innerIndex >= uint32(data.ItemCount) || innerIndex >= uint32(len(data.Deltas)) {
+		return 0
+	}
+	key := variationDeltaKey{subtable: outerIndex, inner: innerIndex}
+	if data.subtableID != 0 {
+		key.subtable = data.subtableID
+		key.byID = true
+	}
+	if vc.deltaCache != nil {
+		if v, ok := vc.deltaCache[key]; ok {
+			return v
+		}
+	}
+	row := data.Deltas[innerIndex]
+	n := len(data.RegionIndexes)
+	if len(row) < n {
+		n = len(row)
+	}
+	nRegions := len(ivs.VariationRegionList.Regions)
+	var total float32
+	for i := 0; i < n; i++ {
+		regionIndex := data.RegionIndexes[i]
+		if int(regionIndex) >= nRegions {
+			continue
+		}
+		scalar := vc.regionScalar(regionIndex)
+		if scalar != 0 {
+			total += float32(row[i]) * scalar
+		}
+	}
+	if vc.deltaCache == nil {
+		vc.deltaCache = make(map[variationDeltaKey]float32)
+	}
+	vc.deltaCache[key] = total
+	return total
+}
+
+func (vc *variationEvalCache) varIndexDelta(varIndexBase, sequence uint32) float32 {
+	if vc == nil || vc.allZero || vc.colr == nil {
+		return 0
+	}
+	if varIndexBase == NoVariationIndex || sequence > NoVariationIndex-varIndexBase {
+		return 0
+	}
+	deltaSetIndex, ok := vc.colr.DeltaSetIndex(varIndexBase + sequence)
+	if !ok {
+		return 0
+	}
+	return vc.delta(deltaSetIndex.OuterIndex, deltaSetIndex.InnerIndex)
+}
+
+func (vc *variationEvalCache) addDeltaInt16(value int16, varIndexBase, sequence uint32) int16 {
+	return clampInt16(math.Round(float64(value) + float64(vc.varIndexDelta(varIndexBase, sequence))))
+}
+
+func (vc *variationEvalCache) addDeltaUint16(value uint16, varIndexBase, sequence uint32) uint16 {
+	return clampUint16(math.Round(float64(value) + float64(vc.varIndexDelta(varIndexBase, sequence))))
+}
+
+func (vc *variationEvalCache) addDeltaF2Dot14(value F2Dot14, varIndexBase, sequence uint32) F2Dot14 {
+	raw := float64(value)*16384 + float64(vc.varIndexDelta(varIndexBase, sequence))
+	if raw < -32768 {
+		raw = -32768
+	} else if raw > 32767 {
+		raw = 32767
+	}
+	return F2Dot14(float32(raw) / 16384)
+}
+
+func (vc *variationEvalCache) addDeltaFixed1616(value Fixed1616, varIndexBase, sequence uint32) Fixed1616 {
+	raw := float64(value)*65536 + float64(vc.varIndexDelta(varIndexBase, sequence))
+	if raw < -2147483648 {
+		raw = -2147483648
+	} else if raw > 2147483647 {
+		raw = 2147483647
+	}
+	return Fixed1616(float32(raw / 65536))
+}
+
+func (vc *variationEvalCache) evaluateClipBox(box *ClipBox) *ClipBox {
+	if box == nil {
+		return nil
+	}
+	out := *box
+	if box.Format != 2 {
+		return &out
+	}
+	out.Format = 1
+	out.XMin = clampInt16(math.Floor(float64(box.XMin) + float64(vc.varIndexDelta(box.VarIndexBase, 0))))
+	out.YMin = clampInt16(math.Floor(float64(box.YMin) + float64(vc.varIndexDelta(box.VarIndexBase, 1))))
+	out.XMax = clampInt16(math.Ceil(float64(box.XMax) + float64(vc.varIndexDelta(box.VarIndexBase, 2))))
+	out.YMax = clampInt16(math.Ceil(float64(box.YMax) + float64(vc.varIndexDelta(box.VarIndexBase, 3))))
+	out.VarIndexBase = 0
+	return &out
 }
 
 // Paint interface for COLR v1
@@ -1691,6 +1956,7 @@ func parseItemVariationStore(s api.Stream, storeOffset uint32) (*ItemVariationSt
 	}
 
 	dataCache := make(map[uint32]ItemVariationData)
+	nextSubtableID := uint32(1)
 	for i := 0; i < int(itemVariationDataCount); i++ {
 		dataOffset, err := readUint32At(s, baseOffset+8+int64(i)*4)
 		if err != nil {
@@ -1707,6 +1973,8 @@ func parseItemVariationStore(s api.Stream, storeOffset uint32) (*ItemVariationSt
 		if err != nil {
 			return nil, fmt.Errorf("item variation data %d: %w", i, err)
 		}
+		data.subtableID = nextSubtableID
+		nextSubtableID++
 		dataCache[dataOffset] = data
 		store.ItemVariationData[i] = data
 	}
@@ -1720,6 +1988,9 @@ func parseVariationRegionList(s api.Stream, offset int64, budget *int64) (Variat
 	}
 	axisCount := binary.BigEndian.Uint16(header[0:2])
 	regionCount := binary.BigEndian.Uint16(header[2:4])
+	if axisCount > maxCOLRVariationAxes {
+		return VariationRegionList{}, fmt.Errorf("variation region list axis count %d exceeds limit %d", axisCount, maxCOLRVariationAxes)
+	}
 	regionSize := int64(axisCount) * 6
 	if !streamHasBytes(s, offset+4, int64(regionCount)*regionSize) {
 		return VariationRegionList{}, errors.New("variation region list out of bounds")
@@ -1734,24 +2005,35 @@ func parseVariationRegionList(s api.Stream, offset int64, budget *int64) (Variat
 
 	list := VariationRegionList{
 		AxisCount: axisCount,
+		parsed:    true,
 	}
 	if axisCount == 0 || regionCount == 0 {
 		return list, nil
 	}
 	list.Regions = make([]VariationRegion, int(regionCount))
 	for i := 0; i < int(regionCount); i++ {
-		region := VariationRegion{Axes: make([]VariationRegionAxis, int(axisCount))}
+		region := VariationRegion{
+			Axes:          make([]VariationRegionAxis, int(axisCount)),
+			hasActiveAxes: true,
+		}
 		for j := 0; j < int(axisCount); j++ {
 			axisOffset := offset + 4 + int64(i)*regionSize + int64(j)*6
 			var buf [6]byte
 			if err := readAtExact(s, buf[:], axisOffset); err != nil {
 				return VariationRegionList{}, err
 			}
-			region.Axes[j] = VariationRegionAxis{
+			axis := VariationRegionAxis{
 				StartCoord: ReadF2Dot14(buf[0:2]),
 				PeakCoord:  ReadF2Dot14(buf[2:4]),
 				EndCoord:   ReadF2Dot14(buf[4:6]),
 			}
+			region.Axes[j] = axis
+			if axis.PeakCoord != 0 {
+				region.activeAxes = append(region.activeAxes, j)
+			}
+		}
+		if !list.hasNonZeroAtOrigin && variationRegionScalar(region, nil) != 0 {
+			list.hasNonZeroAtOrigin = true
 		}
 		list.Regions[i] = region
 	}
@@ -1768,6 +2050,9 @@ func parseItemVariationData(s api.Stream, offset int64, budget *int64) (ItemVari
 	longWords := wordDeltaCountField&0x8000 != 0
 	wordDeltaCount := wordDeltaCountField & 0x7FFF
 	regionIndexCount := binary.BigEndian.Uint16(header[4:6])
+	if regionIndexCount > maxCOLRVariationRegionIndexes {
+		return ItemVariationData{}, fmt.Errorf("item variation region index count %d exceeds limit %d", regionIndexCount, maxCOLRVariationRegionIndexes)
+	}
 	if wordDeltaCount > regionIndexCount {
 		return ItemVariationData{}, errors.New("word delta count exceeds region index count")
 	}
@@ -2051,17 +2336,11 @@ func (c *COLR) EvaluateClipBox(box *ClipBox, coords []float32) *ClipBox {
 	if box == nil {
 		return nil
 	}
-	out := *box
 	if box.Format != 2 {
+		out := *box
 		return &out
 	}
-	out.Format = 1
-	out.XMin = clampInt16(math.Floor(float64(box.XMin) + float64(c.VarIndexDelta(box.VarIndexBase, 0, coords))))
-	out.YMin = clampInt16(math.Floor(float64(box.YMin) + float64(c.VarIndexDelta(box.VarIndexBase, 1, coords))))
-	out.XMax = clampInt16(math.Ceil(float64(box.XMax) + float64(c.VarIndexDelta(box.VarIndexBase, 2, coords))))
-	out.YMax = clampInt16(math.Ceil(float64(box.YMax) + float64(c.VarIndexDelta(box.VarIndexBase, 3, coords))))
-	out.VarIndexBase = 0
-	return &out
+	return newVariationEvalCache(c, coords).evaluateClipBox(box)
 }
 
 type paintEvalContext struct {
@@ -2069,15 +2348,17 @@ type paintEvalContext struct {
 	active      map[Paint]bool
 	memoGlyph   map[uint16]bool
 	activeGlyph map[uint16]bool
+	varCache    *variationEvalCache
 	nodes       int
 }
 
-func newPaintEvalContext() *paintEvalContext {
+func newPaintEvalContext(colr *COLR, coords []float32) *paintEvalContext {
 	return &paintEvalContext{
 		memo:        make(map[Paint]Paint),
 		active:      make(map[Paint]bool),
 		memoGlyph:   make(map[uint16]bool),
 		activeGlyph: make(map[uint16]bool),
+		varCache:    newVariationEvalCache(colr, coords),
 	}
 }
 
@@ -2090,7 +2371,7 @@ func isComparablePaint(p Paint) bool {
 }
 
 func (c *COLR) EvaluatePaint(p Paint, coords []float32) (Paint, error) {
-	return c.evaluatePaint(p, coords, 0, newPaintEvalContext())
+	return c.evaluatePaint(p, coords, 0, newPaintEvalContext(c, coords))
 }
 
 func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int, ctx *paintEvalContext) (Paint, error) {
@@ -2129,6 +2410,10 @@ func (c *COLR) evaluatePaint(p Paint, coords []float32, depth int, ctx *paintEva
 }
 
 func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *paintEvalContext) (Paint, error) {
+	var vc *variationEvalCache
+	if ctx != nil {
+		vc = ctx.varCache
+	}
 	switch paint := p.(type) {
 	case *PaintColrLayers:
 		out := *paint
@@ -2151,47 +2436,47 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 	case *PaintVarSolid:
 		return &PaintSolid{
 			PaletteIndex: paint.PaletteIndex,
-			Alpha:        clampF2Dot1401(c.addDeltaF2Dot14(paint.Alpha, paint.VarIndexBase, 0, coords)),
+			Alpha:        clampF2Dot1401(vc.addDeltaF2Dot14(paint.Alpha, paint.VarIndexBase, 0)),
 		}, nil
 	case *PaintLinearGradient:
 		out := *paint
-		out.ColorLine = evaluateColorLine(nil, paint.ColorLine, coords, false)
+		out.ColorLine = evaluateColorLine(nil, paint.ColorLine, false)
 		return &out, nil
 	case *PaintVarLinearGradient:
 		return &PaintLinearGradient{
-			ColorLine: evaluateColorLine(c, paint.ColorLine, coords, true),
-			X0:        c.addDeltaInt16(paint.X0, paint.VarIndexBase, 0, coords),
-			Y0:        c.addDeltaInt16(paint.Y0, paint.VarIndexBase, 1, coords),
-			X1:        c.addDeltaInt16(paint.X1, paint.VarIndexBase, 2, coords),
-			Y1:        c.addDeltaInt16(paint.Y1, paint.VarIndexBase, 3, coords),
-			X2:        c.addDeltaInt16(paint.X2, paint.VarIndexBase, 4, coords),
-			Y2:        c.addDeltaInt16(paint.Y2, paint.VarIndexBase, 5, coords),
+			ColorLine: evaluateColorLine(vc, paint.ColorLine, true),
+			X0:        vc.addDeltaInt16(paint.X0, paint.VarIndexBase, 0),
+			Y0:        vc.addDeltaInt16(paint.Y0, paint.VarIndexBase, 1),
+			X1:        vc.addDeltaInt16(paint.X1, paint.VarIndexBase, 2),
+			Y1:        vc.addDeltaInt16(paint.Y1, paint.VarIndexBase, 3),
+			X2:        vc.addDeltaInt16(paint.X2, paint.VarIndexBase, 4),
+			Y2:        vc.addDeltaInt16(paint.Y2, paint.VarIndexBase, 5),
 		}, nil
 	case *PaintRadialGradient:
 		out := *paint
-		out.ColorLine = evaluateColorLine(nil, paint.ColorLine, coords, false)
+		out.ColorLine = evaluateColorLine(nil, paint.ColorLine, false)
 		return &out, nil
 	case *PaintVarRadialGradient:
 		return &PaintRadialGradient{
-			ColorLine: evaluateColorLine(c, paint.ColorLine, coords, true),
-			X0:        c.addDeltaInt16(paint.X0, paint.VarIndexBase, 0, coords),
-			Y0:        c.addDeltaInt16(paint.Y0, paint.VarIndexBase, 1, coords),
-			R0:        c.addDeltaUint16(paint.R0, paint.VarIndexBase, 2, coords),
-			X1:        c.addDeltaInt16(paint.X1, paint.VarIndexBase, 3, coords),
-			Y1:        c.addDeltaInt16(paint.Y1, paint.VarIndexBase, 4, coords),
-			R1:        c.addDeltaUint16(paint.R1, paint.VarIndexBase, 5, coords),
+			ColorLine: evaluateColorLine(vc, paint.ColorLine, true),
+			X0:        vc.addDeltaInt16(paint.X0, paint.VarIndexBase, 0),
+			Y0:        vc.addDeltaInt16(paint.Y0, paint.VarIndexBase, 1),
+			R0:        vc.addDeltaUint16(paint.R0, paint.VarIndexBase, 2),
+			X1:        vc.addDeltaInt16(paint.X1, paint.VarIndexBase, 3),
+			Y1:        vc.addDeltaInt16(paint.Y1, paint.VarIndexBase, 4),
+			R1:        vc.addDeltaUint16(paint.R1, paint.VarIndexBase, 5),
 		}, nil
 	case *PaintSweepGradient:
 		out := *paint
-		out.ColorLine = evaluateColorLine(nil, paint.ColorLine, coords, false)
+		out.ColorLine = evaluateColorLine(nil, paint.ColorLine, false)
 		return &out, nil
 	case *PaintVarSweepGradient:
 		return &PaintSweepGradient{
-			ColorLine:  evaluateColorLine(c, paint.ColorLine, coords, true),
-			CenterX:    c.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 0, coords),
-			CenterY:    c.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 1, coords),
-			StartAngle: c.addDeltaF2Dot14(paint.StartAngle, paint.VarIndexBase, 2, coords),
-			EndAngle:   c.addDeltaF2Dot14(paint.EndAngle, paint.VarIndexBase, 3, coords),
+			ColorLine:  evaluateColorLine(vc, paint.ColorLine, true),
+			CenterX:    vc.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 0),
+			CenterY:    vc.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 1),
+			StartAngle: vc.addDeltaF2Dot14(paint.StartAngle, paint.VarIndexBase, 2),
+			EndAngle:   vc.addDeltaF2Dot14(paint.EndAngle, paint.VarIndexBase, 3),
 		}, nil
 	case *PaintGlyph:
 		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
@@ -2234,12 +2519,12 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 			return nil, err
 		}
 		transform := Affine2x3{
-			XX: c.addDeltaFixed1616(paint.Transform.XX, paint.VarIndexBase, 0, coords),
-			YX: c.addDeltaFixed1616(paint.Transform.YX, paint.VarIndexBase, 1, coords),
-			XY: c.addDeltaFixed1616(paint.Transform.XY, paint.VarIndexBase, 2, coords),
-			YY: c.addDeltaFixed1616(paint.Transform.YY, paint.VarIndexBase, 3, coords),
-			DX: c.addDeltaFixed1616(paint.Transform.DX, paint.VarIndexBase, 4, coords),
-			DY: c.addDeltaFixed1616(paint.Transform.DY, paint.VarIndexBase, 5, coords),
+			XX: vc.addDeltaFixed1616(paint.Transform.XX, paint.VarIndexBase, 0),
+			YX: vc.addDeltaFixed1616(paint.Transform.YX, paint.VarIndexBase, 1),
+			XY: vc.addDeltaFixed1616(paint.Transform.XY, paint.VarIndexBase, 2),
+			YY: vc.addDeltaFixed1616(paint.Transform.YY, paint.VarIndexBase, 3),
+			DX: vc.addDeltaFixed1616(paint.Transform.DX, paint.VarIndexBase, 4),
+			DY: vc.addDeltaFixed1616(paint.Transform.DY, paint.VarIndexBase, 5),
 		}
 		return &PaintTransform{Paint: child, Transform: transform}, nil
 	case *PaintTranslate:
@@ -2255,8 +2540,8 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 		}
 		return &PaintTranslate{
 			Paint: child,
-			DX:    c.addDeltaInt16(paint.DX, paint.VarIndexBase, 0, coords),
-			DY:    c.addDeltaInt16(paint.DY, paint.VarIndexBase, 1, coords),
+			DX:    vc.addDeltaInt16(paint.DX, paint.VarIndexBase, 0),
+			DY:    vc.addDeltaInt16(paint.DY, paint.VarIndexBase, 1),
 		}, nil
 	case *PaintScale:
 		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
@@ -2271,8 +2556,8 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 		}
 		return &PaintScale{
 			Paint:  child,
-			ScaleX: c.addDeltaF2Dot14(paint.ScaleX, paint.VarIndexBase, 0, coords),
-			ScaleY: c.addDeltaF2Dot14(paint.ScaleY, paint.VarIndexBase, 1, coords),
+			ScaleX: vc.addDeltaF2Dot14(paint.ScaleX, paint.VarIndexBase, 0),
+			ScaleY: vc.addDeltaF2Dot14(paint.ScaleY, paint.VarIndexBase, 1),
 		}, nil
 	case *PaintScaleAroundCenter:
 		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
@@ -2287,10 +2572,10 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 		}
 		return &PaintScaleAroundCenter{
 			Paint:   child,
-			ScaleX:  c.addDeltaF2Dot14(paint.ScaleX, paint.VarIndexBase, 0, coords),
-			ScaleY:  c.addDeltaF2Dot14(paint.ScaleY, paint.VarIndexBase, 1, coords),
-			CenterX: c.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 2, coords),
-			CenterY: c.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 3, coords),
+			ScaleX:  vc.addDeltaF2Dot14(paint.ScaleX, paint.VarIndexBase, 0),
+			ScaleY:  vc.addDeltaF2Dot14(paint.ScaleY, paint.VarIndexBase, 1),
+			CenterX: vc.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 2),
+			CenterY: vc.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 3),
 		}, nil
 	case *PaintScaleUniform:
 		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
@@ -2305,7 +2590,7 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 		}
 		return &PaintScaleUniform{
 			Paint: child,
-			Scale: c.addDeltaF2Dot14(paint.Scale, paint.VarIndexBase, 0, coords),
+			Scale: vc.addDeltaF2Dot14(paint.Scale, paint.VarIndexBase, 0),
 		}, nil
 	case *PaintScaleUniformAroundCenter:
 		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
@@ -2320,9 +2605,9 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 		}
 		return &PaintScaleUniformAroundCenter{
 			Paint:   child,
-			Scale:   c.addDeltaF2Dot14(paint.Scale, paint.VarIndexBase, 0, coords),
-			CenterX: c.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 1, coords),
-			CenterY: c.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 2, coords),
+			Scale:   vc.addDeltaF2Dot14(paint.Scale, paint.VarIndexBase, 0),
+			CenterX: vc.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 1),
+			CenterY: vc.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 2),
 		}, nil
 	case *PaintRotate:
 		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
@@ -2337,7 +2622,7 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 		}
 		return &PaintRotate{
 			Paint: child,
-			Angle: c.addDeltaF2Dot14(paint.Angle, paint.VarIndexBase, 0, coords),
+			Angle: vc.addDeltaF2Dot14(paint.Angle, paint.VarIndexBase, 0),
 		}, nil
 	case *PaintRotateAroundCenter:
 		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
@@ -2352,9 +2637,9 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 		}
 		return &PaintRotateAroundCenter{
 			Paint:   child,
-			Angle:   c.addDeltaF2Dot14(paint.Angle, paint.VarIndexBase, 0, coords),
-			CenterX: c.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 1, coords),
-			CenterY: c.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 2, coords),
+			Angle:   vc.addDeltaF2Dot14(paint.Angle, paint.VarIndexBase, 0),
+			CenterX: vc.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 1),
+			CenterY: vc.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 2),
 		}, nil
 	case *PaintSkew:
 		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
@@ -2369,8 +2654,8 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 		}
 		return &PaintSkew{
 			Paint:      child,
-			XSkewAngle: c.addDeltaF2Dot14(paint.XSkewAngle, paint.VarIndexBase, 0, coords),
-			YSkewAngle: c.addDeltaF2Dot14(paint.YSkewAngle, paint.VarIndexBase, 1, coords),
+			XSkewAngle: vc.addDeltaF2Dot14(paint.XSkewAngle, paint.VarIndexBase, 0),
+			YSkewAngle: vc.addDeltaF2Dot14(paint.YSkewAngle, paint.VarIndexBase, 1),
 		}, nil
 	case *PaintSkewAroundCenter:
 		child, err := c.evaluatePaint(paint.Paint, coords, depth+1, ctx)
@@ -2385,10 +2670,10 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 		}
 		return &PaintSkewAroundCenter{
 			Paint:      child,
-			XSkewAngle: c.addDeltaF2Dot14(paint.XSkewAngle, paint.VarIndexBase, 0, coords),
-			YSkewAngle: c.addDeltaF2Dot14(paint.YSkewAngle, paint.VarIndexBase, 1, coords),
-			CenterX:    c.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 2, coords),
-			CenterY:    c.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 3, coords),
+			XSkewAngle: vc.addDeltaF2Dot14(paint.XSkewAngle, paint.VarIndexBase, 0),
+			YSkewAngle: vc.addDeltaF2Dot14(paint.YSkewAngle, paint.VarIndexBase, 1),
+			CenterX:    vc.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 2),
+			CenterY:    vc.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 3),
 		}, nil
 	case *PaintComposite:
 		if err := validateCompositeMode(paint.CompositeMode); err != nil {
@@ -2408,14 +2693,14 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 	}
 }
 
-func evaluateColorLine(c *COLR, line ColorLine, coords []float32, variable bool) ColorLine {
+func evaluateColorLine(vc *variationEvalCache, line ColorLine, variable bool) ColorLine {
 	stops := make([]ColorStop, len(line.ColorStops))
 	for i, stop := range line.ColorStops {
 		stops[i] = stop
 		stops[i].Alpha = clampF2Dot1401(stop.Alpha)
 		if variable {
-			stops[i].StopOffset = c.addDeltaF2Dot14(stop.StopOffset, stop.VarIndexBase, 0, coords)
-			stops[i].Alpha = clampF2Dot1401(c.addDeltaF2Dot14(stop.Alpha, stop.VarIndexBase, 1, coords))
+			stops[i].StopOffset = vc.addDeltaF2Dot14(stop.StopOffset, stop.VarIndexBase, 0)
+			stops[i].Alpha = clampF2Dot1401(vc.addDeltaF2Dot14(stop.Alpha, stop.VarIndexBase, 1))
 			stops[i].VarIndexBase = 0
 		}
 	}
@@ -2425,34 +2710,6 @@ func evaluateColorLine(c *COLR, line ColorLine, coords []float32, variable bool)
 		})
 	}
 	return ColorLine{Extend: line.Extend, ColorStops: stops}
-}
-
-func (c *COLR) addDeltaInt16(value int16, varIndexBase uint32, sequence uint32, coords []float32) int16 {
-	return clampInt16(math.Round(float64(value) + float64(c.VarIndexDelta(varIndexBase, sequence, coords))))
-}
-
-func (c *COLR) addDeltaUint16(value uint16, varIndexBase uint32, sequence uint32, coords []float32) uint16 {
-	return clampUint16(math.Round(float64(value) + float64(c.VarIndexDelta(varIndexBase, sequence, coords))))
-}
-
-func (c *COLR) addDeltaF2Dot14(value F2Dot14, varIndexBase uint32, sequence uint32, coords []float32) F2Dot14 {
-	raw := float64(value)*16384 + float64(c.VarIndexDelta(varIndexBase, sequence, coords))
-	if raw < -32768 {
-		raw = -32768
-	} else if raw > 32767 {
-		raw = 32767
-	}
-	return F2Dot14(float32(raw) / 16384)
-}
-
-func (c *COLR) addDeltaFixed1616(value Fixed1616, varIndexBase uint32, sequence uint32, coords []float32) Fixed1616 {
-	raw := float64(value)*65536 + float64(c.VarIndexDelta(varIndexBase, sequence, coords))
-	if raw < -2147483648 {
-		raw = -2147483648
-	} else if raw > 2147483647 {
-		raw = 2147483647
-	}
-	return Fixed1616(float32(raw / 65536))
 }
 
 func clampF2Dot1401(value F2Dot14) F2Dot14 {

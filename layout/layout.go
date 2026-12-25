@@ -10,10 +10,160 @@ import (
 const (
 	maxLayoutNestingDepth      = 32
 	maxContextRulesPerSubtable = 65536
+	maxContextSubtableElements = 131072
+	maxTableContextElements    = 524288
+	maxTableMetaEntries        = 1 << 20
 	minLayoutOpBudget          = 65536
 	maxLayoutOpBudget          = 4 << 20
 	layoutOpBudgetPerGlyph     = 1024
 )
+
+func consumeOpPtr(opsLeft *int) bool {
+	if opsLeft == nil {
+		return true
+	}
+	if *opsLeft <= 0 {
+		return false
+	}
+	*opsLeft--
+	return true
+}
+
+func indexedOffsetInBounds(base int, delta uint64, size int, dataLen int) (int, bool) {
+	if base < 0 || size < 0 || base > dataLen {
+		return 0, false
+	}
+	avail := uint64(dataLen - base)
+	if uint64(size) > avail || delta > avail-uint64(size) {
+		return 0, false
+	}
+	return base + int(delta), true
+}
+
+type layoutMetaCache struct {
+	coverages                map[int]CoverageTable
+	classDefs                map[int]ClassDefTable
+	remainingMetaEntries     int
+	remainingContextElements int
+}
+
+func newLayoutMetaCache() layoutMetaCache {
+	return layoutMetaCache{
+		coverages:                make(map[int]CoverageTable),
+		classDefs:                make(map[int]ClassDefTable),
+		remainingMetaEntries:     maxTableMetaEntries,
+		remainingContextElements: maxTableContextElements,
+	}
+}
+
+func (m *layoutMetaCache) consumeMeta(n int) bool {
+	if m == nil || n <= 0 {
+		return true
+	}
+	if n > m.remainingMetaEntries {
+		return false
+	}
+	m.remainingMetaEntries -= n
+	return true
+}
+
+func (m *layoutMetaCache) getCoverage(data []byte, offset int) (CoverageTable, bool) {
+	if m == nil {
+		cov, err := parseCoverage(data, offset)
+		return cov, err == nil
+	}
+	if cov, exists := m.coverages[offset]; exists {
+		return cov, cov != nil
+	}
+	if m.remainingMetaEntries <= 0 {
+		return nil, false
+	}
+	cov, err := parseCoverageWithBudget(data, offset, &m.remainingMetaEntries)
+	if err != nil {
+		if m.remainingMetaEntries > 0 {
+			m.remainingMetaEntries--
+			m.coverages[offset] = nil
+		}
+		return nil, false
+	}
+	m.coverages[offset] = cov
+	return cov, true
+}
+
+func (m *layoutMetaCache) getClassDef(data []byte, offset int) (ClassDefTable, bool) {
+	if m == nil {
+		cd, err := parseClassDef(data, offset)
+		return cd, err == nil
+	}
+	if cd, exists := m.classDefs[offset]; exists {
+		return cd, cd != nil
+	}
+	if m.remainingMetaEntries <= 0 {
+		return nil, false
+	}
+	cd, err := parseClassDefWithBudget(data, offset, &m.remainingMetaEntries)
+	if err != nil {
+		if m.remainingMetaEntries > 0 {
+			m.remainingMetaEntries--
+			m.classDefs[offset] = nil
+		}
+		return nil, false
+	}
+	m.classDefs[offset] = cd
+	return cd, true
+}
+
+type contextElementBudget struct {
+	subtableLeft int
+	tableLeft    *int
+}
+
+func newContextElementBudget(meta *layoutMetaCache) *contextElementBudget {
+	b := &contextElementBudget{
+		subtableLeft: maxContextSubtableElements,
+	}
+	if meta != nil {
+		b.tableLeft = &meta.remainingContextElements
+	}
+	return b
+}
+
+func (b *contextElementBudget) remaining() int {
+	if b == nil {
+		return maxContextSubtableElements
+	}
+	rem := b.subtableLeft
+	if b.tableLeft != nil && *b.tableLeft < rem {
+		rem = *b.tableLeft
+	}
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+func (b *contextElementBudget) consume(n int) bool {
+	if b == nil || n <= 0 {
+		return true
+	}
+	if n > b.subtableLeft {
+		b.subtableLeft = 0
+		return false
+	}
+	if b.tableLeft != nil && n > *b.tableLeft {
+		*b.tableLeft = 0
+		return false
+	}
+	b.subtableLeft -= n
+	if b.tableLeft != nil {
+		*b.tableLeft -= n
+	}
+	return true
+}
+
+func (b *contextElementBudget) exhausted() bool {
+	return b != nil && b.remaining() <= 0
+}
 
 func layoutOpBudget(glyphCount int) int {
 	if glyphCount <= 0 {
@@ -344,24 +494,31 @@ type CoverageTable interface {
 	GetIndex(glyphID int) int
 }
 
+type coverageFormat1Entry struct {
+	glyph uint16
+	index uint16
+}
+
 type CoverageFormat1 struct {
-	Glyphs   []uint16
-	unsorted bool
+	Glyphs         []uint16
+	useSortedIndex bool
+	sortedIndex    []coverageFormat1Entry
 }
 
 func (c *CoverageFormat1) GetIndex(glyphID int) int {
 	if glyphID < 0 || glyphID > 0xffff {
 		return -1
 	}
-	if c.unsorted {
-		for i, g := range c.Glyphs {
-			if int(g) == glyphID {
-				return i
-			}
+	target := uint16(glyphID)
+	if c.useSortedIndex {
+		i := sort.Search(len(c.sortedIndex), func(i int) bool {
+			return c.sortedIndex[i].glyph >= target
+		})
+		if i < len(c.sortedIndex) && c.sortedIndex[i].glyph == target {
+			return int(c.sortedIndex[i].index)
 		}
 		return -1
 	}
-	target := uint16(glyphID)
 	i := sort.Search(len(c.Glyphs), func(i int) bool {
 		return c.Glyphs[i] >= target
 	})
@@ -371,9 +528,16 @@ func (c *CoverageFormat1) GetIndex(glyphID int) int {
 	return -1
 }
 
+type coverageFormat2Entry struct {
+	start    uint16
+	end      uint16
+	startCov int
+}
+
 type CoverageFormat2 struct {
-	Ranges   []RangeRecord
-	unsorted bool
+	Ranges         []RangeRecord
+	useSortedIndex bool
+	sortedIndex    []coverageFormat2Entry
 }
 
 type RangeRecord struct {
@@ -386,15 +550,16 @@ func (c *CoverageFormat2) GetIndex(glyphID int) int {
 	if glyphID < 0 || glyphID > 0xffff {
 		return -1
 	}
-	if c.unsorted {
-		for _, r := range c.Ranges {
-			if glyphID >= int(r.Start) && glyphID <= int(r.End) {
-				return int(r.StartCoverageIndex) + (glyphID - int(r.Start))
-			}
+	target := uint16(glyphID)
+	if c.useSortedIndex {
+		i := sort.Search(len(c.sortedIndex), func(i int) bool {
+			return c.sortedIndex[i].end >= target
+		})
+		if i < len(c.sortedIndex) && target >= c.sortedIndex[i].start && target <= c.sortedIndex[i].end {
+			return c.sortedIndex[i].startCov + int(target-c.sortedIndex[i].start)
 		}
 		return -1
 	}
-	target := uint16(glyphID)
 	i := sort.Search(len(c.Ranges), func(i int) bool {
 		return c.Ranges[i].End >= target
 	})
@@ -429,8 +594,9 @@ func (c *ClassDefFormat1) GetClass(glyphID int) int {
 }
 
 type ClassDefFormat2 struct {
-	Ranges   []ClassRangeRecord
-	unsorted bool
+	Ranges         []ClassRangeRecord
+	useSortedIndex bool
+	sortedIndex    []ClassRangeRecord
 }
 
 type ClassRangeRecord struct {
@@ -443,22 +609,204 @@ func (c *ClassDefFormat2) GetClass(glyphID int) int {
 	if glyphID < 0 || glyphID > 0xffff {
 		return 0
 	}
-	if c.unsorted {
-		for _, r := range c.Ranges {
-			if glyphID >= int(r.Start) && glyphID <= int(r.End) {
-				return int(r.Class)
-			}
-		}
-		return 0
-	}
 	target := uint16(glyphID)
-	i := sort.Search(len(c.Ranges), func(i int) bool {
-		return c.Ranges[i].End >= target
+	ranges := c.Ranges
+	if c.useSortedIndex {
+		ranges = c.sortedIndex
+	}
+	i := sort.Search(len(ranges), func(i int) bool {
+		return ranges[i].End >= target
 	})
-	if i < len(c.Ranges) && target >= c.Ranges[i].Start && target <= c.Ranges[i].End {
-		return int(c.Ranges[i].Class)
+	if i < len(ranges) && target >= ranges[i].Start && target <= ranges[i].End {
+		return int(ranges[i].Class)
 	}
 	return 0
+}
+
+type intMinHeap []int
+
+func (h *intMinHeap) push(x int) {
+	*h = append(*h, x)
+	i := len(*h) - 1
+	for i > 0 {
+		p := (i - 1) / 2
+		if (*h)[p] <= (*h)[i] {
+			break
+		}
+		(*h)[p], (*h)[i] = (*h)[i], (*h)[p]
+		i = p
+	}
+}
+
+func (h *intMinHeap) pop() int {
+	s := *h
+	n := len(s) - 1
+	top := s[0]
+	s[0] = s[n]
+	s = s[:n]
+	i := 0
+	for {
+		l := 2*i + 1
+		if l >= n {
+			break
+		}
+		smallest := l
+		if r := l + 1; r < n && s[r] < s[l] {
+			smallest = r
+		}
+		if s[i] <= s[smallest] {
+			break
+		}
+		s[i], s[smallest] = s[smallest], s[i]
+		i = smallest
+	}
+	*h = s
+	return top
+}
+
+type rangeSweepEvent struct {
+	pos   int32
+	idx   int32
+	isEnd bool
+}
+
+func buildCoverageFormat1Index(glyphs []uint16) []coverageFormat1Entry {
+	entries := make([]coverageFormat1Entry, len(glyphs))
+	for i, g := range glyphs {
+		entries[i] = coverageFormat1Entry{glyph: g, index: uint16(i)}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].glyph != entries[j].glyph {
+			return entries[i].glyph < entries[j].glyph
+		}
+		return entries[i].index < entries[j].index
+	})
+	w := 0
+	for _, e := range entries {
+		if w == 0 || entries[w-1].glyph != e.glyph {
+			entries[w] = e
+			w++
+		}
+	}
+	return entries[:w]
+}
+
+func buildCoverageFormat2Index(ranges []RangeRecord) []coverageFormat2Entry {
+	events := make([]rangeSweepEvent, 0, len(ranges)*2)
+	for i, r := range ranges {
+		if r.Start > r.End {
+			continue
+		}
+		events = append(events,
+			rangeSweepEvent{pos: int32(r.Start), idx: int32(i), isEnd: false},
+			rangeSweepEvent{pos: int32(r.End) + 1, idx: int32(i), isEnd: true},
+		)
+	}
+	if len(events) == 0 {
+		return nil
+	}
+	sort.Slice(events, func(i, j int) bool {
+		return events[i].pos < events[j].pos
+	})
+
+	active := make([]bool, len(ranges))
+	var h intMinHeap
+	out := make([]coverageFormat2Entry, 0, len(ranges))
+	var prevPos int32
+	for i := 0; i < len(events); {
+		pos := events[i].pos
+		for len(h) > 0 && !active[h[0]] {
+			h.pop()
+		}
+		if len(h) > 0 && prevPos < pos {
+			bestIdx := h[0]
+			r := ranges[bestIdx]
+			start := uint16(prevPos)
+			end := uint16(pos - 1)
+			startCov := int(r.StartCoverageIndex) + (int(start) - int(r.Start))
+			if n := len(out); n > 0 && int(out[n-1].end)+1 == int(start) &&
+				out[n-1].startCov+(int(start)-int(out[n-1].start)) == startCov {
+				out[n-1].end = end
+			} else {
+				out = append(out, coverageFormat2Entry{
+					start:    start,
+					end:      end,
+					startCov: startCov,
+				})
+			}
+		}
+		for i < len(events) && events[i].pos == pos {
+			idx := int(events[i].idx)
+			if events[i].isEnd {
+				active[idx] = false
+			} else {
+				active[idx] = true
+				h.push(idx)
+			}
+			i++
+		}
+		prevPos = pos
+	}
+	return out
+}
+
+func buildClassDefFormat2Index(ranges []ClassRangeRecord) []ClassRangeRecord {
+	events := make([]rangeSweepEvent, 0, len(ranges)*2)
+	for i, r := range ranges {
+		if r.Start > r.End {
+			continue
+		}
+		events = append(events,
+			rangeSweepEvent{pos: int32(r.Start), idx: int32(i), isEnd: false},
+			rangeSweepEvent{pos: int32(r.End) + 1, idx: int32(i), isEnd: true},
+		)
+	}
+	if len(events) == 0 {
+		return nil
+	}
+	sort.Slice(events, func(i, j int) bool {
+		return events[i].pos < events[j].pos
+	})
+
+	active := make([]bool, len(ranges))
+	var h intMinHeap
+	out := make([]ClassRangeRecord, 0, len(ranges))
+	var prevPos int32
+	for i := 0; i < len(events); {
+		pos := events[i].pos
+		for len(h) > 0 && !active[h[0]] {
+			h.pop()
+		}
+		if len(h) > 0 && prevPos < pos {
+			bestIdx := h[0]
+			cls := ranges[bestIdx].Class
+			if cls != 0 {
+				start := uint16(prevPos)
+				end := uint16(pos - 1)
+				if n := len(out); n > 0 && int(out[n-1].End)+1 == int(start) && out[n-1].Class == cls {
+					out[n-1].End = end
+				} else {
+					out = append(out, ClassRangeRecord{
+						Start: start,
+						End:   end,
+						Class: cls,
+					})
+				}
+			}
+		}
+		for i < len(events) && events[i].pos == pos {
+			idx := int(events[i].idx)
+			if events[i].isEnd {
+				active[idx] = false
+			} else {
+				active[idx] = true
+				h.push(idx)
+			}
+			i++
+		}
+		prevPos = pos
+	}
+	return out
 }
 
 func ParseScriptList(data []byte, offset uint16) (*ScriptList, error) {
@@ -648,7 +996,7 @@ func defaultShapingFeatureIndicesForScript(scriptList *ScriptList, featureList *
 }
 
 func (fl *FeatureList) GetFeatureLookups(data []byte, index int) []uint16 {
-	if index < 0 || index >= len(fl.Features) {
+	if fl == nil || index < 0 || index >= len(fl.Features) {
 		return nil
 	}
 	off := fl.Features[index].Offset
@@ -666,6 +1014,90 @@ func (fl *FeatureList) GetFeatureLookups(data []byte, index int) []uint16 {
 		indices[i] = binary.BigEndian.Uint16(d[4+i*2 : 6+i*2])
 	}
 	return indices
+}
+
+// visitFeatureLookups streams lookup list indices for feature `index` into fn
+// without allocating a slice. Returns false if fn stops iteration early.
+func (fl *FeatureList) visitFeatureLookups(data []byte, index int, fn func(lookupIdx int) bool) bool {
+	if fl == nil || index < 0 || index >= len(fl.Features) {
+		return true
+	}
+	off := fl.Features[index].Offset
+	if !hasBytesAt(data, off, 4) {
+		return true
+	}
+	d := data[off:]
+	count := int(binary.BigEndian.Uint16(d[2:4]))
+	if !hasBytesAt(data, off, 4+count*2) {
+		return true
+	}
+	for i := 0; i < count; i++ {
+		if !fn(int(binary.BigEndian.Uint16(d[4+i*2 : 6+i*2]))) {
+			return false
+		}
+	}
+	return true
+}
+
+func (fl *FeatureList) featureHasLookups(data []byte, index int) bool {
+	if fl == nil || index < 0 || index >= len(fl.Features) {
+		return false
+	}
+	off := fl.Features[index].Offset
+	if !hasBytesAt(data, off, 4) {
+		return false
+	}
+	count := int(binary.BigEndian.Uint16(data[off+2 : off+4]))
+	return count > 0 && hasBytesAt(data, off, 4+count*2)
+}
+
+func collectActiveLookups(fl *FeatureList, data []byte, featureIndices []int, numLookups int, opsLeft *int) ([]bool, bool) {
+	if fl == nil || numLookups <= 0 || len(featureIndices) == 0 {
+		return nil, false
+	}
+	activeLookups := make([]bool, numLookups)
+	activeCount := 0
+	var seenFeatureOff map[int]struct{}
+	if len(featureIndices) > 1 {
+		seenFeatureOff = make(map[int]struct{})
+	}
+	for _, fIdx := range featureIndices {
+		if activeCount >= numLookups {
+			break
+		}
+		if !consumeOpPtr(opsLeft) {
+			break
+		}
+		if fIdx < 0 || fIdx >= len(fl.Features) {
+			continue
+		}
+		fOff := fl.Features[fIdx].Offset
+		if seenFeatureOff != nil {
+			if _, seen := seenFeatureOff[fOff]; seen {
+				continue
+			}
+			seenFeatureOff[fOff] = struct{}{}
+		}
+		budgetOK := true
+		fl.visitFeatureLookups(data, fIdx, func(lIdx int) bool {
+			if !consumeOpPtr(opsLeft) {
+				budgetOK = false
+				return false
+			}
+			if lIdx >= 0 && lIdx < numLookups && !activeLookups[lIdx] {
+				activeLookups[lIdx] = true
+				activeCount++
+				if activeCount >= numLookups {
+					return false
+				}
+			}
+			return true
+		})
+		if !budgetOK {
+			break
+		}
+	}
+	return activeLookups, activeCount > 0
 }
 
 func ParseLookupList(data []byte, offset uint16) (*LookupList, error) {
@@ -764,6 +1196,10 @@ func ParseCoverage(data []byte, offset uint16) (CoverageTable, error) {
 }
 
 func parseCoverage(data []byte, offset int) (CoverageTable, error) {
+	return parseCoverageWithBudget(data, offset, nil)
+}
+
+func parseCoverageWithBudget(data []byte, offset int, remaining *int) (CoverageTable, error) {
 	if !hasBytesAt(data, offset, 2) {
 		return nil, fmt.Errorf("coverage table too short")
 	}
@@ -777,6 +1213,16 @@ func parseCoverage(data []byte, offset int) (CoverageTable, error) {
 		if !hasBytesAt(data, offset, 4+int(count)*2) {
 			return nil, fmt.Errorf("coverage format 1 too short")
 		}
+		if remaining != nil {
+			cost := int(count)
+			if cost < 1 {
+				cost = 1
+			}
+			if cost > *remaining {
+				return nil, fmt.Errorf("coverage format 1 entries exceed budget")
+			}
+			*remaining -= cost
+		}
 		glyphs := make([]uint16, int(count))
 		unsorted := false
 		for i := 0; i < int(count); i++ {
@@ -786,7 +1232,12 @@ func parseCoverage(data []byte, offset int) (CoverageTable, error) {
 				unsorted = true
 			}
 		}
-		return &CoverageFormat1{Glyphs: glyphs, unsorted: unsorted}, nil
+		cov := &CoverageFormat1{Glyphs: glyphs}
+		if unsorted {
+			cov.useSortedIndex = true
+			cov.sortedIndex = buildCoverageFormat1Index(glyphs)
+		}
+		return cov, nil
 	} else if format == 2 {
 		if !hasBytesAt(data, offset, 4) {
 			return nil, fmt.Errorf("coverage table too short")
@@ -794,6 +1245,16 @@ func parseCoverage(data []byte, offset int) (CoverageTable, error) {
 		count := binary.BigEndian.Uint16(d[2:4])
 		if !hasBytesAt(data, offset, 4+int(count)*6) {
 			return nil, fmt.Errorf("coverage format 2 too short")
+		}
+		if remaining != nil {
+			cost := int(count)
+			if cost < 1 {
+				cost = 1
+			}
+			if cost > *remaining {
+				return nil, fmt.Errorf("coverage format 2 ranges exceed budget")
+			}
+			*remaining -= cost
 		}
 		ranges := make([]RangeRecord, int(count))
 		unsorted := false
@@ -805,7 +1266,12 @@ func parseCoverage(data []byte, offset int) (CoverageTable, error) {
 				unsorted = true
 			}
 		}
-		return &CoverageFormat2{Ranges: ranges, unsorted: unsorted}, nil
+		cov := &CoverageFormat2{Ranges: ranges}
+		if unsorted {
+			cov.useSortedIndex = true
+			cov.sortedIndex = buildCoverageFormat2Index(ranges)
+		}
+		return cov, nil
 	}
 	return nil, fmt.Errorf("unsupported coverage format: %d", format)
 }
@@ -815,6 +1281,10 @@ func ParseClassDef(data []byte, offset uint16) (ClassDefTable, error) {
 }
 
 func parseClassDef(data []byte, offset int) (ClassDefTable, error) {
+	return parseClassDefWithBudget(data, offset, nil)
+}
+
+func parseClassDefWithBudget(data []byte, offset int, remaining *int) (ClassDefTable, error) {
 	if !hasBytesAt(data, offset, 2) {
 		return nil, fmt.Errorf("class definition table too short")
 	}
@@ -831,6 +1301,16 @@ func parseClassDef(data []byte, offset int) (ClassDefTable, error) {
 		if !hasBytesAt(data, offset, 6+int(glyphCount)*2) {
 			return nil, fmt.Errorf("class definition format 1 class array too short")
 		}
+		if remaining != nil {
+			cost := int(glyphCount)
+			if cost < 1 {
+				cost = 1
+			}
+			if cost > *remaining {
+				return nil, fmt.Errorf("class definition format 1 entries exceed budget")
+			}
+			*remaining -= cost
+		}
 		classes := make([]uint16, int(glyphCount))
 		for i := 0; i < int(glyphCount); i++ {
 			classes[i] = binary.BigEndian.Uint16(d[6+i*2 : 8+i*2])
@@ -845,6 +1325,16 @@ func parseClassDef(data []byte, offset int) (ClassDefTable, error) {
 		if !hasBytesAt(data, offset, 4+int(classRangeCount)*6) {
 			return nil, fmt.Errorf("class definition format 2 ranges too short")
 		}
+		if remaining != nil {
+			cost := int(classRangeCount)
+			if cost < 1 {
+				cost = 1
+			}
+			if cost > *remaining {
+				return nil, fmt.Errorf("class definition format 2 ranges exceed budget")
+			}
+			*remaining -= cost
+		}
 		ranges := make([]ClassRangeRecord, int(classRangeCount))
 		unsorted := false
 		for i := 0; i < int(classRangeCount); i++ {
@@ -855,7 +1345,12 @@ func parseClassDef(data []byte, offset int) (ClassDefTable, error) {
 				unsorted = true
 			}
 		}
-		return &ClassDefFormat2{Ranges: ranges, unsorted: unsorted}, nil
+		cd := &ClassDefFormat2{Ranges: ranges}
+		if unsorted {
+			cd.useSortedIndex = true
+			cd.sortedIndex = buildClassDefFormat2Index(ranges)
+		}
+		return cd, nil
 	}
 
 	return nil, fmt.Errorf("unsupported class definition format: %d", format)
@@ -994,11 +1489,15 @@ type contextSubstRule struct {
 }
 
 func (r *contextSubstRule) matches(glyphs []int, index int) bool {
-	_, ok := r.matchIndexes(nil, nil, glyphs, index, len(glyphs))
+	_, ok := r.matchIndexesBudgeted(nil, nil, glyphs, index, len(glyphs), nil)
 	return ok
 }
 
 func (r *contextSubstRule) matchIndexes(gdef *GDEF, lookup *LookupTable, glyphs []int, index int, limit int) ([]int, bool) {
+	return r.matchIndexesBudgeted(gdef, lookup, glyphs, index, limit, nil)
+}
+
+func (r *contextSubstRule) matchIndexesBudgeted(gdef *GDEF, lookup *LookupTable, glyphs []int, index int, limit int, opsLeft *int) ([]int, bool) {
 	if limit > len(glyphs) {
 		limit = len(glyphs)
 	}
@@ -1023,7 +1522,10 @@ func (r *contextSubstRule) matchIndexes(gdef *GDEF, lookup *LookupTable, glyphs 
 	inputIndexes[0] = index
 	curr := index
 	for i := 1; i < len(r.input); i++ {
-		curr = nextLookupGlyphIndex(gdef, lookup, glyphs, curr+1)
+		if !consumeOpPtr(opsLeft) {
+			return nil, false
+		}
+		curr = nextLookupGlyphIndexBudgeted(gdef, lookup, glyphs, curr+1, opsLeft)
 		if curr < 0 || curr >= limit {
 			return nil, false
 		}
@@ -1036,14 +1538,20 @@ func (r *contextSubstRule) matchIndexes(gdef *GDEF, lookup *LookupTable, glyphs 
 	// Backtrack sequence is stored in reverse order: backtrack[0] immediately precedes input[0].
 	curr = index
 	for _, matcher := range r.backtrack {
-		curr = prevLookupGlyphIndex(gdef, lookup, glyphs, curr-1)
+		if !consumeOpPtr(opsLeft) {
+			return nil, false
+		}
+		curr = prevLookupGlyphIndexBudgeted(gdef, lookup, glyphs, curr-1, opsLeft)
 		if curr < 0 || matcher == nil || !matcher.matchesGlyph(glyphs[curr]) {
 			return nil, false
 		}
 	}
 	curr = inputIndexes[len(inputIndexes)-1]
 	for _, matcher := range r.lookahead {
-		curr = nextLookupGlyphIndex(gdef, lookup, glyphs, curr+1)
+		if !consumeOpPtr(opsLeft) {
+			return nil, false
+		}
+		curr = nextLookupGlyphIndexBudgeted(gdef, lookup, glyphs, curr+1, opsLeft)
 		if curr < 0 || matcher == nil || !matcher.matchesGlyph(glyphs[curr]) {
 			return nil, false
 		}
@@ -1065,10 +1573,10 @@ type parsedContextSubtable struct {
 }
 
 func (s *parsedContextSubtable) matchAt(gdef *GDEF, lookup *LookupTable, glyphs []int, index int, limit int) (*contextSubstRule, []int, bool) {
-	return s.matchAtBudgeted(gdef, lookup, glyphs, index, limit, nil)
+	return s.matchAtOps(gdef, lookup, glyphs, index, limit, nil)
 }
 
-func (s *parsedContextSubtable) matchAtBudgeted(gdef *GDEF, lookup *LookupTable, glyphs []int, index int, limit int, consumeOp func() bool) (*contextSubstRule, []int, bool) {
+func (s *parsedContextSubtable) matchAtOps(gdef *GDEF, lookup *LookupTable, glyphs []int, index int, limit int, opsLeft *int) (*contextSubstRule, []int, bool) {
 	if !s.valid || index < 0 || index >= len(glyphs) {
 		return nil, nil, false
 	}
@@ -1084,10 +1592,10 @@ func (s *parsedContextSubtable) matchAtBudgeted(gdef *GDEF, lookup *LookupTable,
 		}
 		rules := s.ruleSets[covIdx]
 		for _, rule := range rules {
-			if consumeOp != nil && !consumeOp() {
+			if !consumeOpPtr(opsLeft) {
 				return nil, nil, false
 			}
-			if inputIndexes, ok := rule.matchIndexes(gdef, lookup, glyphs, index, limit); ok {
+			if inputIndexes, ok := rule.matchIndexesBudgeted(gdef, lookup, glyphs, index, limit, opsLeft); ok {
 				return rule, inputIndexes, true
 			}
 		}
@@ -1105,19 +1613,19 @@ func (s *parsedContextSubtable) matchAtBudgeted(gdef *GDEF, lookup *LookupTable,
 		}
 		rules := s.ruleSets[cls]
 		for _, rule := range rules {
-			if consumeOp != nil && !consumeOp() {
+			if !consumeOpPtr(opsLeft) {
 				return nil, nil, false
 			}
-			if inputIndexes, ok := rule.matchIndexes(gdef, lookup, glyphs, index, limit); ok {
+			if inputIndexes, ok := rule.matchIndexesBudgeted(gdef, lookup, glyphs, index, limit, opsLeft); ok {
 				return rule, inputIndexes, true
 			}
 		}
 		return nil, nil, false
 	case 3:
-		if consumeOp != nil && !consumeOp() {
+		if !consumeOpPtr(opsLeft) {
 			return nil, nil, false
 		}
-		if inputIndexes, ok := s.format3Rule.matchIndexes(gdef, lookup, glyphs, index, limit); ok {
+		if inputIndexes, ok := s.format3Rule.matchIndexesBudgeted(gdef, lookup, glyphs, index, limit, opsLeft); ok {
 			return &s.format3Rule, inputIndexes, true
 		}
 		return nil, nil, false
@@ -1133,6 +1641,10 @@ func LayoutOpBudget(totalLen int) int {
 }
 
 func parseCoverageAtData(data []byte, base int, rel uint16) (CoverageTable, bool) {
+	return parseCoverageAtDataCached(data, base, rel, nil)
+}
+
+func parseCoverageAtDataCached(data []byte, base int, rel uint16, meta *layoutMetaCache) (CoverageTable, bool) {
 	if rel == 0 {
 		return nil, false
 	}
@@ -1140,11 +1652,14 @@ func parseCoverageAtData(data []byte, base int, rel uint16) (CoverageTable, bool
 	if !ok {
 		return nil, false
 	}
-	coverage, err := parseCoverage(data, offset)
-	return coverage, err == nil
+	return meta.getCoverage(data, offset)
 }
 
 func parseOptionalClassDefAtData(data []byte, base int, rel uint16) (ClassDefTable, bool) {
+	return parseOptionalClassDefAtDataCached(data, base, rel, nil)
+}
+
+func parseOptionalClassDefAtDataCached(data []byte, base int, rel uint16, meta *layoutMetaCache) (ClassDefTable, bool) {
 	if rel == 0 {
 		return zeroClassDef{}, true
 	}
@@ -1152,13 +1667,22 @@ func parseOptionalClassDefAtData(data []byte, base int, rel uint16) (ClassDefTab
 	if !ok {
 		return nil, false
 	}
-	classDef, err := parseClassDef(data, offset)
-	return classDef, err == nil
+	return meta.getClassDef(data, offset)
 }
 
 func readSequenceLookupRecords(data []byte, offset int, count uint16) ([]chainSubstRecord, bool) {
+	return readSequenceLookupRecordsBudgeted(data, offset, count, nil)
+}
+
+func readSequenceLookupRecordsBudgeted(data []byte, offset int, count uint16, budget *contextElementBudget) ([]chainSubstRecord, bool) {
 	if !hasBytesAt(data, offset, int(count)*4) {
 		return nil, false
+	}
+	if !budget.consume(int(count)) {
+		return nil, false
+	}
+	if count == 0 {
+		return nil, true
 	}
 	records := make([]chainSubstRecord, int(count))
 	for i := 0; i < int(count); i++ {
@@ -1172,50 +1696,63 @@ func readSequenceLookupRecords(data []byte, offset int, count uint16) ([]chainSu
 }
 
 func parseContextSubtableData(data []byte, off int) (parsedContextSubtable, bool) {
+	return parseContextSubtableDataCached(data, off, nil)
+}
+
+func parseContextSubtableDataCached(data []byte, off int, meta *layoutMetaCache) (parsedContextSubtable, bool) {
 	if !hasBytesAt(data, off, 2) {
 		return parsedContextSubtable{}, false
 	}
+	budget := newContextElementBudget(meta)
 	format := binary.BigEndian.Uint16(data[off : off+2])
 	switch format {
 	case 1:
-		return parseContextFormat1Data(data, off)
+		return parseContextFormat1Data(data, off, meta, budget)
 	case 2:
-		return parseContextFormat2Data(data, off)
+		return parseContextFormat2Data(data, off, meta, budget)
 	case 3:
-		return parseContextFormat3Data(data, off)
+		return parseContextFormat3Data(data, off, meta, budget)
 	default:
 		return parsedContextSubtable{}, false
 	}
 }
 
 func parseChainingContextSubtableData(data []byte, off int) (parsedContextSubtable, bool) {
+	return parseChainingContextSubtableDataCached(data, off, nil)
+}
+
+func parseChainingContextSubtableDataCached(data []byte, off int, meta *layoutMetaCache) (parsedContextSubtable, bool) {
 	if !hasBytesAt(data, off, 2) {
 		return parsedContextSubtable{}, false
 	}
+	budget := newContextElementBudget(meta)
 	format := binary.BigEndian.Uint16(data[off : off+2])
 	switch format {
 	case 1:
-		return parseChainingContextFormat1Data(data, off)
+		return parseChainingContextFormat1Data(data, off, meta, budget)
 	case 2:
-		return parseChainingContextFormat2Data(data, off)
+		return parseChainingContextFormat2Data(data, off, meta, budget)
 	case 3:
-		return parseChainingContextFormat3Data(data, off)
+		return parseChainingContextFormat3Data(data, off, meta, budget)
 	default:
 		return parsedContextSubtable{}, false
 	}
 }
 
-func parseContextFormat1Data(data []byte, off int) (parsedContextSubtable, bool) {
+func parseContextFormat1Data(data []byte, off int, meta *layoutMetaCache, budget *contextElementBudget) (parsedContextSubtable, bool) {
 	if !hasBytesAt(data, off, 6) {
 		return parsedContextSubtable{}, false
 	}
 	d := data[off:]
-	coverage, ok := parseCoverageAtData(data, off, binary.BigEndian.Uint16(d[2:4]))
+	coverage, ok := parseCoverageAtDataCached(data, off, binary.BigEndian.Uint16(d[2:4]), meta)
 	if !ok {
 		return parsedContextSubtable{}, false
 	}
 	subRuleSetCount := binary.BigEndian.Uint16(d[4:6])
 	if !hasBytesAt(data, off, 6+int(subRuleSetCount)*2) {
+		return parsedContextSubtable{}, false
+	}
+	if !budget.consume(int(subRuleSetCount)) {
 		return parsedContextSubtable{}, false
 	}
 
@@ -1241,7 +1778,7 @@ func parseContextFormat1Data(data []byte, off int) (parsedContextSubtable, bool)
 			}
 			continue
 		}
-		if totalParsedRules >= maxContextRulesPerSubtable {
+		if totalParsedRules >= maxContextRulesPerSubtable || budget.exhausted() {
 			break
 		}
 		subRuleCount := binary.BigEndian.Uint16(data[setOffset : setOffset+2])
@@ -1253,9 +1790,18 @@ func parseContextFormat1Data(data []byte, off int) (parsedContextSubtable, bool)
 		if rem := maxContextRulesPerSubtable - totalParsedRules; capHint > rem {
 			capHint = rem
 		}
+		if rem := budget.remaining(); capHint > rem {
+			capHint = rem
+		}
+		if !budget.consume(1) {
+			break
+		}
+		if capHint > 64 {
+			capHint = 64
+		}
 		rules := make([]*contextSubstRule, 0, capHint)
 		seenRule := make(map[int]struct{})
-		for i := 0; i < int(subRuleCount) && totalParsedRules < maxContextRulesPerSubtable; i++ {
+		for i := 0; i < int(subRuleCount) && totalParsedRules < maxContextRulesPerSubtable && !budget.exhausted(); i++ {
 			ruleRel := binary.BigEndian.Uint16(data[setOffset+2+i*2 : setOffset+4+i*2])
 			if ruleRel == 0 {
 				continue
@@ -1271,13 +1817,20 @@ func parseContextFormat1Data(data []byte, off int) (parsedContextSubtable, bool)
 
 			rule, cached := ruleCache[ruleOffset]
 			if !cached {
-				parsed, ok := parseContextSubRuleData(data, ruleOffset, anyGlyphMatcher{})
+				parsed, ok := parseContextSubRuleData(data, ruleOffset, anyGlyphMatcher{}, budget)
 				if !ok {
+					if budget.exhausted() {
+						break
+					}
 					ruleCache[ruleOffset] = nil
 					continue
 				}
 				rule = &parsed
 				ruleCache[ruleOffset] = rule
+			} else if rule != nil {
+				if !budget.consume(1) {
+					break
+				}
 			}
 			if rule == nil {
 				continue
@@ -1302,21 +1855,24 @@ func parseContextFormat1Data(data []byte, off int) (parsedContextSubtable, bool)
 	}, true
 }
 
-func parseContextFormat2Data(data []byte, off int) (parsedContextSubtable, bool) {
+func parseContextFormat2Data(data []byte, off int, meta *layoutMetaCache, budget *contextElementBudget) (parsedContextSubtable, bool) {
 	if !hasBytesAt(data, off, 8) {
 		return parsedContextSubtable{}, false
 	}
 	d := data[off:]
-	coverage, ok := parseCoverageAtData(data, off, binary.BigEndian.Uint16(d[2:4]))
+	coverage, ok := parseCoverageAtDataCached(data, off, binary.BigEndian.Uint16(d[2:4]), meta)
 	if !ok {
 		return parsedContextSubtable{}, false
 	}
-	classDef, ok := parseOptionalClassDefAtData(data, off, binary.BigEndian.Uint16(d[4:6]))
+	classDef, ok := parseOptionalClassDefAtDataCached(data, off, binary.BigEndian.Uint16(d[4:6]), meta)
 	if !ok {
 		return parsedContextSubtable{}, false
 	}
 	subClassSetCount := binary.BigEndian.Uint16(d[6:8])
 	if !hasBytesAt(data, off, 8+int(subClassSetCount)*2) {
+		return parsedContextSubtable{}, false
+	}
+	if !budget.consume(int(subClassSetCount)) {
 		return parsedContextSubtable{}, false
 	}
 
@@ -1342,7 +1898,7 @@ func parseContextFormat2Data(data []byte, off int) (parsedContextSubtable, bool)
 			}
 			continue
 		}
-		if totalParsedRules >= maxContextRulesPerSubtable {
+		if totalParsedRules >= maxContextRulesPerSubtable || budget.exhausted() {
 			break
 		}
 		subClassRuleCount := binary.BigEndian.Uint16(data[setOffset : setOffset+2])
@@ -1354,9 +1910,18 @@ func parseContextFormat2Data(data []byte, off int) (parsedContextSubtable, bool)
 		if rem := maxContextRulesPerSubtable - totalParsedRules; capHint > rem {
 			capHint = rem
 		}
+		if rem := budget.remaining(); capHint > rem {
+			capHint = rem
+		}
+		if !budget.consume(1) {
+			break
+		}
+		if capHint > 64 {
+			capHint = 64
+		}
 		rules := make([]*contextSubstRule, 0, capHint)
 		seenRule := make(map[int]struct{})
-		for i := 0; i < int(subClassRuleCount) && totalParsedRules < maxContextRulesPerSubtable; i++ {
+		for i := 0; i < int(subClassRuleCount) && totalParsedRules < maxContextRulesPerSubtable && !budget.exhausted(); i++ {
 			ruleRel := binary.BigEndian.Uint16(data[setOffset+2+i*2 : setOffset+4+i*2])
 			if ruleRel == 0 {
 				continue
@@ -1372,13 +1937,20 @@ func parseContextFormat2Data(data []byte, off int) (parsedContextSubtable, bool)
 
 			rule, cached := ruleCache[ruleOffset]
 			if !cached {
-				parsed, ok := parseContextSubClassRuleData(data, ruleOffset, classDef, anyGlyphMatcher{})
+				parsed, ok := parseContextSubClassRuleData(data, ruleOffset, classDef, anyGlyphMatcher{}, budget)
 				if !ok {
+					if budget.exhausted() {
+						break
+					}
 					ruleCache[ruleOffset] = nil
 					continue
 				}
 				rule = &parsed
 				ruleCache[ruleOffset] = rule
+			} else if rule != nil {
+				if !budget.consume(1) {
+					break
+				}
 			}
 			if rule == nil {
 				continue
@@ -1404,7 +1976,7 @@ func parseContextFormat2Data(data []byte, off int) (parsedContextSubtable, bool)
 	}, true
 }
 
-func parseContextFormat3Data(data []byte, off int) (parsedContextSubtable, bool) {
+func parseContextFormat3Data(data []byte, off int, meta *layoutMetaCache, budget *contextElementBudget) (parsedContextSubtable, bool) {
 	if !hasBytesAt(data, off, 6) {
 		return parsedContextSubtable{}, false
 	}
@@ -1412,6 +1984,9 @@ func parseContextFormat3Data(data []byte, off int) (parsedContextSubtable, bool)
 	glyphCount := binary.BigEndian.Uint16(d[2:4])
 	substCount := binary.BigEndian.Uint16(d[4:6])
 	if glyphCount == 0 || !hasBytesAt(data, off, 6+int(glyphCount)*2+int(substCount)*4) {
+		return parsedContextSubtable{}, false
+	}
+	if !budget.consume(int(glyphCount)) {
 		return parsedContextSubtable{}, false
 	}
 
@@ -1422,7 +1997,7 @@ func parseContextFormat3Data(data []byte, off int) (parsedContextSubtable, bool)
 		cov, cached := covCache[rel]
 		if !cached {
 			var ok bool
-			cov, ok = parseCoverageAtData(data, off, rel)
+			cov, ok = parseCoverageAtDataCached(data, off, rel, meta)
 			if !ok {
 				return parsedContextSubtable{}, false
 			}
@@ -1430,7 +2005,7 @@ func parseContextFormat3Data(data []byte, off int) (parsedContextSubtable, bool)
 		}
 		input[i] = coverageGlyphMatcher{coverage: cov}
 	}
-	records, ok := readSequenceLookupRecords(data, off+6+int(glyphCount)*2, substCount)
+	records, ok := readSequenceLookupRecordsBudgeted(data, off+6+int(glyphCount)*2, substCount, budget)
 	if !ok {
 		return parsedContextSubtable{}, false
 	}
@@ -1442,17 +2017,20 @@ func parseContextFormat3Data(data []byte, off int) (parsedContextSubtable, bool)
 	}, true
 }
 
-func parseChainingContextFormat1Data(data []byte, off int) (parsedContextSubtable, bool) {
+func parseChainingContextFormat1Data(data []byte, off int, meta *layoutMetaCache, budget *contextElementBudget) (parsedContextSubtable, bool) {
 	if !hasBytesAt(data, off, 6) {
 		return parsedContextSubtable{}, false
 	}
 	d := data[off:]
-	coverage, ok := parseCoverageAtData(data, off, binary.BigEndian.Uint16(d[2:4]))
+	coverage, ok := parseCoverageAtDataCached(data, off, binary.BigEndian.Uint16(d[2:4]), meta)
 	if !ok {
 		return parsedContextSubtable{}, false
 	}
 	chainSubRuleSetCount := binary.BigEndian.Uint16(d[4:6])
 	if !hasBytesAt(data, off, 6+int(chainSubRuleSetCount)*2) {
+		return parsedContextSubtable{}, false
+	}
+	if !budget.consume(int(chainSubRuleSetCount)) {
 		return parsedContextSubtable{}, false
 	}
 
@@ -1478,7 +2056,7 @@ func parseChainingContextFormat1Data(data []byte, off int) (parsedContextSubtabl
 			}
 			continue
 		}
-		if totalParsedRules >= maxContextRulesPerSubtable {
+		if totalParsedRules >= maxContextRulesPerSubtable || budget.exhausted() {
 			break
 		}
 		chainSubRuleCount := binary.BigEndian.Uint16(data[setOffset : setOffset+2])
@@ -1490,9 +2068,18 @@ func parseChainingContextFormat1Data(data []byte, off int) (parsedContextSubtabl
 		if rem := maxContextRulesPerSubtable - totalParsedRules; capHint > rem {
 			capHint = rem
 		}
+		if rem := budget.remaining(); capHint > rem {
+			capHint = rem
+		}
+		if !budget.consume(1) {
+			break
+		}
+		if capHint > 64 {
+			capHint = 64
+		}
 		rules := make([]*contextSubstRule, 0, capHint)
 		seenRule := make(map[int]struct{})
-		for i := 0; i < int(chainSubRuleCount) && totalParsedRules < maxContextRulesPerSubtable; i++ {
+		for i := 0; i < int(chainSubRuleCount) && totalParsedRules < maxContextRulesPerSubtable && !budget.exhausted(); i++ {
 			ruleRel := binary.BigEndian.Uint16(data[setOffset+2+i*2 : setOffset+4+i*2])
 			if ruleRel == 0 {
 				continue
@@ -1508,13 +2095,20 @@ func parseChainingContextFormat1Data(data []byte, off int) (parsedContextSubtabl
 
 			rule, cached := ruleCache[ruleOffset]
 			if !cached {
-				parsed, ok := parseChainSubRuleData(data, ruleOffset, anyGlyphMatcher{})
+				parsed, ok := parseChainSubRuleData(data, ruleOffset, anyGlyphMatcher{}, budget)
 				if !ok {
+					if budget.exhausted() {
+						break
+					}
 					ruleCache[ruleOffset] = nil
 					continue
 				}
 				rule = &parsed
 				ruleCache[ruleOffset] = rule
+			} else if rule != nil {
+				if !budget.consume(1) {
+					break
+				}
 			}
 			if rule == nil {
 				continue
@@ -1539,29 +2133,32 @@ func parseChainingContextFormat1Data(data []byte, off int) (parsedContextSubtabl
 	}, true
 }
 
-func parseChainingContextFormat2Data(data []byte, off int) (parsedContextSubtable, bool) {
+func parseChainingContextFormat2Data(data []byte, off int, meta *layoutMetaCache, budget *contextElementBudget) (parsedContextSubtable, bool) {
 	if !hasBytesAt(data, off, 12) {
 		return parsedContextSubtable{}, false
 	}
 	d := data[off:]
-	coverage, ok := parseCoverageAtData(data, off, binary.BigEndian.Uint16(d[2:4]))
+	coverage, ok := parseCoverageAtDataCached(data, off, binary.BigEndian.Uint16(d[2:4]), meta)
 	if !ok {
 		return parsedContextSubtable{}, false
 	}
-	backtrackClassDef, ok := parseOptionalClassDefAtData(data, off, binary.BigEndian.Uint16(d[4:6]))
+	backtrackClassDef, ok := parseOptionalClassDefAtDataCached(data, off, binary.BigEndian.Uint16(d[4:6]), meta)
 	if !ok {
 		return parsedContextSubtable{}, false
 	}
-	inputClassDef, ok := parseOptionalClassDefAtData(data, off, binary.BigEndian.Uint16(d[6:8]))
+	inputClassDef, ok := parseOptionalClassDefAtDataCached(data, off, binary.BigEndian.Uint16(d[6:8]), meta)
 	if !ok {
 		return parsedContextSubtable{}, false
 	}
-	lookaheadClassDef, ok := parseOptionalClassDefAtData(data, off, binary.BigEndian.Uint16(d[8:10]))
+	lookaheadClassDef, ok := parseOptionalClassDefAtDataCached(data, off, binary.BigEndian.Uint16(d[8:10]), meta)
 	if !ok {
 		return parsedContextSubtable{}, false
 	}
 	chainSubClassSetCount := binary.BigEndian.Uint16(d[10:12])
 	if !hasBytesAt(data, off, 12+int(chainSubClassSetCount)*2) {
+		return parsedContextSubtable{}, false
+	}
+	if !budget.consume(int(chainSubClassSetCount)) {
 		return parsedContextSubtable{}, false
 	}
 
@@ -1587,7 +2184,7 @@ func parseChainingContextFormat2Data(data []byte, off int) (parsedContextSubtabl
 			}
 			continue
 		}
-		if totalParsedRules >= maxContextRulesPerSubtable {
+		if totalParsedRules >= maxContextRulesPerSubtable || budget.exhausted() {
 			break
 		}
 		chainSubClassRuleCount := binary.BigEndian.Uint16(data[setOffset : setOffset+2])
@@ -1599,9 +2196,18 @@ func parseChainingContextFormat2Data(data []byte, off int) (parsedContextSubtabl
 		if rem := maxContextRulesPerSubtable - totalParsedRules; capHint > rem {
 			capHint = rem
 		}
+		if rem := budget.remaining(); capHint > rem {
+			capHint = rem
+		}
+		if !budget.consume(1) {
+			break
+		}
+		if capHint > 64 {
+			capHint = 64
+		}
 		rules := make([]*contextSubstRule, 0, capHint)
 		seenRule := make(map[int]struct{})
-		for i := 0; i < int(chainSubClassRuleCount) && totalParsedRules < maxContextRulesPerSubtable; i++ {
+		for i := 0; i < int(chainSubClassRuleCount) && totalParsedRules < maxContextRulesPerSubtable && !budget.exhausted(); i++ {
 			ruleRel := binary.BigEndian.Uint16(data[setOffset+2+i*2 : setOffset+4+i*2])
 			if ruleRel == 0 {
 				continue
@@ -1617,13 +2223,20 @@ func parseChainingContextFormat2Data(data []byte, off int) (parsedContextSubtabl
 
 			rule, cached := ruleCache[ruleOffset]
 			if !cached {
-				parsed, ok := parseChainSubClassRuleData(data, ruleOffset, backtrackClassDef, inputClassDef, lookaheadClassDef, anyGlyphMatcher{})
+				parsed, ok := parseChainSubClassRuleData(data, ruleOffset, backtrackClassDef, inputClassDef, lookaheadClassDef, anyGlyphMatcher{}, budget)
 				if !ok {
+					if budget.exhausted() {
+						break
+					}
 					ruleCache[ruleOffset] = nil
 					continue
 				}
 				rule = &parsed
 				ruleCache[ruleOffset] = rule
+			} else if rule != nil {
+				if !budget.consume(1) {
+					break
+				}
 			}
 			if rule == nil {
 				continue
@@ -1649,7 +2262,7 @@ func parseChainingContextFormat2Data(data []byte, off int) (parsedContextSubtabl
 	}, true
 }
 
-func parseChainingContextFormat3Data(data []byte, off int) (parsedContextSubtable, bool) {
+func parseChainingContextFormat3Data(data []byte, off int, meta *layoutMetaCache, budget *contextElementBudget) (parsedContextSubtable, bool) {
 	if !hasBytesAt(data, off, 4) {
 		return parsedContextSubtable{}, false
 	}
@@ -1665,6 +2278,9 @@ func parseChainingContextFormat3Data(data []byte, off int) (parsedContextSubtabl
 		if !hasBytesAt(data, off+curr, int(count)*2) {
 			return nil, false
 		}
+		if !budget.consume(int(count)) {
+			return nil, false
+		}
 
 		coverages := make([]glyphMatcher, int(count))
 		for i := 0; i < int(count); i++ {
@@ -1673,7 +2289,7 @@ func parseChainingContextFormat3Data(data []byte, off int) (parsedContextSubtabl
 			cov, cached := covCache[coverageRel]
 			if !cached {
 				var ok bool
-				cov, ok = parseCoverageAtData(data, off, coverageRel)
+				cov, ok = parseCoverageAtDataCached(data, off, coverageRel, meta)
 				if !ok {
 					return nil, false
 				}
@@ -1702,7 +2318,7 @@ func parseChainingContextFormat3Data(data []byte, off int) (parsedContextSubtabl
 	}
 	substCount := binary.BigEndian.Uint16(data[off+curr : off+curr+2])
 	curr += 2
-	records, ok := readSequenceLookupRecords(data, off+curr, substCount)
+	records, ok := readSequenceLookupRecordsBudgeted(data, off+curr, substCount, budget)
 	if !ok {
 		return parsedContextSubtable{}, false
 	}
@@ -1719,7 +2335,7 @@ func parseChainingContextFormat3Data(data []byte, off int) (parsedContextSubtabl
 	}, true
 }
 
-func parseContextSubRuleData(data []byte, ruleOffset int, first glyphMatcher) (contextSubstRule, bool) {
+func parseContextSubRuleData(data []byte, ruleOffset int, first glyphMatcher, budget *contextElementBudget) (contextSubstRule, bool) {
 	if !hasBytesAt(data, ruleOffset, 4) {
 		return contextSubstRule{}, false
 	}
@@ -1730,6 +2346,10 @@ func parseContextSubRuleData(data []byte, ruleOffset int, first glyphMatcher) (c
 	}
 	sequenceCount := int(glyphCount) - 1
 	if !hasBytesAt(data, ruleOffset, 4+sequenceCount*2+int(substCount)*4) {
+		return contextSubstRule{}, false
+	}
+	totalElements := int(glyphCount) + int(substCount)
+	if !budget.consume(totalElements) {
 		return contextSubstRule{}, false
 	}
 
@@ -1738,14 +2358,14 @@ func parseContextSubRuleData(data []byte, ruleOffset int, first glyphMatcher) (c
 	for i := 0; i < sequenceCount; i++ {
 		input[i+1] = exactGlyphMatcher(binary.BigEndian.Uint16(data[ruleOffset+4+i*2 : ruleOffset+6+i*2]))
 	}
-	records, ok := readSequenceLookupRecords(data, ruleOffset+4+sequenceCount*2, substCount)
+	records, ok := readSequenceLookupRecordsBudgeted(data, ruleOffset+4+sequenceCount*2, substCount, nil)
 	if !ok {
 		return contextSubstRule{}, false
 	}
 	return contextSubstRule{input: input, substRecords: records}, true
 }
 
-func parseContextSubClassRuleData(data []byte, ruleOffset int, classDef ClassDefTable, first glyphMatcher) (contextSubstRule, bool) {
+func parseContextSubClassRuleData(data []byte, ruleOffset int, classDef ClassDefTable, first glyphMatcher, budget *contextElementBudget) (contextSubstRule, bool) {
 	if !hasBytesAt(data, ruleOffset, 4) {
 		return contextSubstRule{}, false
 	}
@@ -1756,6 +2376,10 @@ func parseContextSubClassRuleData(data []byte, ruleOffset int, classDef ClassDef
 	}
 	sequenceCount := int(glyphCount) - 1
 	if !hasBytesAt(data, ruleOffset, 4+sequenceCount*2+int(substCount)*4) {
+		return contextSubstRule{}, false
+	}
+	totalElements := int(glyphCount) + int(substCount)
+	if !budget.consume(totalElements) {
 		return contextSubstRule{}, false
 	}
 
@@ -1767,145 +2391,176 @@ func parseContextSubClassRuleData(data []byte, ruleOffset int, classDef ClassDef
 			class:    binary.BigEndian.Uint16(data[ruleOffset+4+i*2 : ruleOffset+6+i*2]),
 		}
 	}
-	records, ok := readSequenceLookupRecords(data, ruleOffset+4+sequenceCount*2, substCount)
+	records, ok := readSequenceLookupRecordsBudgeted(data, ruleOffset+4+sequenceCount*2, substCount, nil)
 	if !ok {
 		return contextSubstRule{}, false
 	}
 	return contextSubstRule{input: input, substRecords: records}, true
 }
 
-func parseChainSubRuleData(data []byte, ruleOffset int, first glyphMatcher) (contextSubstRule, bool) {
+func parseChainSubRuleData(data []byte, ruleOffset int, first glyphMatcher, budget *contextElementBudget) (contextSubstRule, bool) {
+	// Pre-validate all counts and total element budget BEFORE allocating any slice.
 	curr := ruleOffset
-	backtrack, ok := readExactGlyphMatchersData(data, &curr)
-	if !ok {
+	if !hasBytesAt(data, curr, 2) {
 		return contextSubstRule{}, false
 	}
-	input, ok := readChainInputExactGlyphMatchersData(data, &curr, first)
-	if !ok {
+	backCount := int(binary.BigEndian.Uint16(data[curr : curr+2]))
+	curr += 2
+	backStart := curr
+	if !hasBytesAt(data, curr, backCount*2) {
 		return contextSubstRule{}, false
 	}
-	lookahead, ok := readExactGlyphMatchersData(data, &curr)
-	if !ok {
+	curr += backCount * 2
+
+	if !hasBytesAt(data, curr, 2) {
 		return contextSubstRule{}, false
 	}
+	inputCount := int(binary.BigEndian.Uint16(data[curr : curr+2]))
+	curr += 2
+	if inputCount == 0 {
+		return contextSubstRule{}, false
+	}
+	inputStart := curr
+	if !hasBytesAt(data, curr, (inputCount-1)*2) {
+		return contextSubstRule{}, false
+	}
+	curr += (inputCount - 1) * 2
+
+	if !hasBytesAt(data, curr, 2) {
+		return contextSubstRule{}, false
+	}
+	lookCount := int(binary.BigEndian.Uint16(data[curr : curr+2]))
+	curr += 2
+	lookStart := curr
+	if !hasBytesAt(data, curr, lookCount*2) {
+		return contextSubstRule{}, false
+	}
+	curr += lookCount * 2
+
 	if !hasBytesAt(data, curr, 2) {
 		return contextSubstRule{}, false
 	}
 	substCount := binary.BigEndian.Uint16(data[curr : curr+2])
 	curr += 2
-	records, ok := readSequenceLookupRecords(data, curr, substCount)
+	if !hasBytesAt(data, curr, int(substCount)*4) {
+		return contextSubstRule{}, false
+	}
+
+	totalElements := backCount + inputCount + lookCount + int(substCount)
+	if !budget.consume(totalElements) {
+		return contextSubstRule{}, false
+	}
+
+	var backtrack []glyphMatcher
+	if backCount > 0 {
+		backtrack = make([]glyphMatcher, backCount)
+		for i := 0; i < backCount; i++ {
+			backtrack[i] = exactGlyphMatcher(binary.BigEndian.Uint16(data[backStart+i*2 : backStart+i*2+2]))
+		}
+	}
+	input := make([]glyphMatcher, inputCount)
+	input[0] = first
+	for i := 0; i < inputCount-1; i++ {
+		input[i+1] = exactGlyphMatcher(binary.BigEndian.Uint16(data[inputStart+i*2 : inputStart+i*2+2]))
+	}
+	var lookahead []glyphMatcher
+	if lookCount > 0 {
+		lookahead = make([]glyphMatcher, lookCount)
+		for i := 0; i < lookCount; i++ {
+			lookahead[i] = exactGlyphMatcher(binary.BigEndian.Uint16(data[lookStart+i*2 : lookStart+i*2+2]))
+		}
+	}
+	records, ok := readSequenceLookupRecordsBudgeted(data, curr, substCount, nil)
 	if !ok {
 		return contextSubstRule{}, false
 	}
 	return contextSubstRule{backtrack: backtrack, input: input, lookahead: lookahead, substRecords: records}, true
 }
 
-func parseChainSubClassRuleData(data []byte, ruleOffset int, backtrackClassDef, inputClassDef, lookaheadClassDef ClassDefTable, first glyphMatcher) (contextSubstRule, bool) {
+func parseChainSubClassRuleData(data []byte, ruleOffset int, backtrackClassDef, inputClassDef, lookaheadClassDef ClassDefTable, first glyphMatcher, budget *contextElementBudget) (contextSubstRule, bool) {
+	// Pre-validate all counts and total element budget BEFORE allocating any slice.
 	curr := ruleOffset
-	backtrack, ok := readClassGlyphMatchersData(data, &curr, backtrackClassDef)
-	if !ok {
+	if !hasBytesAt(data, curr, 2) {
 		return contextSubstRule{}, false
 	}
-	input, ok := readChainInputClassGlyphMatchersData(data, &curr, inputClassDef, first)
-	if !ok {
+	backCount := int(binary.BigEndian.Uint16(data[curr : curr+2]))
+	curr += 2
+	backStart := curr
+	if !hasBytesAt(data, curr, backCount*2) {
 		return contextSubstRule{}, false
 	}
-	lookahead, ok := readClassGlyphMatchersData(data, &curr, lookaheadClassDef)
-	if !ok {
+	curr += backCount * 2
+
+	if !hasBytesAt(data, curr, 2) {
 		return contextSubstRule{}, false
 	}
+	inputCount := int(binary.BigEndian.Uint16(data[curr : curr+2]))
+	curr += 2
+	if inputCount == 0 {
+		return contextSubstRule{}, false
+	}
+	inputStart := curr
+	if !hasBytesAt(data, curr, (inputCount-1)*2) {
+		return contextSubstRule{}, false
+	}
+	curr += (inputCount - 1) * 2
+
+	if !hasBytesAt(data, curr, 2) {
+		return contextSubstRule{}, false
+	}
+	lookCount := int(binary.BigEndian.Uint16(data[curr : curr+2]))
+	curr += 2
+	lookStart := curr
+	if !hasBytesAt(data, curr, lookCount*2) {
+		return contextSubstRule{}, false
+	}
+	curr += lookCount * 2
+
 	if !hasBytesAt(data, curr, 2) {
 		return contextSubstRule{}, false
 	}
 	substCount := binary.BigEndian.Uint16(data[curr : curr+2])
 	curr += 2
-	records, ok := readSequenceLookupRecords(data, curr, substCount)
+	if !hasBytesAt(data, curr, int(substCount)*4) {
+		return contextSubstRule{}, false
+	}
+
+	totalElements := backCount + inputCount + lookCount + int(substCount)
+	if !budget.consume(totalElements) {
+		return contextSubstRule{}, false
+	}
+
+	var backtrack []glyphMatcher
+	if backCount > 0 {
+		backtrack = make([]glyphMatcher, backCount)
+		for i := 0; i < backCount; i++ {
+			backtrack[i] = classGlyphMatcher{
+				classDef: backtrackClassDef,
+				class:    binary.BigEndian.Uint16(data[backStart+i*2 : backStart+i*2+2]),
+			}
+		}
+	}
+	input := make([]glyphMatcher, inputCount)
+	input[0] = first
+	for i := 0; i < inputCount-1; i++ {
+		input[i+1] = classGlyphMatcher{
+			classDef: inputClassDef,
+			class:    binary.BigEndian.Uint16(data[inputStart+i*2 : inputStart+i*2+2]),
+		}
+	}
+	var lookahead []glyphMatcher
+	if lookCount > 0 {
+		lookahead = make([]glyphMatcher, lookCount)
+		for i := 0; i < lookCount; i++ {
+			lookahead[i] = classGlyphMatcher{
+				classDef: lookaheadClassDef,
+				class:    binary.BigEndian.Uint16(data[lookStart+i*2 : lookStart+i*2+2]),
+			}
+		}
+	}
+	records, ok := readSequenceLookupRecordsBudgeted(data, curr, substCount, nil)
 	if !ok {
 		return contextSubstRule{}, false
 	}
 	return contextSubstRule{backtrack: backtrack, input: input, lookahead: lookahead, substRecords: records}, true
-}
-
-func readExactGlyphMatchersData(data []byte, curr *int) ([]glyphMatcher, bool) {
-	if !hasBytesAt(data, *curr, 2) {
-		return nil, false
-	}
-	count := binary.BigEndian.Uint16(data[*curr : *curr+2])
-	*curr += 2
-	if !hasBytesAt(data, *curr, int(count)*2) {
-		return nil, false
-	}
-	matchers := make([]glyphMatcher, int(count))
-	for i := 0; i < int(count); i++ {
-		matchers[i] = exactGlyphMatcher(binary.BigEndian.Uint16(data[*curr+i*2 : *curr+i*2+2]))
-	}
-	*curr += int(count) * 2
-	return matchers, true
-}
-
-func readChainInputExactGlyphMatchersData(data []byte, curr *int, first glyphMatcher) ([]glyphMatcher, bool) {
-	if !hasBytesAt(data, *curr, 2) {
-		return nil, false
-	}
-	count := binary.BigEndian.Uint16(data[*curr : *curr+2])
-	*curr += 2
-	if count == 0 {
-		return nil, false
-	}
-	suffixCount := int(count) - 1
-	if !hasBytesAt(data, *curr, suffixCount*2) {
-		return nil, false
-	}
-	matchers := make([]glyphMatcher, int(count))
-	matchers[0] = first
-	for i := 0; i < suffixCount; i++ {
-		matchers[i+1] = exactGlyphMatcher(binary.BigEndian.Uint16(data[*curr+i*2 : *curr+i*2+2]))
-	}
-	*curr += suffixCount * 2
-	return matchers, true
-}
-
-func readClassGlyphMatchersData(data []byte, curr *int, classDef ClassDefTable) ([]glyphMatcher, bool) {
-	if !hasBytesAt(data, *curr, 2) {
-		return nil, false
-	}
-	count := binary.BigEndian.Uint16(data[*curr : *curr+2])
-	*curr += 2
-	if !hasBytesAt(data, *curr, int(count)*2) {
-		return nil, false
-	}
-	matchers := make([]glyphMatcher, int(count))
-	for i := 0; i < int(count); i++ {
-		matchers[i] = classGlyphMatcher{
-			classDef: classDef,
-			class:    binary.BigEndian.Uint16(data[*curr+i*2 : *curr+i*2+2]),
-		}
-	}
-	*curr += int(count) * 2
-	return matchers, true
-}
-
-func readChainInputClassGlyphMatchersData(data []byte, curr *int, classDef ClassDefTable, first glyphMatcher) ([]glyphMatcher, bool) {
-	if !hasBytesAt(data, *curr, 2) {
-		return nil, false
-	}
-	count := binary.BigEndian.Uint16(data[*curr : *curr+2])
-	*curr += 2
-	if count == 0 {
-		return nil, false
-	}
-	suffixCount := int(count) - 1
-	if !hasBytesAt(data, *curr, suffixCount*2) {
-		return nil, false
-	}
-	matchers := make([]glyphMatcher, int(count))
-	matchers[0] = first
-	for i := 0; i < suffixCount; i++ {
-		matchers[i+1] = classGlyphMatcher{
-			classDef: classDef,
-			class:    binary.BigEndian.Uint16(data[*curr+i*2 : *curr+i*2+2]),
-		}
-	}
-	*curr += suffixCount * 2
-	return matchers, true
 }

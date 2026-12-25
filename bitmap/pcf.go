@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
@@ -95,11 +96,12 @@ type PCF struct {
 	Tables    map[uint32]PCFTable
 	Metrics   []PCFMetrics
 	Encodings *PCFEncoding
+	mu        sync.Mutex
 	reader    io.ReadSeeker
 	fileSize  int64
 }
 
-func (p *PCF) streamSize() (int64, error) {
+func (p *PCF) streamSizeLocked() (int64, error) {
 	if p.fileSize > 0 {
 		return p.fileSize, nil
 	}
@@ -192,7 +194,7 @@ func (p *PCF) parseEncodings() error {
 	if !ok {
 		return nil
 	}
-	fileSize, err := p.streamSize()
+	fileSize, err := p.streamSizeLocked()
 	if err != nil {
 		return err
 	}
@@ -256,7 +258,7 @@ func (p *PCF) parseMetrics() error {
 	if !ok {
 		return fmt.Errorf("no metrics table")
 	}
-	fileSize, err := p.streamSize()
+	fileSize, err := p.streamSizeLocked()
 	if err != nil {
 		return err
 	}
@@ -341,6 +343,12 @@ func (p *PCF) parseMetrics() error {
 
 // GetBitmaps extracts bitmaps from the PCF file.
 func (p *PCF) GetBitmaps() ([]api.Bitmap, error) {
+	if p == nil {
+		return nil, fmt.Errorf("nil PCF")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	table, ok := p.Tables[PCF_BITMAPS]
 	if !ok {
 		return nil, fmt.Errorf("no bitmaps table found")
@@ -348,7 +356,7 @@ func (p *PCF) GetBitmaps() ([]api.Bitmap, error) {
 	if len(p.Metrics) == 0 {
 		return nil, fmt.Errorf("metrics required for bitmap extraction")
 	}
-	fileSize, err := p.streamSize()
+	fileSize, err := p.streamSizeLocked()
 	if err != nil {
 		return nil, err
 	}

@@ -833,3 +833,22 @@ func TestSDKEnableBitmapDriverWiring(t *testing.T) {
 		t.Fatalf("LoadFaceFromBytes(BDF) with EnableBitmap=false err = %v, want core.ErrUnknownFontFormat", err)
 	}
 }
+
+type badSizeStream struct {
+	size int64
+}
+
+func (s badSizeStream) ReadAt(p []byte, off int64) (int, error) { return 0, nil }
+func (s badSizeStream) Size() int64                             { return s.size }
+
+func TestSDKLoadFaceIndexRejectsNegativeOrOversizedStream(t *testing.T) {
+	eng, err := freetype.NewFreeType()
+	if err != nil {
+		t.Fatalf("NewFreeType() failed: %v", err)
+	}
+	for _, size := range []int64{-1, -100, (128 << 20) + 1} {
+		if _, err := eng.LoadFaceIndex(badSizeStream{size: size}, 0); err == nil {
+			t.Fatalf("LoadFaceIndex(size=%d) = nil, want error", size)
+		}
+	}
+}

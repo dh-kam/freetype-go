@@ -773,3 +773,526 @@ func TestCountCompositeGlyphComponentsBytes_EnforcesLimit(t *testing.T) {
 		t.Fatal("expected countCompositeGlyphComponentsBytes(max=3) to reject 5 components")
 	}
 }
+
+type countingNonBytesStream struct {
+	data      []byte
+	readCalls int
+	readBytes int64
+}
+
+func (s *countingNonBytesStream) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off >= int64(len(s.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, s.data[off:])
+	s.readCalls++
+	s.readBytes += int64(n)
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (s *countingNonBytesStream) Size() int64 {
+	return int64(len(s.data))
+}
+
+func TestParseCMap_H6BudgetFormatPeekAndStreamCap(t *testing.T) {
+	t.Run("rejects_oversized_and_nil_stream", func(t *testing.T) {
+		if _, err := parseCMap(nil); err == nil {
+			t.Fatal("expected parseCMap(nil) to fail")
+		}
+		if _, err := parseCMap(&fakeLargeStream{size: maxSFNTTableStreamBytes + 4}); err == nil {
+			t.Fatal("expected parseCMap to reject stream exceeding maxSFNTTableStreamBytes")
+		}
+	})
+
+	t.Run("format14_and_format2_candidates_peek_before_parsing", func(t *testing.T) {
+		// Record 0: Windows Unicode Full (3, 10) -> valid small Format 12 (score 100)
+		// Record 1: Unicode UVS (0, 5) -> points to a huge/malformed Format 12 subtable (NOT format 14)
+		// Record 2: Windows ShiftJIS (3, 2) -> format 2 candidate pointing to a Format 12 subtable (NOT format 2)
+		f12Valid := make([]byte, 16+12)
+		binary.BigEndian.PutUint16(f12Valid[0:2], 12)
+		binary.BigEndian.PutUint32(f12Valid[4:8], uint32(len(f12Valid)))
+		binary.BigEndian.PutUint32(f12Valid[12:16], 1)
+		binary.BigEndian.PutUint32(f12Valid[16:20], 'A')
+		binary.BigEndian.PutUint32(f12Valid[20:24], 'A')
+		binary.BigEndian.PutUint32(f12Valid[24:28], 1)
+
+		// Decoy Format 12 claiming 1M groups (would exceed parse budget if parsed!)
+		decoyF12 := make([]byte, 16)
+		binary.BigEndian.PutUint16(decoyF12[0:2], 12)
+		binary.BigEndian.PutUint32(decoyF12[4:8], 16+1_000_000*12)
+		binary.BigEndian.PutUint32(decoyF12[12:16], 1_000_000)
+
+		headerLen := 4 + 3*8
+		off0 := headerLen
+		off1 := off0 + len(f12Valid)
+		buf := make([]byte, off1+len(decoyF12))
+		binary.BigEndian.PutUint16(buf[2:4], 3)
+		// Record 0: (3, 10)
+		binary.BigEndian.PutUint16(buf[4:6], 3)
+		binary.BigEndian.PutUint16(buf[6:8], 10)
+		binary.BigEndian.PutUint32(buf[8:12], uint32(off0))
+		// Record 1: (0, 5) -> points to decoyF12 (not format 14)
+		binary.BigEndian.PutUint16(buf[12:14], 0)
+		binary.BigEndian.PutUint16(buf[14:16], 5)
+		binary.BigEndian.PutUint32(buf[16:20], uint32(off1))
+		// Record 2: (3, 2) -> points to decoyF12 (not format 2)
+		binary.BigEndian.PutUint16(buf[20:22], 3)
+		binary.BigEndian.PutUint16(buf[22:24], 2)
+		binary.BigEndian.PutUint32(buf[24:28], uint32(off1))
+		copy(buf[off0:], f12Valid)
+		copy(buf[off1:], decoyF12)
+
+		cm, err := parseCMap(&mockStream{data: buf})
+		if err != nil {
+			t.Fatalf("parseCMap failed: %v", err)
+		}
+		if got := cm.Lookup('A'); got != 1 {
+			t.Fatalf("Lookup('A') = %d, want 1", got)
+		}
+	})
+
+	t.Run("cumulative_parse_budget_shared_across_subtables", func(t *testing.T) {
+		// Create 4 distinct overlapping Format 10 subtables with increasing scores
+		// (MacRoman -> WinSym -> WinBMP -> WinFull), each claiming 600,000 entries -> 2.4M > maxCMapTotalEntries (2M).
+		const (
+			numSubtables = 4
+			entriesEach  = 600_000
+		)
+		subLen := 20 + entriesEach*2
+		// Overlap the 4 subtable headers sequentially at 20-byte spacing sharing one trailing glyphIdArray.
+		headerLen := 4 + numSubtables*8
+		firstSubOff := headerLen
+		buf := make([]byte, firstSubOff+numSubtables*20+entriesEach*2)
+		binary.BigEndian.PutUint16(buf[2:4], numSubtables)
+		platEnc := [][2]uint16{{1, 0}, {3, 0}, {3, 1}, {3, 10}}
+		for i := 0; i < numSubtables; i++ {
+			recOff := 4 + i*8
+			subOff := firstSubOff + i*20
+			binary.BigEndian.PutUint16(buf[recOff:recOff+2], platEnc[i][0])
+			binary.BigEndian.PutUint16(buf[recOff+2:recOff+4], platEnc[i][1])
+			binary.BigEndian.PutUint32(buf[recOff+4:recOff+8], uint32(subOff))
+
+			binary.BigEndian.PutUint16(buf[subOff:subOff+2], 10)
+			binary.BigEndian.PutUint32(buf[subOff+4:subOff+8], uint32(subLen))
+			binary.BigEndian.PutUint32(buf[subOff+12:subOff+16], 0)
+			binary.BigEndian.PutUint32(buf[subOff+16:subOff+20], entriesEach)
+		}
+		if _, err := parseCMap(&mockStream{data: buf}); err == nil {
+			t.Fatal("expected parseCMap to reject cumulative entries exceeding maxCMapTotalEntries")
+		}
+	})
+}
+
+func TestAutofit_H7DeduplicatesGlyphLoadsByGID(t *testing.T) {
+	// Map all ASCII Latin blue-zone characters ('A'..'z', '0') to the SAME glyph ID (GID 1)
+	// on a non-bytesStream so we can count exact stream reads during ensureLatinBluesLocked.
+	g0 := simpleOnePointGlyphData(0, 0, nil)
+	g1 := make([]byte, 10+2+2+3+6) // simple triangle glyph
+	binary.BigEndian.PutUint16(g1[0:2], 1)
+	binary.BigEndian.PutUint16(g1[6:8], 500)
+	binary.BigEndian.PutUint16(g1[8:10], 700)
+	binary.BigEndian.PutUint16(g1[10:12], 2)
+	binary.BigEndian.PutUint16(g1[12:14], 0)
+	g1[14], g1[15], g1[16] = 0x37, 0x25, 0x17
+	g1[17], g1[18], g1[19] = 50, 0, 200
+	g1[20], g1[21], g1[22] = 0, 200, 200
+
+	glyf, loca := buildGlyfAndLongLoca(g0, g1)
+	// Format 4 mapping all of 0x0020..0x007E to GID 1 via idRangeOffset=0 isn't constant,
+	// so use Format 13 (many-to-one range) mapping '0'..'z' -> GID 1.
+	f13 := make([]byte, 16+12)
+	binary.BigEndian.PutUint16(f13[0:2], 13)
+	binary.BigEndian.PutUint32(f13[4:8], uint32(len(f13)))
+	binary.BigEndian.PutUint32(f13[12:16], 1)
+	binary.BigEndian.PutUint32(f13[16:20], '0')
+	binary.BigEndian.PutUint32(f13[20:24], 'z')
+	binary.BigEndian.PutUint32(f13[24:28], 1)
+	cmapData := make([]byte, 12+len(f13))
+	binary.BigEndian.PutUint16(cmapData[2:4], 1)
+	binary.BigEndian.PutUint16(cmapData[4:6], 0)
+	binary.BigEndian.PutUint16(cmapData[6:8], 6)
+	binary.BigEndian.PutUint32(cmapData[8:12], 12)
+	copy(cmapData[12:], f13)
+
+	font := buildMinimalSFNT(t, []sfntTestTable{
+		{tag: "head", data: buildTestHead(1000, 1)},
+		{tag: "maxp", data: buildTestMaxp(2)},
+		{tag: "hhea", data: buildTestHhea(2)},
+		{tag: "hmtx", data: buildTestHmtx([]HMetric{{AdvanceWidth: 500}, {AdvanceWidth: 500}})},
+		{tag: "cmap", data: cmapData},
+		{tag: "loca", data: loca},
+		{tag: "glyf", data: glyf},
+	})
+
+	stream := &countingNonBytesStream{data: font}
+	loaded, err := NewLoader(core.NewSystem()).LoadFace(stream)
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	face := loaded.(*Face)
+
+	stream.readCalls = 0
+	stream.readBytes = 0
+	blues := face.ensureLatinBluesLocked()
+	if len(blues) == 0 {
+		t.Fatal("expected non-empty Latin blues")
+	}
+	// Without caching, 46 characters across 6 blue specs + stdHW would call loadGlyphInternal 47 times (~140+ stream reads).
+	// With gid deduplication, GID 1 is loaded ONCE (~3 reads: loca + header + glyph body).
+	if stream.readCalls > 10 {
+		t.Fatalf("expected deduplicated single glyph load (<=10 stream reads), got %d reads", stream.readCalls)
+	}
+}
+
+func TestGlyphLoad_H8SingleGlyphCapScratchCapAndStreamingCompositeMetrics(t *testing.T) {
+	t.Run("compositeMetricsGlyphIndex_does_not_read_entire_large_glyph_body", func(t *testing.T) {
+		// Create a composite glyph (GID 0) with USE_MY_METRICS pointing to GID 1,
+		// padded with 1 MiB of trailing data (e.g., instructions/junk) on a non-bytesStream.
+		// compositeMetricsGlyphIndex must stream only the small component header, not allocate/read 1 MiB!
+		const junkSize = 1 << 20
+		g0 := make([]byte, 16+junkSize)
+		binary.BigEndian.PutUint16(g0[0:2], 0xFFFF)
+		binary.BigEndian.PutUint16(g0[10:12], ARGS_ARE_XY_VALUES|USE_MY_METRICS)
+		binary.BigEndian.PutUint16(g0[12:14], 1)
+		g1 := simpleOnePointGlyphData(10, 10, nil)
+
+		glyf, loca := buildGlyfAndLongLoca(g0, g1)
+		font := buildMinimalSFNT(t, []sfntTestTable{
+			{tag: "head", data: buildTestHead(1000, 1)},
+			{tag: "maxp", data: buildTestMaxp(2)},
+			{tag: "hhea", data: buildTestHhea(2)},
+			{tag: "hmtx", data: buildTestHmtx([]HMetric{{AdvanceWidth: 500}, {AdvanceWidth: 777}})},
+			{tag: "loca", data: loca},
+			{tag: "glyf", data: glyf},
+		})
+		stream := &countingNonBytesStream{data: font}
+		loaded, err := NewLoader(core.NewSystem()).LoadFace(stream)
+		if err != nil {
+			t.Fatalf("LoadFace failed: %v", err)
+		}
+		face := loaded.(*Face)
+		stream.readBytes = 0
+		var active activeGlyphSet
+		got, ok := face.compositeMetricsGlyphIndex(0, &active, 0)
+		if !ok || got != 1 {
+			t.Fatalf("compositeMetricsGlyphIndex(0) = (%d, %v), want (1, true)", got, ok)
+		}
+		if stream.readBytes > 1024 {
+			t.Fatalf("compositeMetricsGlyphIndex read %d bytes, expected incremental header reads (<=1024)", stream.readBytes)
+		}
+	})
+
+	t.Run("overlapping_large_composites_capped_by_scratch_budget", func(t *testing.T) {
+		// 20 nested composites on a non-bytesStream sharing the same 1 MiB padded glyf region
+		// (via overlapping non-monotonic loca entries). Total stacked bytes would be 20 MiB > 16 MiB cap.
+		const (
+			depth    = 20
+			padBytes = 1 << 20
+		)
+		// Place each 16-byte composite header at offset i*16, and make each loca[i] span [i*16, depth*16+padBytes)
+		// Note: readLocaRange enforces loca[i+1] >= loca[i], so test with disjoint 1 MiB glyphs
+		// chained 20 deep: total glyf is ~20 MiB, each single glyph is ~1 MiB (< 8 MiB),
+		// cumulative scratch across recursion depth 20 exceeds 16 MiB.
+		glyphs := make([][]byte, depth+1)
+		hmetrics := make([]HMetric, depth+1)
+		for i := 0; i < depth; i++ {
+			g := make([]byte, 16+padBytes)
+			binary.BigEndian.PutUint16(g[0:2], 0xFFFF)
+			binary.BigEndian.PutUint16(g[10:12], ARGS_ARE_XY_VALUES)
+			binary.BigEndian.PutUint16(g[12:14], uint16(i+1))
+			glyphs[i] = g
+			hmetrics[i] = HMetric{AdvanceWidth: 500}
+		}
+		glyphs[depth] = simpleOnePointGlyphData(10, 10, nil)
+		hmetrics[depth] = HMetric{AdvanceWidth: 500}
+
+		glyf, loca := buildGlyfAndLongLoca(glyphs...)
+		font := buildMinimalSFNT(t, []sfntTestTable{
+			{tag: "head", data: buildTestHead(1000, 1)},
+			{tag: "maxp", data: buildTestMaxp(uint16(depth + 1))},
+			{tag: "hhea", data: buildTestHhea(uint16(depth + 1))},
+			{tag: "hmtx", data: buildTestHmtx(hmetrics)},
+			{tag: "loca", data: loca},
+			{tag: "glyf", data: glyf},
+		})
+		stream := &countingNonBytesStream{data: font}
+		loaded, err := NewLoader(core.NewSystem()).LoadFace(stream)
+		if err != nil {
+			t.Fatalf("LoadFace failed: %v", err)
+		}
+		if _, err := loaded.LoadGlyph(0, api.LoadNoScale); err == nil {
+			t.Fatal("expected deeply chained large composite glyphs to exceed maxCompositeScratchBytes")
+		}
+	})
+
+	t.Run("readLocaRange_enforces_maxSingleGlyphBytes", func(t *testing.T) {
+		// Fake glyf table of 10 MiB with glyph 0 spanning 9 MiB (> maxSingleGlyphBytes = 8 MiB).
+		loca := make([]byte, 8)
+		binary.BigEndian.PutUint32(loca[0:4], 0)
+		binary.BigEndian.PutUint32(loca[4:8], uint32(maxSingleGlyphBytes+4))
+		face := &Face{
+			stream: &fakeLargeStream{size: 16 << 20},
+			head:   HeadTable{IndexToLocFormat: 1},
+			maxp:   MaxpTable{NumGlyphs: 1},
+			tables: map[uint32]Table{
+				tagLoca: {Tag: tagLoca, Offset: 0, Length: 8},
+				tagGlyf: {Tag: tagGlyf, Offset: 8, Length: uint32(maxSingleGlyphBytes + 16)},
+			},
+		}
+		// Provide real loca bytes via a tiny stream wrapper
+		locaStream := &prefixLargeStream{prefix: loca, size: 16 << 20}
+		face.stream = locaStream
+		if _, _, err := face.readLocaRange(0); err == nil {
+			t.Fatal("expected readLocaRange to reject glyph exceeding maxSingleGlyphBytes")
+		}
+	})
+}
+
+type prefixLargeStream struct {
+	prefix []byte
+	size   int64
+}
+
+func (s *prefixLargeStream) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off >= s.size {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if int64(n) > s.size-off {
+		n = int(s.size - off)
+	}
+	for i := 0; i < n; i++ {
+		idx := off + int64(i)
+		if idx < int64(len(s.prefix)) {
+			p[i] = s.prefix[idx]
+		} else {
+			p[i] = 0
+		}
+	}
+	return n, nil
+}
+
+func (s *prefixLargeStream) Size() int64 {
+	return s.size
+}
+
+func TestParseCvt_H9EntryCap(t *testing.T) {
+	// maxCVTEntries + 1 entries must be rejected.
+	if _, err := parseCvt(&fakeLargeStream{size: (maxCVTEntries + 1) * 2}); err == nil {
+		t.Fatal("expected parseCvt to reject table exceeding maxCVTEntries")
+	}
+	if _, err := parseCvt(nil); err == nil {
+		t.Fatal("expected parseCvt(nil) to fail")
+	}
+}
+
+type failIfCalledDecoder struct {
+	called bool
+}
+
+func (d *failIfCalledDecoder) Decode(data []byte) (*api.Image, error) {
+	d.called = true
+	return &api.Image{Width: 1, Height: 1, Pixels: []byte{1, 2, 3, 4}}, nil
+}
+
+func TestPNGPreDecodeBombValidation_M2(t *testing.T) {
+	makePNGHeader := func(w, h uint32) []byte {
+		b := make([]byte, 29)
+		copy(b[0:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+		binary.BigEndian.PutUint32(b[8:12], 13)
+		copy(b[12:16], "IHDR")
+		binary.BigEndian.PutUint32(b[16:20], w)
+		binary.BigEndian.PutUint32(b[20:24], h)
+		return b
+	}
+
+	cases := []struct {
+		name    string
+		payload []byte
+		wantOK  bool
+	}{
+		{"valid_small_png", makePNGHeader(128, 128), true},
+		{"zero_width_png", makePNGHeader(0, 64), false},
+		{"zero_height_png", makePNGHeader(64, 0), false},
+		{"width_exceeds_dim_cap", makePNGHeader(maxDecodedImageDim+1, 1), false},
+		{"height_exceeds_dim_cap", makePNGHeader(1, maxDecodedImageDim+1), false},
+		{"pixel_bytes_exceed_cap", makePNGHeader(5000, 5000), false}, // 5000*5000*4 = 100MB > 64MB
+		{"truncated_png_header", []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0}, false},
+		{"non_ihdr_first_chunk", func() []byte {
+			b := makePNGHeader(32, 32)
+			copy(b[12:16], "XXXX")
+			return b
+		}(), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isSafeEncodedImagePayload(tc.payload); got != tc.wantOK {
+				t.Fatalf("isSafeEncodedImagePayload(%s) = %v, want %v", tc.name, got, tc.wantOK)
+			}
+		})
+	}
+
+	// End-to-end sbix test: PNG bomb must be rejected BEFORE ImageDecoder.Decode is called.
+	bombPNG := makePNGHeader(5000, 5000)
+	sbixData := sbixWithStrikes([]sbixStrikeFixture{{ppem: 24, payload: bombPNG}})
+	fontBytes := buildMinimalTTFWithSquareGlyph(t, 1000, 50, 0, 500, 600, 600)
+	dec := &failIfCalledDecoder{}
+	sys := core.NewSystemWithServices(nil, nil, nil)
+	sys.SetImageDecoder(dec)
+	loaded, err := NewLoader(sys).LoadFace(core.NewMemoryStream(fontBytes))
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	face := loaded.(*Face)
+	sbix, err := parseSbix(&mockStream{data: sbixData})
+	if err != nil {
+		t.Fatalf("parseSbix failed: %v", err)
+	}
+	face.sbix = &sbix
+	_ = face.SetPixelSizes(24, 24)
+	slot, err := face.LoadGlyph(0, api.LoadDefault)
+	if err != nil {
+		t.Fatalf("LoadGlyph failed: %v", err)
+	}
+	if dec.called {
+		t.Fatal("ImageDecoder.Decode was called for an unsafe PNG bomb payload")
+	}
+	if slot.GetImage() != nil {
+		t.Fatal("expected nil decoded image for rejected PNG bomb")
+	}
+}
+
+type stubRasterizer struct {
+	fill byte
+}
+
+func (r *stubRasterizer) Render(outline api.Outline, bitmap api.Bitmap) error {
+	buf := bitmap.GetBuffer()
+	for i := range buf {
+		buf[i] = r.fill
+	}
+	return nil
+}
+
+func (r *stubRasterizer) SetLCDFilter(int) {}
+
+type toctouTestSystem struct {
+	api.FreetypeSystem
+	snapRast api.Rasterizer
+	liveRast api.Rasterizer
+	rGen     uint64
+}
+
+func (s *toctouTestSystem) RendererState() (api.GlyphRenderer, api.Rasterizer, uint64) {
+	return nil, s.snapRast, s.rGen
+}
+
+func (s *toctouTestSystem) ImageDecoderState() (api.ImageDecoder, uint64) {
+	return nil, 1
+}
+
+func (s *toctouTestSystem) Rasterizer() api.Rasterizer {
+	return s.liveRast
+}
+
+func TestGlyphCache_M3UsesSnapshottedRasterizerNotLiveRead(t *testing.T) {
+	fontBytes := buildMinimalTTFWithSquareGlyph(t, 1000, 50, 0, 500, 600, 600)
+	baseSys := core.NewSystem()
+	sys := &toctouTestSystem{
+		FreetypeSystem: baseSys,
+		snapRast:       &stubRasterizer{fill: 0xAA},
+		liveRast:       &stubRasterizer{fill: 0x55},
+		rGen:           1,
+	}
+	loaded, err := NewLoader(sys).LoadFace(core.NewMemoryStream(fontBytes))
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	face := loaded.(*Face)
+	_ = face.SetPixelSizes(16, 16)
+
+	slot, err := face.LoadGlyph(1, api.LoadNoHinting|api.LoadRender)
+	if err != nil {
+		t.Fatalf("LoadGlyph failed: %v", err)
+	}
+	bmp := slot.GetBitmap()
+	if bmp == nil || len(bmp.GetBuffer()) == 0 {
+		t.Fatal("expected rendered bitmap")
+	}
+	if bmp.GetBuffer()[0] != 0xAA {
+		t.Fatalf("expected snapshotted rasterizer fill 0xAA, got 0x%02X (TOCTOU live Rasterizer() was used)", bmp.GetBuffer()[0])
+	}
+}
+
+func TestLSFNT_GetGlyphSlotIsolationNilGuardsAndHdmxCaps(t *testing.T) {
+	t.Run("GetGlyphSlot_does_not_alias_returned_LoadGlyph_slot", func(t *testing.T) {
+		data := buildAdversarialTTF(nil)
+		face, err := NewLoader(core.NewSystem()).LoadFace(&mockStream{data: data})
+		if err != nil {
+			t.Fatalf("LoadFace failed: %v", err)
+		}
+		slot, err := face.LoadGlyph(1, api.LoadNoHinting)
+		if err != nil {
+			t.Fatalf("LoadGlyph failed: %v", err)
+		}
+		origX := slot.GetOutline().GetPoints()[0].X
+		// Mutate the slot returned by LoadGlyph.
+		slot.GetOutline().GetPoints()[0].X = origX ^ 0x123456
+
+		got := face.GetGlyphSlot()
+		if got == nil || got.GetOutline() == nil {
+			t.Fatal("GetGlyphSlot returned nil outline")
+		}
+		if got.GetOutline().GetPoints()[0].X != origX {
+			t.Fatalf("GetGlyphSlot aliased mutated LoadGlyph slot: got %d, want %d", got.GetOutline().GetPoints()[0].X, origX)
+		}
+		// Mutate the slot returned by GetGlyphSlot and ensure a second GetGlyphSlot call is still unaffected.
+		got.GetOutline().GetPoints()[0].X = -999999
+		got2 := face.GetGlyphSlot()
+		if got2.GetOutline().GetPoints()[0].X != origX {
+			t.Fatalf("second GetGlyphSlot call was mutated by first caller: got %d, want %d", got2.GetOutline().GetPoints()[0].X, origX)
+		}
+	})
+
+	t.Run("nil_stream_guards", func(t *testing.T) {
+		ldr := NewLoader(core.NewSystem())
+		if ldr.Handles(nil) {
+			t.Fatal("Handles(nil) should return false")
+		}
+		if _, err := NumFaces(nil); err == nil {
+			t.Fatal("NumFaces(nil) should return error")
+		}
+		if _, err := sfntDirectoryOffset(nil, 0); err == nil {
+			t.Fatal("sfntDirectoryOffset(nil, 0) should return error")
+		}
+		if _, err := LoadFaceIndex(core.NewSystem(), nil, 0); err == nil {
+			t.Fatal("LoadFaceIndex(nil) should return error")
+		}
+		if _, err := ParseBASE(nil); err == nil {
+			t.Fatal("ParseBASE(nil) should return error")
+		}
+		if _, err := ParseJstf(nil); err == nil {
+			t.Fatal("ParseJstf(nil) should return error")
+		}
+		if _, err := parseHdmx(nil, 1); err == nil {
+			t.Fatal("parseHdmx(nil) should return error")
+		}
+	})
+
+	t.Run("parseHdmx_caps", func(t *testing.T) {
+		if _, err := parseHdmx(&fakeLargeStream{size: maxSFNTTableStreamBytes + 8}, 1); err == nil {
+			t.Fatal("expected parseHdmx to reject stream exceeding maxSFNTTableStreamBytes")
+		}
+		// 1000 records * 40000 bytes each = 40 MiB > maxHdmxTotalBytes (32 MiB)
+		hdr := make([]byte, 8)
+		binary.BigEndian.PutUint16(hdr[0:2], 0)
+		binary.BigEndian.PutUint16(hdr[2:4], 1000)
+		binary.BigEndian.PutUint32(hdr[4:8], 40000)
+		if _, err := parseHdmx(&prefixLargeStream{prefix: hdr, size: 64 << 20}, 39998); err == nil {
+			t.Fatal("expected parseHdmx to reject records exceeding maxHdmxTotalBytes")
+		}
+	})
+}

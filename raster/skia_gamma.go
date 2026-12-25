@@ -14,19 +14,24 @@ var defaultLinuxBlackLUT = BuildSkiaMaskGammaLUT(0, SkiaLinuxGammaExponent, Skia
 // QuantizeSkiaGammaExponent replicates SkScalerContextRec's 2.6 fixed-point
 // quantization of the device gamma exponent (e.g. 1.2 -> floor(1.2*64)/64 = 76/64 = 1.1875).
 func QuantizeSkiaGammaExponent(gamma float64) float64 {
-	if gamma <= 0 {
+	const minQuantizedGamma = 1.0 / 64.0
+	if math.IsNaN(gamma) || math.IsInf(gamma, 0) || gamma <= 0 {
 		return 1.0
 	}
 	if gamma > 3.984375 {
 		gamma = 3.984375
 	}
-	return math.Floor(gamma*64.0) / 64.0
+	q := math.Floor(gamma*64.0) / 64.0
+	if q < minQuantizedGamma {
+		return minQuantizedGamma
+	}
+	return q
 }
 
 // QuantizeSkiaGammaContrast replicates SkScalerContextRec's 8-bit quantization
 // of the contrast factor in [0, 1] (e.g. 0.2 -> round(0.2*255)/255 = 51/255 = 0.2).
 func QuantizeSkiaGammaContrast(contrast float64) float64 {
-	if contrast < 0 {
+	if math.IsNaN(contrast) || math.IsInf(contrast, 0) || contrast < 0 {
 		contrast = 0
 	} else if contrast > 1 {
 		contrast = 1

@@ -3,6 +3,8 @@ package cff
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -440,6 +442,270 @@ func TestDecodeCharString_HintAndPointLimits(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "point count") {
 			t.Fatalf("expected point count error, got: %v", err)
+		}
+	})
+}
+
+func TestCFF2_ZeroRegionBlendRejectedAndBlendChargesSteps(t *testing.T) {
+	t.Run("dict_zero_region_blend_rejected", func(t *testing.T) {
+		vs := &VariationStore{
+			ItemVariationData:         []ItemVariationData{{RegionIndexes: nil}},
+			ItemVariationRegionCounts: []uint16{0},
+		}
+		// 10 1 blend StdHW
+		data := []byte{csNumber(10), csNumber(1), 23, 10}
+		if _, err := parseDict(data, vs, nil); err == nil {
+			t.Fatal("expected DICT blend with k=0 regions to fail")
+		}
+	})
+
+	t.Run("charstring_zero_region_blend_rejected", func(t *testing.T) {
+		vs := &VariationStore{
+			ItemVariationData:         []ItemVariationData{{RegionIndexes: nil}},
+			ItemVariationRegionCounts: []uint16{0},
+		}
+		// 10 1 blend
+		cs := []byte{csNumber(10), csNumber(1), 16}
+		_, err := decodeCharString(cs, charStringDecodeOptions{
+			variationStore: vs,
+			maxStack:       maxCFF2ArgumentStack,
+		})
+		if err == nil {
+			t.Fatal("expected charstring blend with k=0 regions to fail")
+		}
+	})
+
+	t.Run("charstring_blend_charges_steps", func(t *testing.T) {
+		// Subr 0 pushes 200 pairs (base + 1 delta) and calls blend(200) -> 400 steps per blend.
+		// Calling it 300 times exceeds maxCharStringSteps=100000 well before 100k opcodes.
+		subr := make([]byte, 0, 410)
+		for i := 0; i < 200; i++ {
+			subr = append(subr, csNumber(1), csNumber(1))
+		}
+		subr = append(subr, 28, 0, 200, 16) // 200 blend (leaves 200 on stack)
+		// Drop the 200 values with hmoveto/rmoveto? Just clear via a short drop loop is slow;
+		// instead push 100 deltas and blend(100) repeatedly on the existing 200 stack elements!
+		// Even simpler: subr pushes 100 deltas + 100 + blend (leaves 100 on stack), repeated with drop.
+		var loopSubr []byte
+		for i := 0; i < 100; i++ {
+			loopSubr = append(loopSubr, csNumber(1))
+		}
+		loopSubr = append(loopSubr, csNumber(100), 16, 11) // 100 blend, return
+		localSubrs := testIndex(loopSubr)
+
+		top := make([]byte, 0, 1200)
+		for i := 0; i < 100; i++ {
+			top = append(top, csNumber(1))
+		}
+		// Each callsubr runs 103 opcodes + 200 blend work = 303 steps; 400 calls > 100000 steps.
+		for i := 0; i < 400; i++ {
+			top = append(top, csNumber(0-107), 10)
+		}
+		_, err := decodeCharString(top, charStringDecodeOptions{
+			localSubrs:  localSubrs,
+			blendVector: []float64{0.5},
+			maxStack:    maxCFF2ArgumentStack,
+		})
+		if err == nil || !strings.Contains(err.Error(), "budget") {
+			t.Fatalf("expected blend step budget error, got: %v", err)
+		}
+	})
+}
+
+func TestCFF_DictOpBudgetAndOverlappingPrivateDictRejected(t *testing.T) {
+	t.Run("dict_op_budget_exceeded", func(t *testing.T) {
+		// Each 2-byte entry "139 10" (0 -> op 10) is 2 dict ops; 600000 entries = 1.2M ops > 1M.
+		data := bytes.Repeat([]byte{139, 10}, (maxCFFDictOps/2)+100)
+		if _, err := ParseDict(data); err == nil {
+			t.Fatal("expected ParseDict to fail when exceeding maxCFFDictOps")
+		}
+	})
+
+	t.Run("overlapping_private_dict_ranges_rejected", func(t *testing.T) {
+		// Build a CFF1 CID font where FD 0 points to [privOff, privOff+6) and FD 1 points to [privOff+2, privOff+6).
+		privateBytes := []byte{csNumber(50), 10, csNumber(60), 11, csNumber(70), 10}
+		charStrings := encodeTestIndex([][]byte{{14}})
+
+		csOff := 100
+		privOff := 150
+		fdArrOff := 200
+		fdSelOff := 320
+
+		var b bytes.Buffer
+		b.Write([]byte{1, 0, 4, 4})
+		b.Write(encodeTestIndex([][]byte{[]byte("T")}))
+		var topDict []byte
+		topDict = append(topDict, dictEntry(opCharStrings, csOff)...)
+		topDict = append(topDict, dictEntry(opFDArray, fdArrOff)...)
+		topDict = append(topDict, dictEntry(opFDSelect, fdSelOff)...)
+		b.Write(encodeTestIndex([][]byte{topDict}))
+		b.Write(encodeTestIndex(nil))
+		b.Write(encodeTestIndex(nil))
+
+		for b.Len() < csOff {
+			b.WriteByte(0)
+		}
+		b.Write(charStrings)
+		for b.Len() < privOff {
+			b.WriteByte(0)
+		}
+		b.Write(privateBytes)
+		for b.Len() < fdArrOff {
+			b.WriteByte(0)
+		}
+		fd0 := append(dictIntBytes(len(privateBytes)), dictIntBytes(privOff)...)
+		fd0 = append(fd0, opPrivate)
+		fd1 := append(dictIntBytes(len(privateBytes)-2), dictIntBytes(privOff+2)...)
+		fd1 = append(fd1, opPrivate)
+		b.Write(encodeTestIndex([][]byte{fd0, fd1}))
+		for b.Len() < fdSelOff {
+			b.WriteByte(0)
+		}
+		b.Write([]byte{0, 0})
+
+		_, err := ParseCFF(core.NewMemoryStream(b.Bytes()), 0)
+		if err == nil || !strings.Contains(err.Error(), "overlapping") {
+			t.Fatalf("expected overlapping Private DICT error, got: %v", err)
+		}
+	})
+
+	t.Run("private_dict_charges_parsed_float64_bytes", func(t *testing.T) {
+		// 100-byte Private DICT containing 99 operands -> 99*8 + 32 = 824 parsed heap bytes.
+		priv := make([]byte, 0, 100)
+		for i := 0; i < 99; i++ {
+			priv = append(priv, 139)
+		}
+		priv = append(priv, 6) // BlueValues
+		cache := newPrivateDictCache()
+		cache.totalBytes = maxCFFPrivateTotalBytes - 200 // room for 100 raw bytes, not 100 + 824 parsed bytes
+		_, err := parsePrivateDictCached(core.NewMemoryStream(priv), 0, []float64{float64(len(priv)), 0}, 2, nil, cache)
+		if err == nil {
+			t.Fatal("expected Private DICT parsed float64 heap bytes to exceed remaining budget")
+		}
+	})
+
+	t.Run("set_variation_coordinates_respects_dict_op_budget", func(t *testing.T) {
+		vs := &VariationStore{
+			AxisCount:                 1,
+			RegionCount:               1,
+			Regions:                   []VariationRegion{{Axes: []VariationRegionAxis{{Start: 0, Peak: 1, End: 1}}}},
+			ItemVariationData:         []ItemVariationData{{RegionIndexes: []uint16{0}}},
+			ItemVariationRegionCounts: []uint16{1},
+		}
+		// 200 distinct rawData slices each with 10,000 ops = 2,000,000 ops > maxCFFDictOps.
+		fds := make([]FontDict, 200)
+		for i := range fds {
+			raw := bytes.Repeat([]byte{csNumber(10), 10}, 5000)
+			fds[i] = FontDict{PrivateDict: PrivateDict{rawData: raw}}
+		}
+		face := &CFF{
+			Major:          2,
+			VariationStore: vs,
+			FontDicts:      fds,
+		}
+		face.SetVariationCoordinates([]float64{0.5})
+		// First ~100 FDs parsed, later FDs skipped once budget hits 0.
+		if face.FontDicts[0].PrivateDict.Dict == nil {
+			t.Fatal("expected initial FontDict to be updated before budget exhaustion")
+		}
+		if face.FontDicts[len(fds)-1].PrivateDict.Dict != nil {
+			t.Fatal("expected trailing FontDict to be skipped after cumulative DICT op budget exhaustion")
+		}
+	})
+}
+
+func TestDecodeCharString_RollInPlaceZeroAllocsAndChargesSteps(t *testing.T) {
+	t.Run("functional_positive_and_negative_shifts", func(t *testing.T) {
+		c := &charStringContext{stack: []float64{10, 20, 30, 40, 50, 5, 2}}
+		if err := c.roll(); err != nil {
+			t.Fatalf("roll(5, 2) failed: %v", err)
+		}
+		want := []float64{40, 50, 10, 20, 30}
+		if len(c.stack) != len(want) {
+			t.Fatalf("stack = %v, want %v", c.stack, want)
+		}
+		for i := range want {
+			if c.stack[i] != want[i] {
+				t.Fatalf("stack = %v, want %v", c.stack, want)
+			}
+		}
+
+		c2 := &charStringContext{stack: []float64{1, 2, 3, 3, -1}}
+		if err := c2.roll(); err != nil {
+			t.Fatalf("roll(3, -1) failed: %v", err)
+		}
+		want2 := []float64{2, 3, 1}
+		for i := range want2 {
+			if c2.stack[i] != want2[i] {
+				t.Fatalf("stack = %v, want %v", c2.stack, want2)
+			}
+		}
+	})
+
+	t.Run("zero_allocations", func(t *testing.T) {
+		c := &charStringContext{stack: make([]float64, 0, 64)}
+		allocs := testing.AllocsPerRun(50, func() {
+			c.steps = 0
+			c.stack = append(c.stack[:0], 1, 2, 3, 4, 5, 6, 7, 8, 8, 3)
+			if err := c.roll(); err != nil {
+				t.Fatalf("roll failed: %v", err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("roll allocated %v times per run, want 0", allocs)
+		}
+	})
+
+	t.Run("charges_steps_against_budget", func(t *testing.T) {
+		// Push 400 values, then execute roll(400, 1) 300 times -> 300*400 = 120,000 steps > 100,000.
+		subr := []byte{28, 1, 144, csNumber(1), 12, 30, 11} // 400 1 roll return
+		localSubrs := testIndex(subr)
+
+		top := make([]byte, 0, 1100)
+		for i := 0; i < 400; i++ {
+			top = append(top, csNumber(1))
+		}
+		for i := 0; i < 300; i++ {
+			top = append(top, csNumber(0-107), 10)
+		}
+		_, err := decodeCharString(top, charStringDecodeOptions{
+			localSubrs: localSubrs,
+			maxStack:   maxCFF2ArgumentStack,
+		})
+		if err == nil || !strings.Contains(err.Error(), "budget") {
+			t.Fatalf("expected roll step budget error, got: %v", err)
+		}
+	})
+}
+
+func TestCFF_OffsetOverflowAndIndexPrematureAllocationPrevented(t *testing.T) {
+	t.Run("truncated_index_offsets_rejected_before_alloc", func(t *testing.T) {
+		// Count=65535, offSize=4, but stream is only 10 bytes total.
+		raw := []byte{0xFF, 0xFF, 4, 0, 0, 0, 1, 0, 0, 0}
+		_, _, err := parseIndexWithCountSize(core.NewMemoryStream(raw), 0, 2)
+		if err != io.ErrUnexpectedEOF {
+			t.Fatalf("parseIndexWithCountSize err = %v, want io.ErrUnexpectedEOF", err)
+		}
+	})
+
+	t.Run("local_subr_index_max_bytes_rejected_before_data_alloc", func(t *testing.T) {
+		// Valid 1-entry INDEX claiming 10000 data bytes, parsed with maxBytes=500.
+		idx := encodeTestIndex([][]byte{make([]byte, 10000)})
+		_, _, err := parseIndexWithCountSizeMaxBytes(core.NewMemoryStream(idx), 0, 2, 500)
+		if err == nil {
+			t.Fatal("expected parseIndexWithCountSizeMaxBytes to reject oversized INDEX")
+		}
+	})
+
+	t.Run("addOffset_overflow_in_dict_derived_offsets", func(t *testing.T) {
+		if _, err := addOffset(math.MaxInt64-5, 10); err == nil {
+			t.Fatal("expected addOffset overflow error")
+		}
+		// Non-finite and >=MaxInt64 float64 rejected by dictUint.
+		for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -1, float64(math.MaxInt64), 1e20} {
+			if _, err := dictUint([]float64{v}, 0, "test"); err == nil {
+				t.Fatalf("expected dictUint(%v) to fail", v)
+			}
 		}
 	})
 }

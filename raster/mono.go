@@ -108,24 +108,19 @@ func (w *monoWorker) sampleLimit() int {
 }
 
 func (r *SmoothRasterizer) renderMono(outline api.Outline, bitmap api.Bitmap) error {
-	rows := bitmap.GetRows()
-	width := bitmap.GetWidth()
-	pitch := bitmap.GetPitch()
-	buffer := bitmap.GetBuffer()
-	if rows <= 0 || width <= 0 {
+	graySpans := r.getGraySpans()
+	vb, ok, err := validateRasterBitmap(bitmap, graySpans != nil, maxRasterBitmapDim, ErrBitmapTooLarge)
+	if err != nil {
+		return err
+	}
+	if !ok {
 		return nil
 	}
-
-	packedMono := usePackedMonoBitmap(bitmap, width, pitch)
-	lineBytes := width
-	if packedMono {
-		lineBytes = pitch
-	}
-	if r.GraySpans == nil {
-		if len(buffer) == 0 || pitch <= 0 || pitch < lineBytes || lineBytes <= 0 || len(buffer) < (rows-1)*pitch+lineBytes {
-			return nil
-		}
-	}
+	rows := vb.rows
+	width := vb.width
+	pitch := vb.pitch
+	buffer := vb.buffer
+	packedMono := vb.packedMono
 
 	flags := core.OutlineFlags(outline)
 	w := monoWorker{
@@ -134,15 +129,18 @@ func (r *SmoothRasterizer) renderMono(outline api.Outline, bitmap api.Bitmap) er
 		pitch:      pitch,
 		buffer:     buffer,
 		packedMono: packedMono,
-		graySpans:  r.GraySpans,
+		graySpans:  graySpans,
 		evenOdd:    flags&monoOutlineEvenOddFill != 0,
 		maxSamples: maxMonoProfileSamples,
 	}
 	if _, _, ok := api.GetBitmapPlacement(bitmap); ok {
 		w.flipY = true
 	}
-	if r.GraySpans != nil {
+	if graySpans != nil {
 		w.pitch = core.BitmapPitch(width, api.MODE_MONO)
+		if w.pitch <= 0 || uint64(w.pitch)*uint64(rows) > maxRasterBitmapBytes {
+			return ErrBitmapTooLarge
+		}
 		w.spanBuf = make([]byte, w.pitch*rows)
 		w.buffer = w.spanBuf
 		w.packedMono = true
@@ -164,7 +162,7 @@ func (r *SmoothRasterizer) renderMono(outline api.Outline, bitmap api.Bitmap) er
 		}
 	}
 
-	if r.GraySpans != nil {
+	if graySpans != nil {
 		w.emitGraySpans()
 	}
 	return nil

@@ -15,15 +15,102 @@ import (
 // rasterizer's maximum cell capacity even after band splitting.
 var ErrCellOverflow = errors.New("raster: smooth cell buffer overflow")
 
+// ErrBitmapTooLarge is returned when bitmap dimensions or byte footprint exceed
+// safe rasterization limits.
+var ErrBitmapTooLarge = errors.New("raster: bitmap dimensions exceed safe limit")
+
 const (
-	maxPooledCells     = 65536
-	maxPooledYCells    = 8192
-	maxPooledRowWidth  = 8192
-	smallRowCellLimit  = 32
-	initialPooledCells = 2048
-	initialPooledRows  = 256
-	maxSmoothCells     = 1 << 20 // 1,048,576 cells (~16 MiB)
+	maxPooledCells        = 65536
+	maxPooledYCells       = 8192
+	maxPooledRowWidth     = 8192
+	smallRowCellLimit     = 32
+	initialPooledCells    = 2048
+	initialPooledRows     = 256
+	maxSmoothCells        = 1 << 20 // 1,048,576 cells (~16 MiB)
+	maxRasterBitmapDim    = 32767
+	maxRasterBitmapBytes  = 64 << 20 // 64 MiB (allows up to 8192x8192 grayscale)
+	maxRasterBitmapPixels = 64 << 20
 )
+
+type validatedBitmap struct {
+	width      int
+	rows       int
+	pitch      int
+	lineBytes  int
+	pixelMode  uint8
+	packedMono bool
+	buffer     []byte
+}
+
+func bitmapBufferFits(bufLen, rows, pitch, lineBytes int) bool {
+	if rows <= 0 || pitch <= 0 || lineBytes <= 0 || pitch < lineBytes {
+		return false
+	}
+	if bufLen < lineBytes {
+		return false
+	}
+	if rows == 1 {
+		return true
+	}
+	return rows-1 <= (bufLen-lineBytes)/pitch
+}
+
+func validateRasterBitmap(bitmap api.Bitmap, hasGraySpans bool, maxDim int, errTooLarge error) (validatedBitmap, bool, error) {
+	if bitmap == nil {
+		return validatedBitmap{}, false, nil
+	}
+	rows := bitmap.GetRows()
+	width := bitmap.GetWidth()
+	if rows <= 0 || width <= 0 {
+		return validatedBitmap{}, false, nil
+	}
+	if width > maxDim || rows > maxDim {
+		return validatedBitmap{}, false, errTooLarge
+	}
+
+	pixelMode := bitmap.GetPixelMode()
+	pitch := bitmap.GetPitch()
+	buffer := bitmap.GetBuffer()
+	packedMono := usePackedMonoBitmap(bitmap, width, pitch)
+
+	lineBytes := width
+	if packedMono {
+		lineBytes = pitch
+	}
+
+	if hasGraySpans {
+		estPitch := width
+		if pixelMode == api.MODE_MONO {
+			estPitch = core.BitmapPitch(width, api.MODE_MONO)
+			if estPitch <= 0 {
+				return validatedBitmap{}, false, errTooLarge
+			}
+		}
+		if uint64(rows)*uint64(estPitch) > maxRasterBitmapBytes || uint64(width)*uint64(rows) > maxRasterBitmapPixels {
+			return validatedBitmap{}, false, errTooLarge
+		}
+	} else {
+		if pitch <= 0 || pitch < lineBytes || lineBytes <= 0 {
+			return validatedBitmap{}, false, nil
+		}
+		if uint64(rows)*uint64(pitch) > maxRasterBitmapBytes || uint64(width)*uint64(rows) > maxRasterBitmapPixels {
+			return validatedBitmap{}, false, errTooLarge
+		}
+		if !bitmapBufferFits(len(buffer), rows, pitch, lineBytes) {
+			return validatedBitmap{}, false, nil
+		}
+	}
+
+	return validatedBitmap{
+		width:      width,
+		rows:       rows,
+		pitch:      pitch,
+		lineBytes:  lineBytes,
+		pixelMode:  pixelMode,
+		packedMono: packedMono,
+		buffer:     buffer,
+	}, true, nil
+}
 
 type cellNode struct {
 	X     int32
@@ -183,10 +270,15 @@ type Span struct {
 	Coverage uint8
 }
 
+type graySpansBox struct {
+	fn func(y int, spans []Span)
+}
+
 // SmoothRasterizer implements the api.Rasterizer interface.
 type SmoothRasterizer struct {
 	GraySpans func(y int, spans []Span)
 
+	graySpansAtomic       atomic.Pointer[graySpansBox]
 	lcdFilter             atomic.Int32
 	freeTypeFillRule      atomic.Bool
 	overlapRenderDisabled atomic.Bool
@@ -197,13 +289,42 @@ func NewSmoothRasterizer() *SmoothRasterizer {
 	return &SmoothRasterizer{}
 }
 
+// SetGraySpans configures the direct-rendering span callback atomically so it
+// can be updated safely across concurrent Render calls.
+func (r *SmoothRasterizer) SetGraySpans(fn func(y int, spans []Span)) {
+	if r == nil {
+		return
+	}
+	if fn == nil {
+		r.graySpansAtomic.Store(nil)
+		return
+	}
+	r.graySpansAtomic.Store(&graySpansBox{fn: fn})
+}
+
+func (r *SmoothRasterizer) getGraySpans() func(y int, spans []Span) {
+	if r == nil {
+		return nil
+	}
+	if box := r.graySpansAtomic.Load(); box != nil {
+		return box.fn
+	}
+	return r.GraySpans
+}
+
 // SetLCDFilter implements the api.Rasterizer interface.
 func (r *SmoothRasterizer) SetLCDFilter(filterType int) {
+	if r == nil {
+		return
+	}
 	r.lcdFilter.Store(int32(filterType))
 }
 
 // SetFreeTypeFillRule enables FreeType's non-zero fill coverage rule.
 func (r *SmoothRasterizer) SetFreeTypeFillRule(enabled bool) {
+	if r == nil {
+		return
+	}
 	r.freeTypeFillRule.Store(enabled)
 }
 
@@ -227,25 +348,31 @@ func (r *SmoothRasterizer) OverlapRender() bool {
 
 // Render implements the api.Rasterizer interface.
 func (r *SmoothRasterizer) Render(outline api.Outline, bitmap api.Bitmap) error {
-	if outline == nil || bitmap == nil {
+	if r == nil || outline == nil || bitmap == nil {
 		return nil
 	}
 
-	rows := bitmap.GetRows()
-	width := bitmap.GetWidth()
-	pixelMode := bitmap.GetPixelMode()
-
-	if rows <= 0 || width <= 0 {
+	graySpans := r.getGraySpans()
+	vb, ok, err := validateRasterBitmap(bitmap, graySpans != nil, maxRasterBitmapDim, ErrBitmapTooLarge)
+	if err != nil {
+		return err
+	}
+	if !ok {
 		return nil
 	}
+
+	rows := vb.rows
+	width := vb.width
+	pixelMode := vb.pixelMode
 
 	if pixelMode == api.MODE_MONO {
 		return r.renderMono(outline, bitmap)
 	}
 
-	if pixelMode == api.MODE_GRAY && r.GraySpans == nil &&
+	if pixelMode == api.MODE_GRAY && graySpans == nil &&
 		core.OutlineFlags(outline)&core.OutlineOverlap != 0 &&
-		width*overlapScale <= 0x7fff &&
+		width <= 0x7fff/overlapScale &&
+		rows <= maxRasterBitmapDim/overlapScale &&
 		!r.overlapRenderDisabled.Load() {
 		return r.renderOverlap(outline, bitmap)
 	}
@@ -263,7 +390,7 @@ func (r *SmoothRasterizer) Render(outline api.Outline, bitmap api.Bitmap) error 
 		YScale:           1,
 		FreeTypeFillRule: r.freeTypeFillRule.Load(),
 		LCDFilter:        int(r.lcdFilter.Load()),
-		GraySpans:        r.GraySpans,
+		GraySpans:        graySpans,
 		MinEx:            0,
 		MinEy:            0,
 		MaxEx:            width,
@@ -294,9 +421,7 @@ func (r *SmoothRasterizer) Render(outline api.Outline, bitmap api.Bitmap) error 
 		}
 	case api.MODE_LCD_V:
 		worker.YScale = 3
-		buffer := bitmap.GetBuffer()
-		pitch := bitmap.GetPitch()
-		if pitch < width || len(buffer) < (rows-1)*pitch+width {
+		if graySpans == nil && !bitmapBufferFits(len(vb.buffer), rows, vb.pitch, width) {
 			return nil
 		}
 		var surface []byte
@@ -428,12 +553,19 @@ func (b spanOnlyBitmap) GetPixelMode() uint8  { return b.mode }
 func (b spanOnlyBitmap) SetPixelMode(m uint8) {}
 
 func (r *SmoothRasterizer) renderOverlap(outline api.Outline, bitmap api.Bitmap) error {
-	rows := bitmap.GetRows()
-	width := bitmap.GetWidth()
-	buffer := bitmap.GetBuffer()
-	pitch := bitmap.GetPitch()
-	if rows <= 0 || width <= 0 || len(buffer) == 0 || pitch <= 0 || pitch < width || len(buffer) < (rows-1)*pitch+width {
+	vb, ok, err := validateRasterBitmap(bitmap, false, maxRasterBitmapDim, ErrBitmapTooLarge)
+	if err != nil {
+		return err
+	}
+	if !ok {
 		return nil
+	}
+	rows := vb.rows
+	width := vb.width
+	buffer := vb.buffer
+	pitch := vb.pitch
+	if width > 0x7fff/overlapScale || rows > maxRasterBitmapDim/overlapScale {
+		return ErrBitmapTooLarge
 	}
 
 	highWidth := width * overlapScale
@@ -1530,6 +1662,9 @@ func (w *TWorker) collectRowCells(y int, dst *[smallRowCellLimit]rowCell) (int, 
 }
 
 func (w *TWorker) accumulateDenseRow(y, width int) {
+	if width <= 0 || width > maxRasterBitmapDim {
+		return
+	}
 	need := width + 1
 	if cap(w.rowCover) < need {
 		w.rowCover = make([]int32, need)
@@ -1560,24 +1695,16 @@ func (w *TWorker) sweep(bitmap api.Bitmap) {
 		return
 	}
 
-	width := bitmap.GetWidth()
-	rows := bitmap.GetRows()
-	buffer := bitmap.GetBuffer()
-	pitch := bitmap.GetPitch()
-	packedMono := usePackedMonoBitmap(bitmap, width, pitch)
-
-	if rows == 0 || width == 0 {
+	vb, ok, err := validateRasterBitmap(bitmap, w.GraySpans != nil, maxRasterBitmapDim, ErrBitmapTooLarge)
+	if err != nil || !ok {
 		return
 	}
-	lineBytes := width
-	if packedMono {
-		lineBytes = pitch
-	}
-	if w.GraySpans == nil {
-		if len(buffer) == 0 || pitch <= 0 || pitch < lineBytes || lineBytes <= 0 || len(buffer) < (rows-1)*pitch+lineBytes {
-			return
-		}
-	}
+	width := vb.width
+	rows := vb.rows
+	buffer := vb.buffer
+	pitch := vb.pitch
+	packedMono := vb.packedMono
+	lineBytes := vb.lineBytes
 
 	startY := w.touchedMinY
 	endY := w.touchedMaxY
@@ -1751,11 +1878,15 @@ func usePackedMonoBitmap(bitmap api.Bitmap, width, pitch int) bool {
 }
 
 func (w *TWorker) sweepLCD(bitmap api.Bitmap) {
-	width := bitmap.GetWidth()
-	rows := bitmap.GetRows()
-	buffer := bitmap.GetBuffer()
-	pitch := bitmap.GetPitch()
-	if rows == 0 || width == 0 || pitch < width || len(buffer) < (rows-1)*pitch+width {
+	vb, ok, err := validateRasterBitmap(bitmap, w.GraySpans != nil, maxRasterBitmapDim, ErrBitmapTooLarge)
+	if err != nil || !ok {
+		return
+	}
+	width := vb.width
+	rows := vb.rows
+	buffer := vb.buffer
+	pitch := vb.pitch
+	if len(w.LCDLine) < width+4 {
 		return
 	}
 
@@ -1866,24 +1997,25 @@ func (w *TWorker) sweepLCD(bitmap api.Bitmap) {
 }
 
 func (w *TWorker) sweepLCDV(bitmap api.Bitmap) {
-	width := bitmap.GetWidth()
-	rows := bitmap.GetRows()
-	buffer := bitmap.GetBuffer()
-	pitch := bitmap.GetPitch()
-	if rows == 0 || width == 0 || pitch < width || len(buffer) < (rows-1)*pitch+width {
+	vb, ok, err := validateRasterBitmap(bitmap, w.GraySpans != nil, maxRasterBitmapDim, ErrBitmapTooLarge)
+	if err != nil || !ok {
 		return
 	}
 
-	surface := w.renderGraySurface(width, rows)
+	surface := w.renderGraySurface(vb.width, vb.rows)
 	w.finishSweepLCDV(bitmap, surface)
 }
 
 func (w *TWorker) finishSweepLCDV(bitmap api.Bitmap, surface []byte) {
-	width := bitmap.GetWidth()
-	rows := bitmap.GetRows()
-	buffer := bitmap.GetBuffer()
-	pitch := bitmap.GetPitch()
-	if rows == 0 || width == 0 || pitch < width || len(buffer) < (rows-1)*pitch+width {
+	vb, ok, err := validateRasterBitmap(bitmap, w.GraySpans != nil, maxRasterBitmapDim, ErrBitmapTooLarge)
+	if err != nil || !ok {
+		return
+	}
+	width := vb.width
+	rows := vb.rows
+	buffer := vb.buffer
+	pitch := vb.pitch
+	if len(surface) < width*rows {
 		return
 	}
 

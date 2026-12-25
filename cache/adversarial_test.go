@@ -370,3 +370,51 @@ func TestGlyphCloneDeepCopiesNonCoreOutlineAndBitmap(t *testing.T) {
 		t.Fatalf("cloned bitmap placement = (%d,%d) placed=%v, want (-3,7) true", left, top, placed)
 	}
 }
+
+func TestManager_GlyphCacheByteBudgetEvictionAndOversizedSkip(t *testing.T) {
+	m := NewManager(4, 4, 100)
+	// Budget: 10 KiB total, 4 KiB max single entry.
+	m.SetMaxGlyphBytes(10*1024, 4*1024)
+
+	makeGlyph := func(bufBytes int) *Glyph {
+		return &Glyph{
+			Bitmap: &core.Bitmap{
+				Rows:      1,
+				Width:     bufBytes,
+				Pitch:     bufBytes,
+				Buffer:    make([]byte, bufBytes),
+				PixelMode: api.MODE_GRAY,
+			},
+		}
+	}
+
+	// Single entry larger than maxEntryBytes (4 KiB) is skipped cleanly.
+	bigReq := GlyphRequest{SizeID: "s", GlyphIndex: 999}
+	m.AddGlyph(bigReq, makeGlyph(5*1024))
+	if _, ok := m.LookupGlyph(bigReq); ok {
+		t.Fatal("oversized glyph entry was stored despite exceeding maxEntryBytes")
+	}
+	if m.GlyphCacheBytes() != 0 {
+		t.Fatalf("GlyphCacheBytes() = %d, want 0", m.GlyphCacheBytes())
+	}
+
+	// Adding five 3 KiB entries (15 KiB total) must evict LRU entries so retained bytes <= 10 KiB.
+	for i := 0; i < 5; i++ {
+		m.AddGlyph(GlyphRequest{SizeID: "s", GlyphIndex: i}, makeGlyph(3*1024))
+	}
+	if got := m.GlyphCacheBytes(); got > 10*1024 {
+		t.Fatalf("GlyphCacheBytes() = %d, want <= %d", got, 10*1024)
+	}
+	if _, ok := m.LookupGlyph(GlyphRequest{SizeID: "s", GlyphIndex: 0}); ok {
+		t.Fatal("oldest glyph 0 should have been evicted by byte budget")
+	}
+	if _, ok := m.LookupGlyph(GlyphRequest{SizeID: "s", GlyphIndex: 4}); !ok {
+		t.Fatal("most recent glyph 4 should remain cached")
+	}
+
+	// Shrinking budget evicts existing entries immediately.
+	m.SetMaxGlyphBytes(4*1024, 4*1024)
+	if got := m.GlyphCacheBytes(); got > 4*1024 {
+		t.Fatalf("GlyphCacheBytes() after shrink = %d, want <= %d", got, 4*1024)
+	}
+}

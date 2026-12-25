@@ -158,6 +158,9 @@ func (e *defaultEngine) LoadFaceIndex(stream api.Stream, faceIndex int) (api.Fac
 	if stream == nil {
 		return nil, core.ErrInvalidStream
 	}
+	if size := stream.Size(); size < 0 || size > maxSDKFontFileBytes {
+		return nil, api.NewError(api.FT_Err_Invalid_Argument, fmt.Errorf("freetype: invalid stream size %d (limit %d)", size, maxSDKFontFileBytes))
+	}
 	if faceIndex < 0 {
 		return nil, api.NewError(api.FT_Err_Invalid_Argument, fmt.Errorf("freetype: invalid face index %d", faceIndex))
 	}
@@ -167,6 +170,11 @@ func (e *defaultEngine) LoadFaceIndex(stream api.Stream, faceIndex int) (api.Fac
 		decoded, err := helper.DecodeWOFFIfNeeded(activeStream)
 		if err != nil {
 			return nil, err
+		}
+		if decoded != nil {
+			if size := decoded.Size(); size < 0 || size > maxSDKFontFileBytes {
+				return nil, api.NewError(api.FT_Err_Invalid_Argument, fmt.Errorf("freetype: invalid decoded stream size %d (limit %d)", size, maxSDKFontFileBytes))
+			}
 		}
 		activeStream = decoded
 	}
@@ -241,7 +249,7 @@ func (e *defaultEngine) LoadFaceFromFile(path string) (api.Face, error) {
 	if !info.Mode().IsRegular() {
 		return nil, api.NewError(api.FT_Err_Cannot_Open_Resource, fmt.Errorf("freetype: font path %q is not a regular file", path))
 	}
-	if info.Size() > maxSDKFontFileBytes {
+	if info.Size() < 0 || info.Size() > maxSDKFontFileBytes {
 		return nil, api.NewError(api.FT_Err_Cannot_Open_Resource, fmt.Errorf("freetype: font file %q size %d exceeds limit %d", path, info.Size(), maxSDKFontFileBytes))
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxSDKFontFileBytes+1))

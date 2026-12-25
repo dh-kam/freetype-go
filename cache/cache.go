@@ -116,18 +116,28 @@ func valuesEqual(a, b interface{}) bool {
 	return a == b
 }
 
+const (
+	defaultMaxGlyphCacheBytes      int64 = 32 << 20 // 32 MiB
+	defaultMaxGlyphCacheEntryBytes int64 = 8 << 20  // 8 MiB
+)
+
 // Cache is a generic LRU cache.
 type Cache struct {
-	capacity int
-	list     *list.List
-	items    map[interface{}]*list.Element
-	onEvict  func(key, value interface{})
-	lock     sync.Mutex
+	capacity      int
+	maxBytes      int64
+	maxEntryBytes int64
+	currentBytes  int64
+	sizeFn        func(value interface{}) int64
+	list          *list.List
+	items         map[interface{}]*list.Element
+	onEvict       func(key, value interface{})
+	lock          sync.Mutex
 }
 
 type entry struct {
 	key   interface{}
 	value interface{}
+	bytes int64
 }
 
 func NewCache(capacity int) *Cache {
@@ -138,9 +148,109 @@ func NewCache(capacity int) *Cache {
 	}
 }
 
+func (c *Cache) setByteBudget(maxBytes, maxEntryBytes int64, sizeFn func(value interface{}) int64) {
+	if c == nil {
+		return
+	}
+	evicted, cb := c.setByteBudgetLocked(maxBytes, maxEntryBytes, sizeFn)
+	if cb != nil {
+		for _, ent := range evicted {
+			cb(ent.key, ent.value)
+		}
+	}
+}
+
+func (c *Cache) setByteBudgetLocked(maxBytes, maxEntryBytes int64, sizeFn func(value interface{}) int64) ([]entry, func(key, value interface{})) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	if maxEntryBytes < 0 {
+		maxEntryBytes = 0
+	}
+	if maxBytes > 0 && (maxEntryBytes == 0 || maxEntryBytes > maxBytes) {
+		maxEntryBytes = maxBytes
+	}
+	c.maxBytes = maxBytes
+	c.maxEntryBytes = maxEntryBytes
+	c.sizeFn = sizeFn
+
+	var evicted []entry
+	if c.list != nil && c.list.Len() > 0 {
+		var total int64
+		var next *list.Element
+		for elem := c.list.Front(); elem != nil; elem = next {
+			next = elem.Next()
+			ent := elem.Value.(*entry)
+			var b int64
+			if sizeFn != nil {
+				b = sizeFn(ent.value)
+				if b < 0 {
+					b = 0
+				}
+			}
+			ent.bytes = b
+			if (c.maxEntryBytes > 0 && b > c.maxEntryBytes) || (c.maxBytes > 0 && b > c.maxBytes) {
+				c.list.Remove(elem)
+				delete(c.items, ent.key)
+				evicted = append(evicted, *ent)
+				continue
+			}
+			total += b
+		}
+		c.currentBytes = total
+		if c.maxBytes > 0 {
+			for c.currentBytes > c.maxBytes && c.list.Len() > 0 {
+				if old := c.removeOldest(); old != nil {
+					evicted = append(evicted, *old)
+				} else {
+					break
+				}
+			}
+		}
+	} else {
+		c.currentBytes = 0
+	}
+	return evicted, c.onEvict
+}
+
+func (c *Cache) canFitBytes(n int64) bool {
+	if c == nil {
+		return false
+	}
+	if n < 0 {
+		n = 0
+	}
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if c.capacity <= 0 {
+		return false
+	}
+	if c.maxEntryBytes > 0 && n > c.maxEntryBytes {
+		return false
+	}
+	if c.maxBytes > 0 && n > c.maxBytes {
+		return false
+	}
+	return true
+}
+
+// Bytes returns the total estimated byte footprint currently retained in the cache.
+func (c *Cache) Bytes() int64 {
+	if c == nil {
+		return 0
+	}
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return c.currentBytes
+}
+
 // SetOnEvict registers a callback invoked whenever an entry is evicted due to
-// capacity, overwritten with a different value, removed via Remove, or cleared
-// via Clear. The callback is invoked without holding the cache's internal mutex.
+// capacity, byte budget, overwritten with a different value, removed via Remove,
+// or cleared via Clear. The callback is invoked without holding the cache's
+// internal mutex.
 func (c *Cache) SetOnEvict(fn func(key, value interface{})) {
 	if c == nil {
 		return
@@ -172,12 +282,14 @@ func (c *Cache) Add(key interface{}, value interface{}) {
 		return
 	}
 	evicted, cb := c.addLocked(key, value)
-	if evicted != nil && cb != nil {
-		cb(evicted.key, evicted.value)
+	if cb != nil {
+		for _, ent := range evicted {
+			cb(ent.key, ent.value)
+		}
 	}
 }
 
-func (c *Cache) addLocked(key, value interface{}) (*entry, func(key, value interface{})) {
+func (c *Cache) addLocked(key, value interface{}) ([]entry, func(key, value interface{})) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
@@ -191,28 +303,68 @@ func (c *Cache) addLocked(key, value interface{}) (*entry, func(key, value inter
 		c.items = make(map[interface{}]*list.Element)
 	}
 
+	var entryBytes int64
+	if c.sizeFn != nil {
+		entryBytes = c.sizeFn(value)
+		if entryBytes < 0 {
+			entryBytes = 0
+		}
+	}
+
+	var evicted []entry
+	if (c.maxEntryBytes > 0 && entryBytes > c.maxEntryBytes) || (c.maxBytes > 0 && entryBytes > c.maxBytes) {
+		if elem, ok := c.items[key]; ok {
+			c.list.Remove(elem)
+			old := elem.Value.(*entry)
+			delete(c.items, key)
+			c.currentBytes -= old.bytes
+			if c.currentBytes < 0 {
+				c.currentBytes = 0
+			}
+			evicted = append(evicted, *old)
+		}
+		return evicted, c.onEvict
+	}
+
 	if elem, ok := c.items[key]; ok {
 		c.list.MoveToFront(elem)
 		ent := elem.Value.(*entry)
 		oldVal := ent.value
+		oldBytes := ent.bytes
 		ent.value = value
-		if !valuesEqual(oldVal, value) {
-			return &entry{key: key, value: oldVal}, c.onEvict
+		ent.bytes = entryBytes
+		c.currentBytes += entryBytes - oldBytes
+		if c.currentBytes < 0 {
+			c.currentBytes = 0
 		}
-		return nil, nil
+		if !valuesEqual(oldVal, value) {
+			evicted = append(evicted, entry{key: key, value: oldVal, bytes: oldBytes})
+		}
+		if c.maxBytes > 0 {
+			for c.currentBytes > c.maxBytes && c.list.Len() > 1 {
+				if old := c.removeOldest(); old != nil {
+					evicted = append(evicted, *old)
+				} else {
+					break
+				}
+			}
+		}
+		return evicted, c.onEvict
 	}
 
-	var evicted *entry
-	var cb func(key, value interface{})
-	if c.list.Len() >= c.capacity {
-		evicted = c.removeOldest()
-		cb = c.onEvict
+	for c.list.Len() >= c.capacity || (c.maxBytes > 0 && c.list.Len() > 0 && c.currentBytes+entryBytes > c.maxBytes) {
+		if old := c.removeOldest(); old != nil {
+			evicted = append(evicted, *old)
+		} else {
+			break
+		}
 	}
 
-	ent := &entry{key, value}
+	ent := &entry{key: key, value: value, bytes: entryBytes}
 	elem := c.list.PushFront(ent)
 	c.items[key] = elem
-	return evicted, cb
+	c.currentBytes += entryBytes
+	return evicted, c.onEvict
 }
 
 func (c *Cache) removeOldest() *entry {
@@ -221,6 +373,10 @@ func (c *Cache) removeOldest() *entry {
 		c.list.Remove(elem)
 		ent := elem.Value.(*entry)
 		delete(c.items, ent.key)
+		c.currentBytes -= ent.bytes
+		if c.currentBytes < 0 {
+			c.currentBytes = 0
+		}
 		return ent
 	}
 	return nil
@@ -247,6 +403,10 @@ func (c *Cache) removeLocked(key interface{}) (*entry, func(key, value interface
 		c.list.Remove(elem)
 		evicted := elem.Value.(*entry)
 		delete(c.items, key)
+		c.currentBytes -= evicted.bytes
+		if c.currentBytes < 0 {
+			c.currentBytes = 0
+		}
 		return evicted, c.onEvict
 	}
 	return nil, nil
@@ -295,6 +455,7 @@ func (c *Cache) clearLocked() ([]entry, func(key, value interface{})) {
 	if c.items != nil {
 		clear(c.items)
 	}
+	c.currentBytes = 0
 	return evicted, cb
 }
 
@@ -310,6 +471,26 @@ type Manager struct {
 	activeSizesIndex map[api.Face]*list.Element
 }
 
+func estimateGlyphBytes(v interface{}) int64 {
+	g, ok := v.(*Glyph)
+	if !ok || g == nil {
+		return 0
+	}
+	var total int64 = 128
+	if g.Outline != nil {
+		total += int64(len(g.Outline.GetPoints())) * 8
+		total += int64(len(g.Outline.GetTags()))
+		total += int64(len(g.Outline.GetContours())) * 8
+	}
+	if g.Bitmap != nil {
+		total += int64(len(g.Bitmap.GetBuffer()))
+	}
+	if g.Image != nil {
+		total += int64(len(g.Image.Pixels))
+	}
+	return total
+}
+
 func NewManager(faceCap, sizeCap, glyphCap int) *Manager {
 	m := &Manager{
 		faceCache:        NewCache(faceCap),
@@ -319,6 +500,7 @@ func NewManager(faceCap, sizeCap, glyphCap int) *Manager {
 		activeSizesLRU:   list.New(),
 		activeSizesIndex: make(map[api.Face]*list.Element),
 	}
+	m.glyphCache.setByteBudget(defaultMaxGlyphCacheBytes, defaultMaxGlyphCacheEntryBytes, estimateGlyphBytes)
 	m.faceCache.SetOnEvict(func(_ interface{}, value interface{}) {
 		face, ok := value.(api.Face)
 		if !ok || face == nil || !isComparableKey(face) {
@@ -335,6 +517,35 @@ func NewManager(faceCap, sizeCap, glyphCap int) *Manager {
 		m.deleteActiveSize(sz.Face, &req)
 	})
 	return m
+}
+
+// SetMaxGlyphBytes configures the total and per-entry byte budgets for the
+// manager's glyph cache, evicting oldest entries immediately if needed.
+// Non-positive maxBytes restores the default 32 MiB budget; non-positive
+// maxEntryBytes defaults to maxBytes (capped at maxBytes).
+func (m *Manager) SetMaxGlyphBytes(maxBytes, maxEntryBytes int64) {
+	if m == nil || m.glyphCache == nil {
+		return
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxGlyphCacheBytes
+		if maxEntryBytes <= 0 {
+			maxEntryBytes = defaultMaxGlyphCacheEntryBytes
+		}
+	}
+	if maxEntryBytes <= 0 || maxEntryBytes > maxBytes {
+		maxEntryBytes = maxBytes
+	}
+	m.glyphCache.setByteBudget(maxBytes, maxEntryBytes, estimateGlyphBytes)
+}
+
+// GlyphCacheBytes returns the estimated byte footprint currently held in the
+// manager's glyph cache.
+func (m *Manager) GlyphCacheBytes() int64 {
+	if m == nil || m.glyphCache == nil {
+		return 0
+	}
+	return m.glyphCache.Bytes()
 }
 
 func (m *Manager) maxActiveSizes() int {
@@ -574,6 +785,10 @@ func (m *Manager) AddGlyph(req GlyphRequest, glyph *Glyph) {
 	if m == nil || glyph == nil {
 		return
 	}
+	if !m.glyphCache.canFitBytes(estimateGlyphBytes(glyph)) {
+		m.glyphCache.Remove(req)
+		return
+	}
 	m.glyphCache.Add(req, glyph.Clone())
 }
 
@@ -657,8 +872,12 @@ func (m *Manager) LookupGlyphOrLoad(req GlyphRequest, face api.Face) (*Glyph, er
 		return nil, err
 	}
 	glyph := glyphFromSlot(resolvedFace, req.GlyphIndex, slot)
-	m.glyphCache.Add(req, glyph)
-	return glyph.Clone(), nil
+	if m.glyphCache.canFitBytes(estimateGlyphBytes(glyph)) {
+		m.glyphCache.Add(req, glyph)
+		return glyph.Clone(), nil
+	}
+	m.glyphCache.Remove(req)
+	return glyph, nil
 }
 
 func cloneOutline(outline api.Outline) api.Outline {

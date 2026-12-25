@@ -254,6 +254,10 @@ func TestConfigValidateRejectsInvalidValues(t *testing.T) {
 			cfg:  api.NewConfig(api.WithGamma(api.GammaConfig{Enabled: true, Exponent: 0})),
 		},
 		{
+			name: "tiny positive gamma exponent below 1/64 when enabled",
+			cfg:  api.NewConfig(api.WithGamma(api.GammaConfig{Enabled: true, Exponent: 1e-6})).Normalized(),
+		},
+		{
 			name: "NaN gamma exponent",
 			cfg:  api.NewConfig(api.WithGamma(api.GammaConfig{Enabled: true, Exponent: math.NaN()})).Normalized(),
 		},

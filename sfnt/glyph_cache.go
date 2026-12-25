@@ -406,25 +406,47 @@ func (f *Face) applySystemGenerationPairLocked(rGen, dGen uint64) {
 	}
 }
 
-func (f *Face) snapshotSystemServicesLocked() (api.GlyphRenderer, api.ImageDecoder) {
+func (f *Face) snapshotSystemServicesLocked() (api.GlyphRenderer, api.Rasterizer, api.ImageDecoder) {
 	var sysRenderer api.GlyphRenderer
+	var sysRasterizer api.Rasterizer
 	var sysDecoder api.ImageDecoder
 	if f.sys != nil {
 		if snapSys, ok := f.sys.(systemStateSnapshots); ok {
 			var rGen, dGen uint64
-			sysRenderer, _, rGen = snapSys.RendererState()
+			sysRenderer, sysRasterizer, rGen = snapSys.RendererState()
 			sysDecoder, dGen = snapSys.ImageDecoderState()
 			f.applySystemGenerationPairLocked(rGen, dGen)
-		} else {
-			f.syncSystemGenerationsLocked()
+		} else if genSys, ok := f.sys.(systemStateGenerations); ok {
+			f.applySystemGenerationPairLocked(genSys.RendererGeneration(), genSys.ImageDecoderGeneration())
 			sysRenderer = api.GetGlyphRenderer(f.sys)
+			sysRasterizer = f.sys.Rasterizer()
 			sysDecoder = f.sys.GetImageDecoder()
+		} else {
+			sysRenderer = api.GetGlyphRenderer(f.sys)
+			sysRasterizer = f.sys.Rasterizer()
+			sysDecoder = f.sys.GetImageDecoder()
+			if !f.sysGensInitialized {
+				f.lastSysRenderer = sysRenderer
+				f.lastSysRasterizer = sysRasterizer
+				f.lastSysDecoder = sysDecoder
+				f.sysGensInitialized = true
+			} else {
+				if !sameCacheIdentity(sysRenderer, f.lastSysRenderer) || !sameCacheIdentity(sysRasterizer, f.lastSysRasterizer) {
+					f.sizeGen++
+					f.lastSysRenderer = sysRenderer
+					f.lastSysRasterizer = sysRasterizer
+				}
+				if !sameCacheIdentity(sysDecoder, f.lastSysDecoder) {
+					f.decoderGen++
+					f.lastSysDecoder = sysDecoder
+				}
+			}
 		}
 	}
 	if f.glyphRenderer != nil {
-		return f.glyphRenderer, sysDecoder
+		return f.glyphRenderer, sysRasterizer, sysDecoder
 	}
-	return sysRenderer, sysDecoder
+	return sysRenderer, sysRasterizer, sysDecoder
 }
 
 func (f *Face) syncSystemGenerationsLocked() {
@@ -519,7 +541,8 @@ func (f *Face) lookupCachedGlyphLocked(key glyphCacheKey, glyphIndex int, loadFl
 	if slot.hasMetrics && loadFlags&api.LoadNoScale == 0 {
 		f.rememberLoadedMetrics(glyphIndex, slot.metrics)
 	}
-	f.glyphSlot = slot
+	f.glyphSlotEntry = entry
+	f.glyphSlot = nil
 	return slot, true
 }
 
@@ -527,13 +550,41 @@ func (f *Face) finishLoadGlyphLocked(key glyphCacheKey, useCache bool, glyphInde
 	if slot.hasMetrics && loadFlags&api.LoadNoScale == 0 {
 		f.rememberLoadedMetrics(glyphIndex, slot.metrics)
 	}
-	if useCache && f.glyphCache != nil {
-		if entry, ok := newCachedGlyphEntry(slot); ok {
+	if entry, ok := newCachedGlyphEntry(slot); ok {
+		if useCache && f.glyphCache != nil {
 			f.glyphCache.put(key, entry)
 		}
+		f.glyphSlotEntry = entry
+		f.glyphSlot = nil
+	} else {
+		f.glyphSlotEntry = nil
+		f.glyphSlot = cloneGlyphSlot(slot)
 	}
-	f.glyphSlot = slot
 	return slot
+}
+
+func cloneGlyphSlot(src *GlyphSlot) *GlyphSlot {
+	if src == nil {
+		return nil
+	}
+	dst := &GlyphSlot{
+		bitmap:         src.bitmap,
+		metrics:        src.metrics,
+		hasMetrics:     src.hasMetrics,
+		slotMetrics:    src.slotMetrics,
+		hasSlotMetrics: src.hasSlotMetrics,
+	}
+	if src.outline != nil {
+		cloneOutlineInto(&dst.inlineOutline, src.outline)
+		dst.outline = &dst.inlineOutline
+	}
+	if cb, ok := src.bitmap.(*core.Bitmap); ok {
+		dst.bitmap = cloneBitmapExact(cb)
+	}
+	if src.image != nil {
+		dst.image = cloneImageExact(src.image)
+	}
+	return dst
 }
 
 func newCachedGlyphEntry(slot *GlyphSlot) (*cachedGlyphEntry, bool) {

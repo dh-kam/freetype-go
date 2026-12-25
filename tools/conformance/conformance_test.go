@@ -1806,3 +1806,154 @@ func TestConformanceHardeningInputValidationAndBounds(t *testing.T) {
 		t.Fatalf("bitmapRowDiffSummaries huge geometry = rows=%v diffRows=%d omitted=%d", rows, diffRows, omitted)
 	}
 }
+
+func TestConformanceM6HardeningPathsBoundsAndCollisions(t *testing.T) {
+	// Face index upper bound.
+	if _, err := parseDumpOptions("dump", []string{"-font", "a.ttf", "-face", "40000"}, os.Stderr); err == nil {
+		t.Fatal("parseDumpOptions accepted face index > 0x7fff")
+	}
+
+	// PPEM value upper bound and list count + deduplication.
+	if _, err := parsePPEMList("65536"); err == nil {
+		t.Fatal("parsePPEMList accepted ppem > 65535")
+	}
+	if _, err := parsePPEMList("16x70000"); err == nil {
+		t.Fatal("parsePPEMList accepted ppem Y > 65535")
+	}
+	dedupPPEM, err := parsePPEMList("12,12,16x16,16")
+	if err != nil || len(dedupPPEM) != 2 {
+		t.Fatalf("parsePPEMList dedup = %v, %v; want 2 unique entries", dedupPPEM, err)
+	}
+	var manyPPEMs []string
+	for i := 1; i <= maxPPEMListEntries+1; i++ {
+		manyPPEMs = append(manyPPEMs, fmt.Sprint(i))
+	}
+	if _, err := parsePPEMList(strings.Join(manyPPEMs, ",")); err == nil {
+		t.Fatal("parsePPEMList accepted > maxPPEMListEntries")
+	}
+
+	// Glyph value upper bound (> MaxUint32) rejected.
+	if _, err := parseGlyphList("4294967296"); err == nil {
+		t.Fatal("parseGlyphList accepted glyph > math.MaxUint32")
+	}
+
+	// Load flags and render modes deduplication.
+	dedupFlags, err := parseLoadFlagSets("no-hinting,no-hinting,default")
+	if err != nil || len(dedupFlags) != 2 {
+		t.Fatalf("parseLoadFlagSets dedup = %v, %v; want 2 unique sets", dedupFlags, err)
+	}
+	dedupModes, err := parseRenderModeList("none,off,normal,normal")
+	if err != nil || len(dedupModes) != 2 {
+		t.Fatalf("parseRenderModeList dedup = %v, %v; want 2 unique modes", dedupModes, err)
+	}
+
+	// Cartesian matrix cap enforced.
+	if err := checkDumpMatrixWorkCap(32, 16, 64, 100); err == nil {
+		t.Fatal("checkDumpMatrixWorkCap accepted matrix > 1_000_000")
+	}
+	if err := checkDumpMatrixWorkCap(4, 2, 10, 100); err != nil {
+		t.Fatalf("checkDumpMatrixWorkCap rejected valid matrix: %v", err)
+	}
+
+	// validateRequestOutputPath rejects dot-prefixed segments, non-.json extensions, and symlink escapes.
+	workDir := t.TempDir()
+	outsideDir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatalf("Chdir: %v", err)
+	}
+
+	if err := os.Symlink(outsideDir, filepath.Join(workDir, "escape-dir")); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "target.json"), filepath.Join(workDir, "link.json")); err != nil {
+		t.Fatalf("symlink file: %v", err)
+	}
+
+	for _, bad := range []string{
+		".git/hooks/post.json",
+		".hidden.json",
+		"sub/.hidden/out.json",
+		"out.txt",
+		"escape-dir/out.json",
+		"escape-dir/nested/out.json",
+		"link.json",
+	} {
+		if _, err := validateRequestOutputPath(bad); err == nil {
+			t.Fatalf("validateRequestOutputPath(%q) succeeded, want error", bad)
+		}
+	}
+	if got, err := validateRequestOutputPath("sub/valid.json"); err != nil || got != filepath.Join("sub", "valid.json") {
+		t.Fatalf("validateRequestOutputPath(sub/valid.json) = %q, %v", got, err)
+	}
+
+	// writeDump refuses symlink targets and writes regular targets atomically.
+	dump := minimalDumpWithPoint(Point{X: 10, Y: 20})
+	if err := writeDump(dump, filepath.Join(workDir, "link.json"), ioDiscard{}); err == nil {
+		t.Fatal("writeDump wrote through symlink target")
+	}
+	atomicOut := filepath.Join(workDir, "atomic.json")
+	if err := writeDump(dump, atomicOut, ioDiscard{}); err != nil {
+		t.Fatalf("writeDump atomic failed: %v", err)
+	}
+	if _, err := readDump(atomicOut); err != nil {
+		t.Fatalf("readDump after atomic write failed: %v", err)
+	}
+
+	// batchOutputPath rejects symlink dir/target and resolveBatchOutputPaths rejects filename collisions.
+	batchOutDir := filepath.Join(workDir, "batch-out")
+	if err := os.Mkdir(batchOutDir, 0o755); err != nil {
+		t.Fatalf("mkdir batch-out: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "collide.go.json"), filepath.Join(batchOutDir, "sym.go.json")); err != nil {
+		t.Fatalf("symlink batch target: %v", err)
+	}
+	if _, err := batchOutputPath(batchOutDir, "sym.json", ".go.json"); err == nil {
+		t.Fatal("batchOutputPath accepted symlink target")
+	}
+	if _, err := batchOutputPath(filepath.Join(workDir, "escape-dir"), "req.json", ".go.json"); err == nil {
+		t.Fatal("batchOutputPath accepted symlink output directory")
+	}
+	if _, err := resolveBatchOutputPaths(batchOutDir, []string{"dirA/same.json", "dirB/same.json"}, ".go.json"); err == nil {
+		t.Fatal("resolveBatchOutputPaths accepted colliding request basenames")
+	}
+
+	// corpus-compare with -reference-engine go and -out-dir writes distinct .ref.go.json and .go.json files.
+	ttfPath := writeConformanceFixtureFont(t, workDir)
+	corpusOutDir := filepath.Join(workDir, "corpus-out")
+	var stdout, stderr bytes.Buffer
+	err = run([]string{
+		"corpus-compare",
+		"-reference-engine", "go",
+		"-font", ttfPath,
+		"-out-dir", corpusOutDir,
+		"-ppem", "12",
+		"-glyphs", "0",
+		"-chars", "",
+		"-load-flags", "no-hinting",
+		"-render-mode", "none",
+	}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("corpus-compare failed: %v", err)
+	}
+	for _, fname := range []string{"01-fixture.ref.go.json", "01-fixture.go.json"} {
+		if _, err := os.Stat(filepath.Join(corpusOutDir, fname)); err != nil {
+			t.Fatalf("expected distinct corpus output %s: %v", fname, err)
+		}
+	}
+
+	// buildSourceInfo and openFileStream reject non-regular files.
+	if _, err := buildSourceInfo(workDir); err == nil {
+		t.Fatal("buildSourceInfo accepted directory")
+	}
+	if _, _, err := openFileStream(workDir); err == nil {
+		t.Fatal("openFileStream accepted directory")
+	}
+	if _, err := readDump(workDir); err == nil {
+		t.Fatal("readDump accepted directory")
+	}
+}

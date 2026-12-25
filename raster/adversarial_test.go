@@ -374,3 +374,284 @@ func TestRendererAndSkia_NegativeContoursHugeBitmapAndNonFiniteCoords(t *testing
 	blitter := skAAABlitter{buf: bmp.GetBuffer(), w: 16, h: 16, pitch: 16}
 	skAAAWalkConvexEdges(&head, &blitter, 0, 32767, 0, skIntToFixed(16), false)
 }
+
+func TestRaster_BackwardsContourAmplificationBlocked(t *testing.T) {
+	// Alternating [0, N-1, 0, N-1, ...] previously reset start=end+1 on end<start,
+	// re-processing the full contour thousands of times.
+	const n = 2000
+	pts := make([]api.Vector, n)
+	fpts := make([][2]float32, n)
+	tags := make([]byte, n)
+	for i := 0; i < n; i++ {
+		x := int32((i % 32) << 6)
+		y := int32((i / 64) << 6)
+		pts[i] = api.Vector{X: x, Y: y}
+		fpts[i] = [2]float32{float32(x) / 64.0, float32(y) / 64.0}
+		tags[i] = 0 // off-curve to also exercise midpoint expansion
+	}
+	contours := make([]int, 0, 4000)
+	for i := 0; i < 2000; i++ {
+		contours = append(contours, 0, n-1)
+	}
+
+	outline := &core.Outline{Points: pts, Tags: tags, Contours: contours}
+	expanded := cloneOutlineWithF26Dot6MidpointsAndShift(outline, n, 16, 0)
+	if expanded == nil {
+		t.Fatal("expected expanded outline")
+	}
+	if len(expanded.Contours) > 2 {
+		t.Fatalf("backwards contours were re-processed: got %d contours, want <= 2", len(expanded.Contours))
+	}
+
+	_ = EmboldenOutlineXY(outline, n, 32, 32)
+	_ = emboldenFloatPoints(fpts, contours, n, 0.5, 0.5)
+
+	if got := skPathPointCount(fpts, tags, contours); got > n*4 {
+		t.Fatalf("skPathPointCount amplified to %d for %d points", got, n)
+	}
+	edges, err := buildSkAnalyticEdges(fpts, tags, contours, true)
+	if err != nil {
+		t.Fatalf("buildSkAnalyticEdges failed: %v", err)
+	}
+	if len(edges) > n*4 {
+		t.Fatalf("buildSkAnalyticEdges amplified to %d edges for %d points", len(edges), n)
+	}
+}
+
+func TestRaster_UnboundedBitmapDimensionsAndOverflowGuards(t *testing.T) {
+	outline := &core.Outline{
+		Points:   []api.Vector{{X: 0, Y: 0}, {X: 64, Y: 0}, {X: 64, Y: 64}, {X: 0, Y: 64}},
+		Tags:     []byte{1, 1, 1, 1},
+		Contours: []int{3},
+		Flags:    core.OutlineOverlap,
+	}
+
+	sr := NewSmoothRasterizer()
+	sk := NewSkiaSuperScanRasterizer()
+
+	// Oversized dimensions / signed overflow in (rows-1)*pitch+width must be rejected cleanly before allocation.
+	oversized := []*mockBitmap{
+		{rows: maxRasterBitmapDim + 1, width: 16, pitch: 16, mode: api.MODE_GRAY, buffer: make([]byte, 256)},
+		{rows: 16, width: maxRasterBitmapDim + 1, pitch: maxRasterBitmapDim + 1, mode: api.MODE_GRAY, buffer: make([]byte, 256)},
+		{rows: 20000, width: 20000, pitch: 20000, mode: api.MODE_GRAY, buffer: make([]byte, 256)},
+		{rows: 20000, width: 20000, pitch: 20000, mode: api.MODE_LCD, buffer: make([]byte, 256)},
+		{rows: 20000, width: 20000, pitch: 20000, mode: api.MODE_LCD_V, buffer: make([]byte, 256)},
+		{rows: maxRasterBitmapDim + 1, width: 16, pitch: 2, mode: api.MODE_MONO, buffer: make([]byte, 256)},
+		{rows: math.MaxInt / 2, width: 16, pitch: 4, mode: api.MODE_GRAY, buffer: make([]byte, 256)},
+	}
+	for i, bmp := range oversized {
+		if err := sr.Render(outline, bmp); !errors.Is(err, ErrBitmapTooLarge) {
+			t.Fatalf("case %d: SmoothRasterizer.Render err = %v, want ErrBitmapTooLarge", i, err)
+		}
+		if bmp.mode == api.MODE_GRAY {
+			if err := sk.Render(outline, bmp); !errors.Is(err, ErrSkiaBitmapTooLarge) {
+				t.Fatalf("case %d: SkiaSuperScanRasterizer.Render err = %v, want ErrSkiaBitmapTooLarge", i, err)
+			}
+		}
+	}
+
+	// GraySpans != nil with huge dimensions must also be rejected before allocating ycells/spanBuf.
+	srSpans := NewSmoothRasterizer()
+	srSpans.SetGraySpans(func(y int, spans []Span) {})
+	for _, mode := range []uint8{api.MODE_GRAY, api.MODE_MONO, api.MODE_LCD, api.MODE_LCD_V} {
+		huge := &mockBitmap{rows: maxRasterBitmapDim + 1, width: 16, mode: mode}
+		if err := srSpans.Render(outline, huge); !errors.Is(err, ErrBitmapTooLarge) {
+			t.Fatalf("GraySpans mode=%d huge rows err = %v, want ErrBitmapTooLarge", mode, err)
+		}
+		hugeArea := &mockBitmap{rows: 16384, width: 16384, mode: mode}
+		if err := srSpans.Render(outline, hugeArea); !errors.Is(err, ErrBitmapTooLarge) {
+			t.Fatalf("GraySpans mode=%d huge area err = %v, want ErrBitmapTooLarge", mode, err)
+		}
+	}
+
+	// Valid bitmap with insufficient buffer length must return nil without panic.
+	shortBuf := &mockBitmap{rows: 64, width: 64, pitch: 64, mode: api.MODE_GRAY, buffer: make([]byte, 10)}
+	if err := sr.Render(outline, shortBuf); err != nil {
+		t.Fatalf("short buffer Render err = %v, want nil", err)
+	}
+	if err := sk.Render(outline, shortBuf); err != nil {
+		t.Fatalf("short buffer Skia Render err = %v, want nil", err)
+	}
+
+	// Concurrent SetGraySpans + Render must be race-free (each goroutine renders into its own bitmap).
+	srRace := NewSmoothRasterizer()
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			smallBmp := core.NewBitmap(16, 16)
+			for i := 0; i < 30; i++ {
+				if (id+i)%2 == 0 {
+					srRace.SetGraySpans(func(y int, spans []Span) {})
+				} else {
+					srRace.SetGraySpans(nil)
+				}
+				_ = srRace.Render(outline, smallBmp)
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestEmbolden_LinearTimeWithRepeatedPoints(t *testing.T) {
+	const n = 20000
+	pts := make([]api.Vector, n)
+	fpts := make([][2]float32, n)
+	tags := make([]byte, n)
+	for i := 0; i < n; i++ {
+		pts[i] = api.Vector{X: 100 << 6, Y: 100 << 6}
+		fpts[i] = [2]float32{100, 100}
+		tags[i] = 1
+	}
+	pts[0] = api.Vector{X: 0, Y: 0}
+	pts[1] = api.Vector{X: 0, Y: 200 << 6}
+	pts[2] = api.Vector{X: 200 << 6, Y: 200 << 6}
+	fpts[0] = [2]float32{0, 0}
+	fpts[1] = [2]float32{0, 200}
+	fpts[2] = [2]float32{200, 200}
+
+	outline := &core.Outline{Points: pts, Tags: tags, Contours: []int{n - 1}}
+	out := EmboldenOutlineXY(outline, n, 64, 64)
+	if out == nil || len(out.Points) != n {
+		t.Fatalf("unexpected embolden output len=%d", len(out.Points))
+	}
+	fout := emboldenFloatPoints(fpts, []int{n - 1}, n, 1.0, 1.0)
+	if len(fout) != n {
+		t.Fatalf("unexpected emboldenFloatPoints len=%d", len(fout))
+	}
+}
+
+func TestSkia_EdgeBudgetWalkCapAndInt32OverflowGuards(t *testing.T) {
+	// 1. Edge budget returns ErrSkiaEdgeOverflow.
+	const numPts = maxSkiaEdges + 1000
+	pts := make([][2]float32, numPts)
+	tags := make([]byte, numPts)
+	for i := 0; i < numPts; i++ {
+		pts[i] = [2]float32{float32(i % 16), float32((i % 2) * 10)}
+		tags[i] = 1
+	}
+	bmp := core.NewBitmap(16, 16)
+	sk := NewSkiaSuperScanRasterizer()
+	if err := sk.RenderFloat(pts, tags, []int{numPts - 1}, bmp); !errors.Is(err, ErrSkiaEdgeOverflow) {
+		t.Fatalf("expected ErrSkiaEdgeOverflow, got %v", err)
+	}
+
+	// 2. Crossing-edge bomb hits ErrSkiaWorkLimit cleanly instead of hanging in O(E^2).
+	const pairs = 2500
+	crossPts := make([][2]float32, 0, pairs*4)
+	crossTags := make([]byte, 0, pairs*4)
+	crossContours := make([]int, 0, pairs)
+	for i := 0; i < pairs; i++ {
+		x0 := float32(i%64) * 0.5
+		x1 := 64.0 - x0
+		base := len(crossPts)
+		crossPts = append(crossPts,
+			[2]float32{x0, 0},
+			[2]float32{x1, 64},
+			[2]float32{x1 + 0.5, 64},
+			[2]float32{x0 + 0.5, 0},
+		)
+		crossTags = append(crossTags, 1, 1, 1, 1)
+		crossContours = append(crossContours, base+3)
+	}
+	crossBmp := core.NewBitmap(64, 64)
+	if err := sk.RenderFloat(crossPts, crossTags, crossContours, crossBmp); err != nil && !errors.Is(err, ErrSkiaWorkLimit) {
+		t.Fatalf("unexpected error on crossing-edge bomb: %v", err)
+	}
+
+	// 3. skApproxIntersection must not wrap int32 on large positive/negative fixed coordinates.
+	gotPos := skApproxIntersection(skMaxS32-10, skMaxS32, skMaxS32-8, skMaxS32-2)
+	if gotPos <= 0 {
+		t.Fatalf("skApproxIntersection wrapped negative: got %d", gotPos)
+	}
+	gotNeg := skApproxIntersection(skMinS32, skMinS32+10, skMinS32+2, skMinS32+8)
+	if gotNeg >= 0 {
+		t.Fatalf("skApproxIntersection wrapped positive: got %d", gotNeg)
+	}
+
+	// 4. Quadratic & cubic edge builders with extreme valid coordinates near skMaxEdgeCoord must not wrap.
+	var qe skAnalyticEdge
+	qe.setQuadratic([3]skPoint{{-skMaxEdgeCoord, 0}, {skMaxEdgeCoord, 4000}, {-skMaxEdgeCoord, 8000}})
+	var ce skAnalyticEdge
+	ce.setCubic([4]skPoint{{-skMaxEdgeCoord, 0}, {skMaxEdgeCoord, 2000}, {-skMaxEdgeCoord, 6000}, {skMaxEdgeCoord, 8000}})
+}
+
+func TestCanvas2DRenderer_FloatOutlineValidationAndQuantizeExtremeInt32(t *testing.T) {
+	c2d := NewCanvas2DRenderer()
+	c2d.SetSubpixelPositioning(true)
+
+	// 1. Non-finite / huge float32 coordinates in FloatOutlineProvider return (nil, nil) safely.
+	for _, badPts := range [][][2]float32{
+		{{float32(math.NaN()), 0}, {10, 0}, {10, 10}},
+		{{float32(math.Inf(1)), 0}, {10, 0}, {10, 10}},
+		{{float32(math.Inf(-1)), 0}, {10, 0}, {10, 10}},
+		{{-1e20, 0}, {1e20, 0}, {0, 1e20}},
+		{{0, 0}, {100000, 0}, {100000, 100000}},
+	} {
+		fo := &testFloatOutline{
+			Outline: &core.Outline{
+				Points:   []api.Vector{{X: 0, Y: 0}, {X: 64, Y: 0}, {X: 64, Y: 64}},
+				Tags:     []byte{1, 1, 1},
+				Contours: []int{2},
+			},
+			floatPts: badPts,
+		}
+		bmp, err := c2d.RenderOutline(fo, api.RenderRequest{
+			PointCount: 3,
+			Mode:       api.RenderModeNormal,
+			LoadFlags:  api.LoadRender,
+		})
+		if err != nil || bmp != nil {
+			t.Fatalf("expected (nil, nil) for bad float outline %v, got (%v, %v)", badPts, bmp, err)
+		}
+	}
+
+	// 2. Trailing phantom NaN points beyond PointCount must not poison or leak into RenderFloat.
+	withPhantom := &testFloatOutline{
+		Outline: &core.Outline{
+			Points:   []api.Vector{{X: 0, Y: 0}, {X: 128, Y: 0}, {X: 128, Y: 128}, {X: 0, Y: 128}, {X: 0, Y: 0}},
+			Tags:     []byte{1, 1, 1, 1, 0},
+			Contours: []int{3},
+		},
+		floatPts: [][2]float32{{0, 0}, {2, 0}, {2, 2}, {0, 2}, {float32(math.NaN()), float32(math.Inf(1))}},
+	}
+	bmp, err := c2d.RenderOutline(withPhantom, api.RenderRequest{
+		PointCount: 4,
+		Mode:       api.RenderModeNormal,
+		LoadFlags:  api.LoadRender,
+	})
+	if err != nil || bmp == nil || bmp.GetWidth() != 2 || bmp.GetRows() != 2 {
+		t.Fatalf("expected clean 2x2 bitmap ignoring trailing NaN phantom point, got bmp=%v err=%v", bmp, err)
+	}
+
+	// 3. QuantizeSubpixelOffset at math.MinInt32 and math.MaxInt32 must not overflow.
+	ft := NewFreeTypeRenderer()
+	for _, pos := range []int32{math.MinInt32, math.MinInt32 + 1, math.MaxInt32 - 1, math.MaxInt32} {
+		fw, fs := ft.QuantizeSubpixelOffset(pos)
+		if fs != 0 || (pos < 0 && fw >= 0) || (pos > 0 && fw <= 0) {
+			t.Fatalf("FreeType.QuantizeSubpixelOffset(%d) overflowed: (%d, %d)", pos, fw, fs)
+		}
+		for _, phases := range []int{1, 4, 8} {
+			c2d.SetSubpixelPhases(phases)
+			cw, cs := c2d.QuantizeSubpixelOffset(pos)
+			if cs < 0 || cs >= 64 || (pos < 0 && cw >= 0) || (pos > 0 && cw <= 0) {
+				t.Fatalf("Canvas2D(phases=%d).QuantizeSubpixelOffset(%d) overflowed: (%d, %d)", phases, pos, cw, cs)
+			}
+		}
+	}
+
+	// 4. QuantizeSkiaGammaExponent edge cases (NaN, Inf, tiny positive, negative).
+	for _, g := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -2.0, 0.0} {
+		if q := QuantizeSkiaGammaExponent(g); q != 1.0 {
+			t.Fatalf("QuantizeSkiaGammaExponent(%v) = %v, want 1.0", g, q)
+		}
+	}
+	if q := QuantizeSkiaGammaExponent(1e-9); q != 1.0/64.0 {
+		t.Fatalf("QuantizeSkiaGammaExponent(1e-9) = %v, want %v", q, 1.0/64.0)
+	}
+	lut := BuildSkiaMaskGammaLUT(0, 1e-9, math.NaN())
+	if lut[0] != 0 || lut[255] != 255 {
+		t.Fatalf("BuildSkiaMaskGammaLUT with tiny gamma/NaN contrast broke endpoints: [0]=%d [255]=%d", lut[0], lut[255])
+	}
+}

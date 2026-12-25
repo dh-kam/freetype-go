@@ -50,8 +50,9 @@ const (
 	woff2TransformHmtx     = 1
 	woff2TransformNull     = 3
 
-	maxWOFFTables           = 1024
-	maxWOFF2CollectionFonts = 1024
+	maxWOFFTables               = 1024
+	maxWOFF2CollectionFonts     = 1024
+	maxWOFF2CollectionWorkBytes = maxDecodedFontSize * 2 // 128 MiB
 )
 
 type woff2TableEntry struct {
@@ -136,7 +137,8 @@ func read255UInt16(r io.Reader) (uint16, error) {
 	}
 }
 
-func readWOFF2CollectionDirectory(r io.Reader, numTables int) (*woff2Collection, error) {
+func readWOFF2CollectionDirectory(r io.Reader, tables []woff2TableEntry) (*woff2Collection, error) {
+	numTables := len(tables)
 	var versionBuf [4]byte
 	if _, err := io.ReadFull(r, versionBuf[:]); err != nil {
 		return nil, err
@@ -189,6 +191,7 @@ func readWOFF2CollectionDirectory(r io.Reader, numTables int) (*woff2Collection,
 			indices: make([]uint16, 0, initIdxCap),
 		}
 		seen := make(map[uint16]struct{}, initIdxCap)
+		seenTags := make(map[uint32]struct{}, initIdxCap)
 		for j := 0; j < int(fontNumTables); j++ {
 			index, err := read255UInt16(r)
 			if err != nil {
@@ -201,6 +204,11 @@ func readWOFF2CollectionDirectory(r io.Reader, numTables int) (*woff2Collection,
 				return nil, errors.New("WOFF2 collection font has duplicate table index")
 			}
 			seen[index] = struct{}{}
+			tag := tables[index].tag
+			if _, ok := seenTags[tag]; ok {
+				return nil, fmt.Errorf("WOFF2 collection font has duplicate %s table", tagString(tag))
+			}
+			seenTags[tag] = struct{}{}
 			font.indices = append(font.indices, index)
 		}
 		collection.fonts = append(collection.fonts, font)
@@ -363,7 +371,7 @@ func DecodeWOFF(in api.Stream) (api.Stream, error) {
 			var readBytes int64
 			out, readBytes, err = appendExactLimited(out, r, int64(t.origLength))
 			_ = r.Close()
-			if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+			if err != nil {
 				return nil, err
 			}
 			if uint32(readBytes) != t.origLength {
@@ -755,7 +763,7 @@ func DecodeWOFF2(in api.Stream) (api.Stream, error) {
 	var collection *woff2Collection
 	if flavor == tagTTCF {
 		var err error
-		collection, err = readWOFF2CollectionDirectory(r, len(tables))
+		collection, err = readWOFF2CollectionDirectory(r, tables)
 		if err != nil {
 			return nil, err
 		}
@@ -866,6 +874,7 @@ func DecodeWOFF2(in api.Stream) (api.Stream, error) {
 	}
 
 	validatedOutlines := make(map[woff2OutlineTupleKey]struct{})
+	var collectionWorkBytes uint64
 	for i, t := range tables {
 		if t.tag != tagHmtx || t.flags>>6 != woff2TransformHmtx {
 			continue
@@ -873,14 +882,14 @@ func DecodeWOFF2(in api.Stream) (api.Stream, error) {
 		if err := addWOFF2DecodedBytes(&cumulativeDecoded, uint64(t.origLength)); err != nil {
 			return nil, err
 		}
-		hmtxData, err := reconstructWOFF2HmtxForTableWithCache(i, tableData[i], t.origLength, tables, reconstructed, collection, validatedOutlines)
+		hmtxData, err := reconstructWOFF2HmtxForTableWithCache(i, tableData[i], t.origLength, tables, reconstructed, collection, validatedOutlines, &collectionWorkBytes)
 		if err != nil {
 			return nil, err
 		}
 		reconstructed[i] = hmtxData
 	}
 
-	if err := validateWOFF2ReconstructedOutlinesWithCache(tables, reconstructed, collection, validatedOutlines); err != nil {
+	if err := validateWOFF2ReconstructedOutlinesWithCache(tables, reconstructed, collection, validatedOutlines, &collectionWorkBytes); err != nil {
 		return nil, err
 	}
 
@@ -1022,25 +1031,37 @@ func isWOFF2TransformedLoca(t woff2TableEntry) bool {
 }
 
 type woff2OutlineTupleKey struct {
-	headIdx int
-	maxpIdx int
-	glyfIdx int
-	locaIdx int
+	glyfIdx     int
+	locaIdx     int
+	indexFormat int16
+	numGlyphs   int
 }
 
 type woff2HmtxTupleKey struct {
-	headIdx int
-	hheaIdx int
-	maxpIdx int
-	glyfIdx int
-	locaIdx int
+	glyfIdx     int
+	locaIdx     int
+	indexFormat int16
+	numGlyphs   int
+	numHMetrics int
+}
+
+func addWOFF2CollectionWorkBytes(used *uint64, n uint64) error {
+	if used == nil {
+		return nil
+	}
+	if n > uint64(maxWOFF2CollectionWorkBytes) || *used > uint64(maxWOFF2CollectionWorkBytes)-n {
+		return errors.New("WOFF2 collection processing budget exceeded")
+	}
+	*used += n
+	return nil
 }
 
 func validateWOFF2ReconstructedOutlines(tables []woff2TableEntry, reconstructed [][]byte, collection *woff2Collection) error {
-	return validateWOFF2ReconstructedOutlinesWithCache(tables, reconstructed, collection, make(map[woff2OutlineTupleKey]struct{}))
+	var workBytes uint64
+	return validateWOFF2ReconstructedOutlinesWithCache(tables, reconstructed, collection, make(map[woff2OutlineTupleKey]struct{}), &workBytes)
 }
 
-func validateWOFF2ReconstructedOutlinesWithCache(tables []woff2TableEntry, reconstructed [][]byte, collection *woff2Collection, validated map[woff2OutlineTupleKey]struct{}) error {
+func validateWOFF2ReconstructedOutlinesWithCache(tables []woff2TableEntry, reconstructed [][]byte, collection *woff2Collection, validated map[woff2OutlineTupleKey]struct{}, workBytes *uint64) error {
 	if collection == nil {
 		return validateWOFF2FontOutlines(tables, reconstructed)
 	}
@@ -1048,18 +1069,22 @@ func validateWOFF2ReconstructedOutlinesWithCache(tables []woff2TableEntry, recon
 		validated = make(map[woff2OutlineTupleKey]struct{})
 	}
 	for _, font := range collection.fonts {
-		key, err := collectionFontOutlineTupleKey(font, tables, reconstructed, -1)
+		key, hasKey, err := collectionFontOutlineTupleKey(font, tables, reconstructed, -1)
 		if err != nil {
 			return err
+		}
+		if !hasKey {
+			continue
 		}
 		if _, ok := validated[key]; ok {
 			continue
 		}
-		fontTables, fontReconstructed, err := collectionFontTableSlices(font, tables, reconstructed, -1)
-		if err != nil {
+		glyf := reconstructed[key.glyfIdx]
+		loca := reconstructed[key.locaIdx]
+		if err := addWOFF2CollectionWorkBytes(workBytes, uint64(len(glyf))+uint64(len(loca))); err != nil {
 			return err
 		}
-		if err := validateWOFF2FontOutlines(fontTables, fontReconstructed); err != nil {
+		if err := validateWOFF2OutlineData(glyf, loca, key.indexFormat, key.numGlyphs); err != nil {
 			return err
 		}
 		validated[key] = struct{}{}
@@ -1067,70 +1092,127 @@ func validateWOFF2ReconstructedOutlinesWithCache(tables []woff2TableEntry, recon
 	return nil
 }
 
-func collectionFontOutlineTupleKey(font woff2CollectionFont, tables []woff2TableEntry, reconstructed [][]byte, missingOKIndex int) (woff2OutlineTupleKey, error) {
-	key := woff2OutlineTupleKey{headIdx: -1, maxpIdx: -1, glyfIdx: -1, locaIdx: -1}
+func collectionFontOutlineTupleKey(font woff2CollectionFont, tables []woff2TableEntry, reconstructed [][]byte, missingOKIndex int) (woff2OutlineTupleKey, bool, error) {
+	headIdx, maxpIdx, glyfIdx, locaIdx := -1, -1, -1, -1
 	for _, index := range font.indices {
 		if int(index) >= len(tables) || int(index) >= len(reconstructed) {
-			return key, errors.New("WOFF2 collection references missing table")
+			return woff2OutlineTupleKey{}, false, errors.New("WOFF2 collection references missing table")
 		}
 		if reconstructed[index] == nil && int(index) != missingOKIndex {
-			return key, errors.New("WOFF2 collection references missing table")
+			return woff2OutlineTupleKey{}, false, errors.New("WOFF2 collection references missing table")
 		}
 		switch tables[index].tag {
 		case tagHead:
-			if key.headIdx < 0 {
-				key.headIdx = int(index)
+			if headIdx < 0 {
+				headIdx = int(index)
 			}
 		case tagMaxp:
-			if key.maxpIdx < 0 {
-				key.maxpIdx = int(index)
+			if maxpIdx < 0 {
+				maxpIdx = int(index)
 			}
 		case tagGlyf:
-			if key.glyfIdx < 0 {
-				key.glyfIdx = int(index)
+			if glyfIdx < 0 {
+				glyfIdx = int(index)
 			}
 		case tagLoca:
-			if key.locaIdx < 0 {
-				key.locaIdx = int(index)
+			if locaIdx < 0 {
+				locaIdx = int(index)
 			}
 		}
 	}
-	return key, nil
+	if glyfIdx < 0 && locaIdx < 0 {
+		return woff2OutlineTupleKey{}, false, nil
+	}
+	if glyfIdx < 0 || locaIdx < 0 || reconstructed[glyfIdx] == nil || reconstructed[locaIdx] == nil {
+		return woff2OutlineTupleKey{}, false, errors.New("WOFF2 font has incomplete glyf/loca tables")
+	}
+	if headIdx < 0 || maxpIdx < 0 || reconstructed[headIdx] == nil || reconstructed[maxpIdx] == nil {
+		return woff2OutlineTupleKey{}, false, nil
+	}
+	head := reconstructed[headIdx]
+	maxp := reconstructed[maxpIdx]
+	if len(head) < 54 || len(maxp) < 6 {
+		return woff2OutlineTupleKey{}, false, errors.New("WOFF2 glyf/loca metadata is incomplete")
+	}
+	indexFormat := int16(binary.BigEndian.Uint16(head[50:52]))
+	if indexFormat != 0 && indexFormat != 1 {
+		return woff2OutlineTupleKey{}, false, errors.New("invalid WOFF2 glyf/loca index format")
+	}
+	numGlyphs := int(binary.BigEndian.Uint16(maxp[4:6]))
+	return woff2OutlineTupleKey{
+		glyfIdx:     glyfIdx,
+		locaIdx:     locaIdx,
+		indexFormat: indexFormat,
+		numGlyphs:   numGlyphs,
+	}, true, nil
 }
 
 func collectionFontHmtxTupleKey(font woff2CollectionFont, tables []woff2TableEntry, reconstructed [][]byte, missingOKIndex int) (woff2HmtxTupleKey, error) {
-	key := woff2HmtxTupleKey{headIdx: -1, hheaIdx: -1, maxpIdx: -1, glyfIdx: -1, locaIdx: -1}
+	headIdx, hheaIdx, maxpIdx, glyfIdx, locaIdx := -1, -1, -1, -1, -1
 	for _, index := range font.indices {
 		if int(index) >= len(tables) || int(index) >= len(reconstructed) {
-			return key, errors.New("WOFF2 collection references missing table")
+			return woff2HmtxTupleKey{}, errors.New("WOFF2 collection references missing table")
 		}
 		if reconstructed[index] == nil && int(index) != missingOKIndex {
-			return key, errors.New("WOFF2 collection references missing table")
+			return woff2HmtxTupleKey{}, errors.New("WOFF2 collection references missing table")
 		}
 		switch tables[index].tag {
 		case tagHead:
-			if key.headIdx < 0 {
-				key.headIdx = int(index)
+			if headIdx < 0 {
+				headIdx = int(index)
 			}
 		case tagHhea:
-			if key.hheaIdx < 0 {
-				key.hheaIdx = int(index)
+			if hheaIdx < 0 {
+				hheaIdx = int(index)
 			}
 		case tagMaxp:
-			if key.maxpIdx < 0 {
-				key.maxpIdx = int(index)
+			if maxpIdx < 0 {
+				maxpIdx = int(index)
 			}
 		case tagGlyf:
-			if key.glyfIdx < 0 {
-				key.glyfIdx = int(index)
+			if glyfIdx < 0 {
+				glyfIdx = int(index)
 			}
 		case tagLoca:
-			if key.locaIdx < 0 {
-				key.locaIdx = int(index)
+			if locaIdx < 0 {
+				locaIdx = int(index)
 			}
 		}
 	}
-	return key, nil
+	if headIdx < 0 || reconstructed[headIdx] == nil {
+		return woff2HmtxTupleKey{}, fmt.Errorf("WOFF2 hmtx transform requires %s table", tagString(tagHead))
+	}
+	if hheaIdx < 0 || reconstructed[hheaIdx] == nil {
+		return woff2HmtxTupleKey{}, fmt.Errorf("WOFF2 hmtx transform requires %s table", tagString(tagHhea))
+	}
+	if maxpIdx < 0 || reconstructed[maxpIdx] == nil {
+		return woff2HmtxTupleKey{}, fmt.Errorf("WOFF2 hmtx transform requires %s table", tagString(tagMaxp))
+	}
+	if glyfIdx < 0 || reconstructed[glyfIdx] == nil {
+		return woff2HmtxTupleKey{}, fmt.Errorf("WOFF2 hmtx transform requires %s table", tagString(tagGlyf))
+	}
+	if locaIdx < 0 || reconstructed[locaIdx] == nil {
+		return woff2HmtxTupleKey{}, fmt.Errorf("WOFF2 hmtx transform requires %s table", tagString(tagLoca))
+	}
+	head := reconstructed[headIdx]
+	hhea := reconstructed[hheaIdx]
+	maxp := reconstructed[maxpIdx]
+	if len(head) < 54 || len(hhea) < 36 || len(maxp) < 6 {
+		return woff2HmtxTupleKey{}, errors.New("WOFF2 hmtx transform missing required metrics metadata")
+	}
+	indexFormat := int16(binary.BigEndian.Uint16(head[50:52]))
+	if indexFormat != 0 && indexFormat != 1 {
+		return woff2HmtxTupleKey{}, errors.New("invalid WOFF2 glyf/loca index format")
+	}
+	numHMetrics := int(binary.BigEndian.Uint16(hhea[34:36]))
+	numGlyphs := int(binary.BigEndian.Uint16(maxp[4:6]))
+	return woff2HmtxTupleKey{
+		glyfIdx:     glyfIdx,
+		locaIdx:     locaIdx,
+		indexFormat: indexFormat,
+		numGlyphs:   numGlyphs,
+		numHMetrics: numHMetrics,
+	}, nil
 }
 
 func validateWOFF2FontOutlines(tables []woff2TableEntry, reconstructed [][]byte) error {
@@ -1164,12 +1246,14 @@ func validateWOFF2FontOutlines(tables []woff2TableEntry, reconstructed [][]byte)
 		return errors.New("invalid WOFF2 glyf/loca index format")
 	}
 	numGlyphs := int(binary.BigEndian.Uint16(maxp[4:6]))
+	return validateWOFF2OutlineData(reconstructed[glyfIndex], reconstructed[locaIndex], indexFormat, numGlyphs)
+}
+
+func validateWOFF2OutlineData(glyf, loca []byte, indexFormat int16, numGlyphs int) error {
 	expectedLocaLength := (numGlyphs + 1) * (2 + 2*int(indexFormat))
-	if len(reconstructed[locaIndex]) != expectedLocaLength {
+	if len(loca) != expectedLocaLength {
 		return errors.New("WOFF2 glyf/loca metadata mismatch")
 	}
-	glyf := reconstructed[glyfIndex]
-	loca := reconstructed[locaIndex]
 	if err := validateWOFF2LocaOffsets(glyf, loca, uint16(indexFormat), numGlyphs); err != nil {
 		return err
 	}
@@ -2130,10 +2214,11 @@ func reconstructWOFF2HmtxWithOutlineValidation(data []byte, origLength uint32, t
 }
 
 func reconstructWOFF2HmtxForTable(tableIndex int, data []byte, origLength uint32, tables []woff2TableEntry, reconstructed [][]byte, collection *woff2Collection) ([]byte, error) {
-	return reconstructWOFF2HmtxForTableWithCache(tableIndex, data, origLength, tables, reconstructed, collection, nil)
+	var workBytes uint64
+	return reconstructWOFF2HmtxForTableWithCache(tableIndex, data, origLength, tables, reconstructed, collection, nil, &workBytes)
 }
 
-func reconstructWOFF2HmtxForTableWithCache(tableIndex int, data []byte, origLength uint32, tables []woff2TableEntry, reconstructed [][]byte, collection *woff2Collection, validatedOutlines map[woff2OutlineTupleKey]struct{}) ([]byte, error) {
+func reconstructWOFF2HmtxForTableWithCache(tableIndex int, data []byte, origLength uint32, tables []woff2TableEntry, reconstructed [][]byte, collection *woff2Collection, validatedOutlines map[woff2OutlineTupleKey]struct{}, workBytes *uint64) ([]byte, error) {
 	if collection == nil {
 		return reconstructWOFF2Hmtx(data, origLength, tables, reconstructed)
 	}
@@ -2155,16 +2240,24 @@ func reconstructWOFF2HmtxForTableWithCache(tableIndex int, data []byte, origLeng
 			return nil, err
 		}
 		outlineKey := woff2OutlineTupleKey{
-			headIdx: key.headIdx,
-			maxpIdx: key.maxpIdx,
-			glyfIdx: key.glyfIdx,
-			locaIdx: key.locaIdx,
+			glyfIdx:     key.glyfIdx,
+			locaIdx:     key.locaIdx,
+			indexFormat: key.indexFormat,
+			numGlyphs:   key.numGlyphs,
 		}
 		needValidateOutlines := true
 		if validatedOutlines != nil {
 			if _, ok := validatedOutlines[outlineKey]; ok {
 				needValidateOutlines = false
 			}
+		}
+		if needValidateOutlines {
+			if err := addWOFF2CollectionWorkBytes(workBytes, uint64(len(reconstructed[key.glyfIdx]))+uint64(len(reconstructed[key.locaIdx]))); err != nil {
+				return nil, err
+			}
+		}
+		if err := addWOFF2CollectionWorkBytes(workBytes, uint64(origLength)); err != nil {
+			return nil, err
 		}
 		hmtx, err := reconstructWOFF2HmtxWithOutlineValidation(data, origLength, fontTables, fontReconstructed, needValidateOutlines)
 		if err != nil {

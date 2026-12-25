@@ -127,6 +127,9 @@ func (f *Face) readLocaRange(glyphIndex int) (absOffset int64, length int64, err
 	if int64(offset) > glyfLen || int64(glyphLen) > glyfLen-int64(offset) {
 		return 0, 0, fmt.Errorf("glyph %d range [%d,%d) exceeds glyf table length %d", glyphIndex, offset, offset+glyphLen, glyfLen)
 	}
+	if int64(glyphLen) > maxSingleGlyphBytes {
+		return 0, 0, fmt.Errorf("glyph %d size %d exceeds maximum allowed glyph size %d", glyphIndex, glyphLen, maxSingleGlyphBytes)
+	}
 	return glyfBase + int64(offset), int64(glyphLen), nil
 }
 
@@ -153,22 +156,19 @@ func (f *Face) compositeMetricsGlyphIndex(glyphIndex int, active *activeGlyphSet
 			data = raw[absOffset : absOffset+length]
 		}
 	}
+	var compBuf [20]byte
 	if data == nil {
-		if err := readExactAt(f.stream, f.hdrBuf[:2], absOffset); err != nil {
+		if err := readExactAt(f.stream, compBuf[:2], absOffset); err != nil {
 			return 0, false
 		}
-		if int16(binary.BigEndian.Uint16(f.hdrBuf[:2])) >= 0 {
-			return 0, false
-		}
-		data = make([]byte, int(length))
-		if err := readExactAt(f.stream, data, absOffset); err != nil {
+		if int16(binary.BigEndian.Uint16(compBuf[:2])) >= 0 {
 			return 0, false
 		}
 	} else if int16(binary.BigEndian.Uint16(data[0:2])) >= 0 {
 		return 0, false
 	}
 
-	currOffset := 10
+	currOffset := int64(10)
 	selectedGlyph := -1
 	componentCount := 0
 	for {
@@ -176,11 +176,20 @@ func (f *Face) compositeMetricsGlyphIndex(glyphIndex int, active *activeGlyphSet
 		if componentCount > maxCompositeGlyphComponents {
 			return 0, false
 		}
-		if currOffset+4 > len(data) {
+		if currOffset+4 > length {
 			return 0, false
 		}
-		flags := binary.BigEndian.Uint16(data[currOffset : currOffset+2])
-		subGlyphIndex := binary.BigEndian.Uint16(data[currOffset+2 : currOffset+4])
+		var flags, subGlyphIndex uint16
+		if data != nil {
+			flags = binary.BigEndian.Uint16(data[currOffset : currOffset+2])
+			subGlyphIndex = binary.BigEndian.Uint16(data[currOffset+2 : currOffset+4])
+		} else {
+			if err := readExactAt(f.stream, compBuf[:4], absOffset+currOffset); err != nil {
+				return 0, false
+			}
+			flags = binary.BigEndian.Uint16(compBuf[0:2])
+			subGlyphIndex = binary.BigEndian.Uint16(compBuf[2:4])
+		}
 		currOffset += 4
 
 		if flags&ARG_1_AND_2_ARE_WORDS != 0 {
@@ -196,6 +205,9 @@ func (f *Face) compositeMetricsGlyphIndex(glyphIndex int, active *activeGlyphSet
 			currOffset += 4
 		case flags&WE_HAVE_A_TWO_BY_TWO != 0:
 			currOffset += 8
+		}
+		if currOffset > length {
+			return 0, false
 		}
 
 		if flags&USE_MY_METRICS != 0 {
@@ -237,12 +249,17 @@ const (
 	maxCompositeGlyphDepth            = 64
 	maxCompositeGlyphComponents       = 1024
 	maxGlyphPoints                    = 65535
+	maxSingleGlyphBytes         int64 = 8 << 20
+	maxCompositeScratchBytes          = 16 << 20
+	maxDecodedImageDim                = 8192
+	maxDecodedImageBytes              = 64 << 20
 )
 
 type glyphLoadContext struct {
 	active         activeGlyphSet
 	depth          int
 	componentCount int
+	readBytes      int64
 	compScratch    []byte
 }
 
@@ -471,7 +488,7 @@ func (f *Face) cffHintParamsLocked(glyphIndex int, glyphHints cff.GlyphHints, ap
 }
 
 func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpixelY26 int32) (api.GlyphSlot, error) {
-	renderer, decoder := f.snapshotSystemServicesLocked()
+	renderer, rasterizer, decoder := f.snapshotSystemServicesLocked()
 	cacheKey, useCache := f.glyphCacheKeySyncedLocked(glyphIndex, loadFlags, subpixelX26, subpixelY26, renderer, true)
 	if useCache {
 		if slot, ok := f.lookupCachedGlyphLocked(cacheKey, glyphIndex, loadFlags); ok {
@@ -497,7 +514,7 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 	}
 
 	var decodedImage *api.Image
-	if imagePayload != nil && decoder != nil {
+	if imagePayload != nil && decoder != nil && isSafeEncodedImagePayload(imagePayload) {
 		img, err := decoder.Decode(imagePayload)
 		if err == nil && isSafeDecodedImage(img) {
 			decodedImage = img
@@ -548,7 +565,7 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 				return nil, err
 			}
 		}
-		bitmap, err := f.renderGlyphBitmapWithRequest(outline, req, renderer)
+		bitmap, err := f.renderGlyphBitmapWithRequest(outline, req, renderer, rasterizer)
 		if err != nil {
 			return nil, err
 		}
@@ -848,7 +865,7 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 			}
 		}
 	}
-	bitmap, err := f.renderGlyphBitmapWithRequest(outline, req, renderer)
+	bitmap, err := f.renderGlyphBitmapWithRequest(outline, req, renderer, rasterizer)
 	if err != nil {
 		return nil, err
 	}
@@ -893,10 +910,14 @@ func (f *Face) renderGlyphBitmap(outline *core.Outline, loadFlags int) (api.Bitm
 		PPEM:       int32(f.yPPEM),
 		IsCFF:      f.cff != nil,
 	}
-	return f.renderGlyphBitmapWithRequest(outline, req, f.activeGlyphRendererLocked())
+	var rast api.Rasterizer
+	if f.sys != nil {
+		rast = f.sys.Rasterizer()
+	}
+	return f.renderGlyphBitmapWithRequest(outline, req, f.activeGlyphRendererLocked(), rast)
 }
 
-func (f *Face) renderGlyphBitmapWithRequest(outline *core.Outline, req api.RenderRequest, renderer api.GlyphRenderer) (api.Bitmap, error) {
+func (f *Face) renderGlyphBitmapWithRequest(outline *core.Outline, req api.RenderRequest, renderer api.GlyphRenderer, rast api.Rasterizer) (api.Bitmap, error) {
 	if outline == nil || req.LoadFlags&api.LoadRender == 0 {
 		return nil, nil
 	}
@@ -920,10 +941,6 @@ func (f *Face) renderGlyphBitmapWithRequest(outline *core.Outline, req api.Rende
 		renderOutline.Flags |= outlineHighPrecision
 	}
 
-	var rast api.Rasterizer
-	if f.sys != nil {
-		rast = f.sys.Rasterizer()
-	}
 	if rast == nil {
 		rast = raster.NewSmoothRasterizer()
 	}
@@ -1188,6 +1205,11 @@ func (f *Face) loadGlyphInternalWithContext(glyphIndex int, loadFlags int, ctx *
 		}
 	}
 	if data == nil {
+		if ctx.readBytes+length > maxCompositeScratchBytes {
+			return glyphLoadResult{}, fmt.Errorf("glyph read budget exceeded at glyph %d", glyphIndex)
+		}
+		ctx.readBytes += length
+
 		// Peek header to distinguish simple vs composite without retaining composite bytes in f.simpleBuf.
 		if err := readExactAt(f.stream, f.hdrBuf[:], absOffset); err != nil {
 			return glyphLoadResult{}, err
@@ -1214,8 +1236,18 @@ func (f *Face) loadGlyphInternalWithContext(glyphIndex int, loadFlags int, ctx *
 		} else {
 			n := int(length)
 			compScratchBase = len(ctx.compScratch)
+			if compScratchBase+n > maxCompositeScratchBytes {
+				return glyphLoadResult{}, fmt.Errorf("composite glyph scratch buffer limit exceeded at glyph %d", glyphIndex)
+			}
 			if cap(ctx.compScratch)-compScratchBase < n {
-				grown := make([]byte, compScratchBase+n)
+				newCap := cap(ctx.compScratch) * 2
+				if newCap < compScratchBase+n {
+					newCap = compScratchBase + n
+				}
+				if newCap > maxCompositeScratchBytes {
+					newCap = maxCompositeScratchBytes
+				}
+				grown := make([]byte, compScratchBase+n, newCap)
 				copy(grown, ctx.compScratch)
 				ctx.compScratch = grown
 			} else {
@@ -1808,14 +1840,32 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 	return result, nil
 }
 
+func isSafeEncodedImagePayload(payload []byte) bool {
+	if len(payload) >= 8 &&
+		payload[0] == 0x89 && payload[1] == 'P' && payload[2] == 'N' && payload[3] == 'G' &&
+		payload[4] == '\r' && payload[5] == '\n' && payload[6] == 0x1a && payload[7] == '\n' {
+		if len(payload) < 24 {
+			return false
+		}
+		if payload[12] != 'I' || payload[13] != 'H' || payload[14] != 'D' || payload[15] != 'R' {
+			return false
+		}
+		width := binary.BigEndian.Uint32(payload[16:20])
+		height := binary.BigEndian.Uint32(payload[20:24])
+		if width == 0 || height == 0 || width > maxDecodedImageDim || height > maxDecodedImageDim {
+			return false
+		}
+		if uint64(width)*uint64(height)*4 > maxDecodedImageBytes {
+			return false
+		}
+	}
+	return true
+}
+
 func isSafeDecodedImage(img *api.Image) bool {
 	if img == nil {
 		return false
 	}
-	const (
-		maxDecodedImageDim   = 8192
-		maxDecodedImageBytes = 64 << 20
-	)
 	if img.Width < 0 || img.Height < 0 || img.Width > maxDecodedImageDim || img.Height > maxDecodedImageDim {
 		return false
 	}

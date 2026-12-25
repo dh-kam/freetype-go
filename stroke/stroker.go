@@ -1,16 +1,28 @@
 package stroke
 
 import (
+	"errors"
 	"math"
 	"sort"
 
 	"github.com/dh-kam/freetype-go/api"
 )
 
+var (
+	// ErrInvalidRadius is returned when a negative stroke radius is supplied.
+	ErrInvalidRadius = errors.New("stroke: negative stroke radius")
+	// ErrStrokeOutputLimit is returned when stroking exceeds the maximum allowed
+	// output vertex budget.
+	ErrStrokeOutputLimit = errors.New("stroke: output point limit exceeded")
+)
+
 const (
-	maxStrokeClipEdges         = 2048
-	maxStrokeClipIntersections = 16384
-	maxStrokeClipSubSegments   = 32768
+	maxStrokeClipEdges               = 2048
+	maxStrokeClipIntersections       = 16384
+	maxStrokeClipSubSegments         = 32768
+	maxStrokeClipWindingChecks       = 4_000_000
+	maxStrokeOutputPoints            = 262144
+	maxStrokeRadius            int32 = 1 << 24
 )
 
 type LineCap int
@@ -42,33 +54,67 @@ type Outline struct {
 	Contours []int
 }
 
-func (o *Outline) GetPoints() []api.Vector { return o.Points }
-func (o *Outline) GetTags() []byte         { return o.Tags }
-func (o *Outline) GetContours() []int      { return o.Contours }
+func (o *Outline) GetPoints() []api.Vector {
+	if o == nil {
+		return nil
+	}
+	return o.Points
+}
+
+func (o *Outline) GetTags() []byte {
+	if o == nil {
+		return nil
+	}
+	return o.Tags
+}
+
+func (o *Outline) GetContours() []int {
+	if o == nil {
+		return nil
+	}
+	return o.Contours
+}
+
 func (o *Outline) Scale(xScale, yScale int32) {
+	if o == nil {
+		return
+	}
 	for i := range o.Points {
-		o.Points[i].X = int32((int64(o.Points[i].X) * int64(xScale)) >> 16)
-		o.Points[i].Y = int32((int64(o.Points[i].Y) * int64(yScale)) >> 16)
+		o.Points[i].X = clampInt32((int64(o.Points[i].X) * int64(xScale)) >> 16)
+		o.Points[i].Y = clampInt32((int64(o.Points[i].Y) * int64(yScale)) >> 16)
 	}
 }
 
 func (o *Outline) Translate(x, y int32) {
+	if o == nil {
+		return
+	}
 	for i := range o.Points {
-		o.Points[i].X += x
-		o.Points[i].Y += y
+		o.Points[i].X = clampInt32(int64(o.Points[i].X) + int64(x))
+		o.Points[i].Y = clampInt32(int64(o.Points[i].Y) + int64(y))
 	}
 }
 
 func (o *Outline) Transform(m *api.Matrix) {
-	if m == nil {
+	if o == nil || m == nil {
 		return
 	}
 	for i := range o.Points {
-		x := o.Points[i].X
-		y := o.Points[i].Y
-		o.Points[i].X = int32((int64(x)*int64(m.XX) + int64(y)*int64(m.XY)) >> 16)
-		o.Points[i].Y = int32((int64(x)*int64(m.YX) + int64(y)*int64(m.YY)) >> 16)
+		x := int64(o.Points[i].X)
+		y := int64(o.Points[i].Y)
+		o.Points[i].X = clampInt32((x*int64(m.XX) + y*int64(m.XY)) >> 16)
+		o.Points[i].Y = clampInt32((x*int64(m.YX) + y*int64(m.YY)) >> 16)
 	}
+}
+
+func clampStrokeRadius(radius int32) int32 {
+	if radius <= 0 {
+		return 0
+	}
+	if radius > maxStrokeRadius {
+		return maxStrokeRadius
+	}
+	return radius
 }
 
 func NewStroker() *Stroker {
@@ -80,31 +126,55 @@ func NewStroker() *Stroker {
 	}
 }
 
-func (s *Stroker) SetRadius(radius int32) { s.radius = radius }
-func (s *Stroker) SetCaps(cap LineCap)    { s.lineCap = cap }
-func (s *Stroker) SetJoins(join LineJoin) { s.lineJoin = join }
+func (s *Stroker) SetRadius(radius int32) {
+	if s == nil {
+		return
+	}
+	s.radius = clampStrokeRadius(radius)
+}
+
+func (s *Stroker) SetCaps(cap LineCap) {
+	if s == nil {
+		return
+	}
+	s.lineCap = cap
+}
+
+func (s *Stroker) SetJoins(join LineJoin) {
+	if s == nil {
+		return
+	}
+	s.lineJoin = join
+}
 
 func (s *Stroker) Stroke(outline api.Outline, radius int32) (*Outline, error) {
-	if outline == nil {
+	if s == nil || outline == nil {
+		return &Outline{}, nil
+	}
+	if radius < 0 {
+		return nil, ErrInvalidRadius
+	}
+
+	effRadius := radius
+	if effRadius == 0 {
+		effRadius = s.radius
+	}
+	effRadius = clampStrokeRadius(effRadius)
+	if effRadius <= 0 {
 		return &Outline{}, nil
 	}
 
-	if radius > 0 {
-		s.radius = radius
-	}
 	points := outline.GetPoints()
 	tags := outline.GetTags()
 	contours := outline.GetContours()
 	_, isStrokeOutline := outline.(*Outline)
 
 	result := &Outline{}
+	totalFlattened := 0
 
 	startIdx := 0
 	for _, endIdx := range contours {
 		if endIdx < startIdx || endIdx >= len(points) {
-			if endIdx >= 0 && endIdx < len(points) {
-				startIdx = endIdx + 1
-			}
 			continue
 		}
 		cPoints := points[startIdx : endIdx+1]
@@ -112,12 +182,25 @@ func (s *Stroker) Stroke(outline api.Outline, radius int32) (*Outline, error) {
 		if endIdx < len(tags) {
 			cTags = tags[startIdx : endIdx+1]
 		}
-		flatPoints := flattenContour(cPoints, cTags, !isStrokeOutline)
-		s.strokeContour(flatPoints, result)
+		remFlatten := maxStrokeOutputPoints - totalFlattened
+		if remFlatten <= 0 {
+			return nil, ErrStrokeOutputLimit
+		}
+		flatPoints, ok := flattenContour(cPoints, cTags, !isStrokeOutline, remFlatten)
+		if !ok {
+			return nil, ErrStrokeOutputLimit
+		}
+		totalFlattened += len(flatPoints)
+		if totalFlattened > maxStrokeOutputPoints {
+			return nil, ErrStrokeOutputLimit
+		}
+		if !s.strokeContour(flatPoints, effRadius, result, maxStrokeOutputPoints) {
+			return nil, ErrStrokeOutputLimit
+		}
 		startIdx = endIdx + 1
 	}
 
-	result = clipOutline(result, s.radius)
+	result = clipOutline(result, effRadius)
 	return result, nil
 }
 
@@ -135,34 +218,44 @@ func midpoint(a, b api.Vector) api.Vector {
 	}
 }
 
-func appendUniquePoint(out *[]api.Vector, p api.Vector) {
+func appendUniquePoint(out *[]api.Vector, p api.Vector, maxPts int) bool {
 	if len(*out) == 0 || (*out)[len(*out)-1] != p {
+		if len(*out) >= maxPts {
+			return false
+		}
 		*out = append(*out, p)
 	}
+	return true
 }
 
-func flattenConic(out *[]api.Vector, p0, p1, p2 api.Vector, depth int) {
+func flattenConic(out *[]api.Vector, p0, p1, p2 api.Vector, depth, maxPts int) bool {
+	if len(*out) >= maxPts {
+		return false
+	}
 	dx := abs64(int64(p0.X) + int64(p2.X) - 2*int64(p1.X))
 	dy := abs64(int64(p0.Y) + int64(p2.Y) - 2*int64(p1.Y))
 	if depth >= 6 || (dx <= 64 && dy <= 64) {
-		appendUniquePoint(out, p2)
-		return
+		return appendUniquePoint(out, p2, maxPts)
 	}
 	p01 := midpoint(p0, p1)
 	p12 := midpoint(p1, p2)
 	p012 := midpoint(p01, p12)
-	flattenConic(out, p0, p01, p012, depth+1)
-	flattenConic(out, p012, p12, p2, depth+1)
+	if !flattenConic(out, p0, p01, p012, depth+1, maxPts) {
+		return false
+	}
+	return flattenConic(out, p012, p12, p2, depth+1, maxPts)
 }
 
-func flattenCubic(out *[]api.Vector, p0, p1, p2, p3 api.Vector, depth int) {
+func flattenCubic(out *[]api.Vector, p0, p1, p2, p3 api.Vector, depth, maxPts int) bool {
+	if len(*out) >= maxPts {
+		return false
+	}
 	dx1 := abs64(2*int64(p0.X) + int64(p3.X) - 3*int64(p1.X))
 	dy1 := abs64(2*int64(p0.Y) + int64(p3.Y) - 3*int64(p1.Y))
 	dx2 := abs64(int64(p0.X) + 2*int64(p3.X) - 3*int64(p2.X))
 	dy2 := abs64(int64(p0.Y) + 2*int64(p3.Y) - 3*int64(p2.Y))
 	if depth >= 6 || (dx1 <= 96 && dy1 <= 96 && dx2 <= 96 && dy2 <= 96) {
-		appendUniquePoint(out, p3)
-		return
+		return appendUniquePoint(out, p3, maxPts)
 	}
 	p01 := midpoint(p0, p1)
 	p12 := midpoint(p1, p2)
@@ -170,14 +263,19 @@ func flattenCubic(out *[]api.Vector, p0, p1, p2, p3 api.Vector, depth int) {
 	p012 := midpoint(p01, p12)
 	p123 := midpoint(p12, p23)
 	p0123 := midpoint(p012, p123)
-	flattenCubic(out, p0, p01, p012, p0123, depth+1)
-	flattenCubic(out, p0123, p123, p23, p3, depth+1)
+	if !flattenCubic(out, p0, p01, p012, p0123, depth+1, maxPts) {
+		return false
+	}
+	return flattenCubic(out, p0123, p123, p23, p3, depth+1, maxPts)
 }
 
-func flattenContour(points []api.Vector, tags []byte, defaultClosed bool) []api.Vector {
+func flattenContour(points []api.Vector, tags []byte, defaultClosed bool, maxPts int) ([]api.Vector, bool) {
 	n := len(points)
+	if n > maxPts {
+		return nil, false
+	}
 	if n < 2 || len(tags) < n {
-		return points
+		return points, true
 	}
 	hasCurve := false
 	for i := 0; i < n; i++ {
@@ -187,22 +285,32 @@ func flattenContour(points []api.Vector, tags []byte, defaultClosed bool) []api.
 		}
 	}
 	if !hasCurve {
-		return points
+		return points, true
 	}
 
 	tagOf := func(i int) byte {
 		return tags[i] & 3
 	}
 
+	initCap := n*4 + 1
+	if initCap > maxPts {
+		initCap = maxPts
+	}
+	if initCap > 4096 {
+		initCap = 4096
+	}
+
 	closed := defaultClosed || points[0] == points[n-1] || tagOf(0) != 1 || tagOf(n-1) != 1
 	if !closed {
-		out := make([]api.Vector, 0, n*4)
+		out := make([]api.Vector, 0, initCap)
 		out = append(out, points[0])
 		curr := points[0]
 		for i := 1; i < n; {
 			switch tagOf(i) {
 			case 1:
-				appendUniquePoint(&out, points[i])
+				if !appendUniquePoint(&out, points[i], maxPts) {
+					return nil, false
+				}
 				curr = points[i]
 				i++
 			case 0:
@@ -211,14 +319,18 @@ func flattenContour(points []api.Vector, tags []byte, defaultClosed bool) []api.
 				for i < n {
 					nextTag := tagOf(i)
 					if nextTag == 1 {
-						flattenConic(&out, curr, ctrl, points[i], 0)
+						if !flattenConic(&out, curr, ctrl, points[i], 0, maxPts) {
+							return nil, false
+						}
 						curr = points[i]
 						i++
 						break
 					}
 					if nextTag == 0 {
 						mid := midpoint(ctrl, points[i])
-						flattenConic(&out, curr, ctrl, mid, 0)
+						if !flattenConic(&out, curr, ctrl, mid, 0, maxPts) {
+							return nil, false
+						}
 						curr = mid
 						ctrl = points[i]
 						i++
@@ -228,11 +340,15 @@ func flattenContour(points []api.Vector, tags []byte, defaultClosed bool) []api.
 				}
 			case 2:
 				if i+2 < n && tagOf(i+1) == 2 {
-					flattenCubic(&out, curr, points[i], points[i+1], points[i+2], 0)
+					if !flattenCubic(&out, curr, points[i], points[i+1], points[i+2], 0, maxPts) {
+						return nil, false
+					}
 					curr = points[i+2]
 					i += 3
 				} else {
-					appendUniquePoint(&out, points[i])
+					if !appendUniquePoint(&out, points[i], maxPts) {
+						return nil, false
+					}
 					curr = points[i]
 					i++
 				}
@@ -240,7 +356,7 @@ func flattenContour(points []api.Vector, tags []byte, defaultClosed bool) []api.
 				i++
 			}
 		}
-		return out
+		return out, true
 	}
 
 	limit := n
@@ -248,7 +364,7 @@ func flattenContour(points []api.Vector, tags []byte, defaultClosed bool) []api.
 		limit--
 	}
 	if tagOf(0) == 2 {
-		return points
+		return points, true
 	}
 
 	var vStart api.Vector
@@ -265,14 +381,16 @@ func flattenContour(points []api.Vector, tags []byte, defaultClosed bool) []api.
 		idx = 1
 	}
 
-	out := make([]api.Vector, 0, n*4+1)
+	out := make([]api.Vector, 0, initCap)
 	out = append(out, vStart)
 	curr := vStart
 
 	for idx < limit {
 		switch tagOf(idx) {
 		case 1:
-			appendUniquePoint(&out, points[idx])
+			if !appendUniquePoint(&out, points[idx], maxPts) {
+				return nil, false
+			}
 			curr = points[idx]
 			idx++
 		case 0:
@@ -282,21 +400,27 @@ func flattenContour(points []api.Vector, tags []byte, defaultClosed bool) []api.
 					idx++
 					nextTag := tagOf(idx)
 					if nextTag == 1 {
-						flattenConic(&out, curr, vControl, points[idx], 0)
+						if !flattenConic(&out, curr, vControl, points[idx], 0, maxPts) {
+							return nil, false
+						}
 						curr = points[idx]
 						idx++
 						break
 					}
 					if nextTag == 0 {
 						mid := midpoint(vControl, points[idx])
-						flattenConic(&out, curr, vControl, mid, 0)
+						if !flattenConic(&out, curr, vControl, mid, 0, maxPts) {
+							return nil, false
+						}
 						curr = mid
 						vControl = points[idx]
 						continue
 					}
 					break
 				}
-				flattenConic(&out, curr, vControl, vStart, 0)
+				if !flattenConic(&out, curr, vControl, vStart, 0, maxPts) {
+					return nil, false
+				}
 				curr = vStart
 				idx = limit
 				break
@@ -313,7 +437,9 @@ func flattenContour(points []api.Vector, tags []byte, defaultClosed bool) []api.
 					to = vStart
 					idx = limit
 				}
-				flattenCubic(&out, curr, ctrl1, ctrl2, to, 0)
+				if !flattenCubic(&out, curr, ctrl1, ctrl2, to, 0, maxPts) {
+					return nil, false
+				}
 				curr = to
 			} else {
 				idx++
@@ -324,12 +450,28 @@ func flattenContour(points []api.Vector, tags []byte, defaultClosed bool) []api.
 	}
 
 	if out[len(out)-1] != vStart {
+		if len(out) >= maxPts {
+			return nil, false
+		}
 		out = append(out, vStart)
 	}
-	return out
+	return out, true
 }
 
 func clampInt32(v int64) int32 {
+	if v < math.MinInt32 {
+		return math.MinInt32
+	}
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(v)
+}
+
+func clampFloat64ToInt32(v float64) int32 {
+	if math.IsNaN(v) {
+		return 0
+	}
 	if v < math.MinInt32 {
 		return math.MinInt32
 	}
@@ -353,9 +495,6 @@ func clipOutline(outline *Outline, radius int32) *Outline {
 	startIdx := 0
 	for _, endIdx := range outline.Contours {
 		if endIdx < startIdx || endIdx >= len(outline.Points) {
-			if endIdx >= 0 && endIdx < len(outline.Points) {
-				startIdx = endIdx + 1
-			}
 			continue
 		}
 		for i := startIdx; i <= endIdx; i++ {
@@ -481,9 +620,40 @@ func clipOutline(outline *Outline, radius int32) *Outline {
 		return dx1*dy1 - dx2*dy2
 	}
 
-	calcWinding := func(x, y int32) int {
+	// Build a Y-interval index over edges (sorted by minY with prefixMaxY)
+	// so each horizontal ray winding query prunes edges outside [minY, maxY).
+	yEdges := make([]Edge, len(edges))
+	copy(yEdges, edges)
+	sort.Slice(yEdges, func(i, j int) bool {
+		return yEdges[i].minY < yEdges[j].minY
+	})
+	prefixMaxY := make([]int32, len(yEdges))
+	maxYSoFar := yEdges[0].maxY
+	for i := range yEdges {
+		if yEdges[i].maxY > maxYSoFar {
+			maxYSoFar = yEdges[i].maxY
+		}
+		prefixMaxY[i] = maxYSoFar
+	}
+
+	windingChecks := 0
+	calcWinding := func(x, y int32) (int, bool) {
 		winding := 0
-		for _, e := range edges {
+		upper := sort.Search(len(yEdges), func(i int) bool {
+			return yEdges[i].minY > y
+		})
+		for k := upper - 1; k >= 0; k-- {
+			if prefixMaxY[k] <= y {
+				break
+			}
+			windingChecks++
+			if windingChecks > maxStrokeClipWindingChecks {
+				return 0, false
+			}
+			e := yEdges[k]
+			if e.maxY <= y {
+				continue
+			}
 			e1y := e.p1.Y
 			e2y := e.p2.Y
 			if e1y <= y {
@@ -500,7 +670,7 @@ func clipOutline(outline *Outline, radius int32) *Outline {
 				}
 			}
 		}
-		return winding
+		return winding, true
 	}
 
 	eps := 4.0
@@ -530,8 +700,14 @@ func clipOutline(outline *Outline, radius int32) *Outline {
 		pRightX := clampInt32(midX - int64(math.Round(nx*eps)))
 		pRightY := clampInt32(midY - int64(math.Round(ny*eps)))
 
-		wLeft := calcWinding(pLeftX, pLeftY)
-		wRight := calcWinding(pRightX, pRightY)
+		wLeft, ok := calcWinding(pLeftX, pLeftY)
+		if !ok {
+			return outline
+		}
+		wRight, ok := calcWinding(pRightX, pRightY)
+		if !ok {
+			return outline
+		}
 
 		if wLeft != 0 && wRight == 0 {
 			validSegments = append(validSegments, seg)
@@ -600,9 +776,9 @@ func clipOutline(outline *Outline, radius int32) *Outline {
 	return result
 }
 
-func (s *Stroker) strokeContour(points []api.Vector, result *Outline) {
+func (s *Stroker) strokeContour(points []api.Vector, radius int32, result *Outline, maxPoints int) bool {
 	if len(points) < 2 {
-		return
+		return true
 	}
 
 	isClosed := points[0] == points[len(points)-1]
@@ -632,51 +808,55 @@ func (s *Stroker) strokeContour(points []api.Vector, result *Outline) {
 	}
 
 	if len(segments) == 0 {
-		return
+		return true
 	}
 
-	r := float64(s.radius)
+	r := float64(radius)
+	remaining := maxPoints - len(result.Points)
+	if remaining <= 0 {
+		return false
+	}
 
 	for i := 0; i < len(segments); i++ {
 		seg := segments[i]
-		offX, offY := int32(math.Round(seg.nx*r)), int32(math.Round(seg.ny*r))
+		offX, offY := int64(math.Round(seg.nx*r)), int64(math.Round(seg.ny*r))
 
 		p1, p2 := seg.p1, seg.p2
 		if !isClosed && s.lineCap == LineCapSquare {
 			tx, ty := seg.ny, -seg.nx
 			if i == 0 {
-				p1.X -= int32(math.Round(tx * r))
-				p1.Y -= int32(math.Round(ty * r))
+				p1.X = clampInt32(int64(p1.X) - int64(math.Round(tx*r)))
+				p1.Y = clampInt32(int64(p1.Y) - int64(math.Round(ty*r)))
 			}
 			if i == len(segments)-1 {
-				p2.X += int32(math.Round(tx * r))
-				p2.Y += int32(math.Round(ty * r))
+				p2.X = clampInt32(int64(p2.X) + int64(math.Round(tx*r)))
+				p2.Y = clampInt32(int64(p2.Y) + int64(math.Round(ty*r)))
 			}
 		}
 
-		lp1 := api.Vector{X: p1.X + offX, Y: p1.Y + offY}
-		lp2 := api.Vector{X: p2.X + offX, Y: p2.Y + offY}
-		rp1 := api.Vector{X: p1.X - offX, Y: p1.Y - offY}
-		rp2 := api.Vector{X: p2.X - offX, Y: p2.Y - offY}
+		lp1 := api.Vector{X: clampInt32(int64(p1.X) + offX), Y: clampInt32(int64(p1.Y) + offY)}
+		lp2 := api.Vector{X: clampInt32(int64(p2.X) + offX), Y: clampInt32(int64(p2.Y) + offY)}
+		rp1 := api.Vector{X: clampInt32(int64(p1.X) - offX), Y: clampInt32(int64(p1.Y) - offY)}
+		rp2 := api.Vector{X: clampInt32(int64(p2.X) - offX), Y: clampInt32(int64(p2.Y) - offY)}
 
 		if i > 0 {
 			prev := segments[i-1]
 			cross := prev.nx*seg.ny - prev.ny*seg.nx
 			if cross < 0 {
-				s.addJoin(&leftPoints, prev.p2, prev.nx, prev.ny, seg.nx, seg.ny, true)
+				s.addJoin(&leftPoints, prev.p2, prev.nx, prev.ny, seg.nx, seg.ny, r, true)
 				if trim, ok := innerTrimPoint(prev.p2, -prev.nx, -prev.ny, -seg.nx, -seg.ny, r, prev.length, seg.length); ok && len(rightPoints) > 0 {
 					rightPoints[len(rightPoints)-1] = trim
 					rp1 = trim
 				}
 			} else if cross > 0 {
-				s.addJoin(&rightPoints, prev.p2, -prev.nx, -prev.ny, -seg.nx, -seg.ny, false)
+				s.addJoin(&rightPoints, prev.p2, -prev.nx, -prev.ny, -seg.nx, -seg.ny, r, false)
 				if trim, ok := innerTrimPoint(prev.p2, prev.nx, prev.ny, seg.nx, seg.ny, r, prev.length, seg.length); ok && len(leftPoints) > 0 {
 					leftPoints[len(leftPoints)-1] = trim
 					lp1 = trim
 				}
 			}
 		} else if !isClosed {
-			s.addCap(&leftPoints, &rightPoints, seg.p1, seg.nx, seg.ny, true)
+			s.addCap(&leftPoints, &rightPoints, seg.p1, seg.nx, seg.ny, r, true)
 		}
 
 		if len(leftPoints) == 0 || leftPoints[len(leftPoints)-1] != lp1 {
@@ -688,11 +868,18 @@ func (s *Stroker) strokeContour(points []api.Vector, result *Outline) {
 			rightPoints = append(rightPoints, rp1)
 		}
 		rightPoints = append(rightPoints, rp2)
+
+		if len(leftPoints)+len(rightPoints) > remaining {
+			return false
+		}
 	}
 
 	if !isClosed {
 		last := segments[len(segments)-1]
-		s.addCap(&leftPoints, &rightPoints, last.p2, last.nx, last.ny, false)
+		s.addCap(&leftPoints, &rightPoints, last.p2, last.nx, last.ny, r, false)
+		if len(leftPoints)+len(rightPoints) > remaining {
+			return false
+		}
 
 		newStartIdx := len(result.Points)
 		result.Points = append(result.Points, leftPoints...)
@@ -703,23 +890,27 @@ func (s *Stroker) strokeContour(points []api.Vector, result *Outline) {
 			result.Tags = append(result.Tags, 1)
 		}
 		result.Contours = append(result.Contours, len(result.Points)-1)
-		return
+		return true
 	}
 
 	first, last := segments[0], segments[len(segments)-1]
 	cross := last.nx*first.ny - last.ny*first.nx
 	if cross < 0 {
-		s.addJoin(&leftPoints, first.p1, last.nx, last.ny, first.nx, first.ny, true)
+		s.addJoin(&leftPoints, first.p1, last.nx, last.ny, first.nx, first.ny, r, true)
 		if trim, ok := innerTrimPoint(first.p1, -last.nx, -last.ny, -first.nx, -first.ny, r, last.length, first.length); ok && len(rightPoints) >= 2 {
 			rightPoints[len(rightPoints)-1] = trim
 			rightPoints[0] = trim
 		}
 	} else if cross > 0 {
-		s.addJoin(&rightPoints, first.p1, -last.nx, -last.ny, -first.nx, -first.ny, false)
+		s.addJoin(&rightPoints, first.p1, -last.nx, -last.ny, -first.nx, -first.ny, r, false)
 		if trim, ok := innerTrimPoint(first.p1, last.nx, last.ny, first.nx, first.ny, r, last.length, first.length); ok && len(leftPoints) >= 2 {
 			leftPoints[len(leftPoints)-1] = trim
 			leftPoints[0] = trim
 		}
+	}
+
+	if len(leftPoints)+len(rightPoints) > remaining {
+		return false
 	}
 
 	if len(leftPoints) >= 3 {
@@ -740,6 +931,7 @@ func (s *Stroker) strokeContour(points []api.Vector, result *Outline) {
 		}
 		result.Contours = append(result.Contours, len(result.Points)-1)
 	}
+	return true
 }
 
 func innerTrimPoint(p api.Vector, nx1, ny1, nx2, ny2, radius, len1, len2 float64) (api.Vector, bool) {
@@ -757,7 +949,7 @@ func innerTrimPoint(p api.Vector, nx1, ny1, nx2, ny2, radius, len1, len2 float64
 	return miterPoint(p, nx1, ny1, nx2, ny2, radius, 4.0)
 }
 
-func (s *Stroker) addJoin(pts *[]api.Vector, p api.Vector, nx1, ny1, nx2, ny2 float64, left bool) {
+func (s *Stroker) addJoin(pts *[]api.Vector, p api.Vector, nx1, ny1, nx2, ny2, r float64, left bool) {
 	dot := nx1*nx2 + ny1*ny2
 	if dot > 0.9999 {
 		return
@@ -766,8 +958,6 @@ func (s *Stroker) addJoin(pts *[]api.Vector, p api.Vector, nx1, ny1, nx2, ny2 fl
 	if (left && cross >= 0) || (!left && cross <= 0) {
 		return
 	}
-
-	r := float64(s.radius)
 
 	switch s.lineJoin {
 	case LineJoinBevel:
@@ -790,8 +980,8 @@ func (s *Stroker) addJoin(pts *[]api.Vector, p api.Vector, nx1, ny1, nx2, ny2 fl
 		for i := 1; i < numSteps; i++ {
 			a := angle1 + da*float64(i)/float64(numSteps)
 			*pts = append(*pts, api.Vector{
-				X: p.X + int32(math.Cos(a)*r),
-				Y: p.Y + int32(math.Sin(a)*r),
+				X: clampInt32(int64(p.X) + int64(math.Cos(a)*r)),
+				Y: clampInt32(int64(p.Y) + int64(math.Sin(a)*r)),
 			})
 		}
 	}
@@ -812,14 +1002,16 @@ func miterPoint(p api.Vector, nx1, ny1, nx2, ny2, radius, miterLimit float64) (a
 	t := ((x2-x1)*ty2 - (y2-y1)*tx2) / denom
 	mx := x1 + t*tx1
 	my := y1 + t*ty1
+	if math.IsNaN(mx) || math.IsInf(mx, 0) || math.IsNaN(my) || math.IsInf(my, 0) {
+		return api.Vector{}, false
+	}
 	if math.Hypot(mx-float64(p.X), my-float64(p.Y)) > radius*miterLimit {
 		return api.Vector{}, false
 	}
-	return api.Vector{X: int32(math.Round(mx)), Y: int32(math.Round(my))}, true
+	return api.Vector{X: clampFloat64ToInt32(math.Round(mx)), Y: clampFloat64ToInt32(math.Round(my))}, true
 }
 
-func (s *Stroker) addCap(leftPts, rightPts *[]api.Vector, p api.Vector, nx, ny float64, start bool) {
-	r := float64(s.radius)
+func (s *Stroker) addCap(leftPts, rightPts *[]api.Vector, p api.Vector, nx, ny, r float64, start bool) {
 	if s.lineCap == LineCapRound {
 		numSteps := 5
 		baseAngle := math.Atan2(ny, nx)
@@ -832,8 +1024,8 @@ func (s *Stroker) addCap(leftPts, rightPts *[]api.Vector, p api.Vector, nx, ny f
 		for i := 1; i < numSteps; i++ {
 			a := startAngle + da*float64(i)/float64(numSteps)
 			v := api.Vector{
-				X: p.X + int32(math.Cos(a)*r),
-				Y: p.Y + int32(math.Sin(a)*r),
+				X: clampInt32(int64(p.X) + int64(math.Cos(a)*r)),
+				Y: clampInt32(int64(p.Y) + int64(math.Sin(a)*r)),
 			}
 			if start {
 				*leftPts = append(*leftPts, v)

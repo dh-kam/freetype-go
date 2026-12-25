@@ -63,9 +63,6 @@ func EmboldenOutlineXY(outline api.Outline, reqPointCount int, strengthX26, stre
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= ptCount {
-			if end >= 0 && end < ptCount {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
@@ -97,26 +94,30 @@ func EmboldenOutlineXY(outline api.Outline, reqPointCount int, strengthX26, stre
 	start = 0
 	for _, end := range contours {
 		if end < start || end >= ptCount {
-			if end >= 0 && end < ptCount {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
 		if n >= 3 {
-			for k := 0; k < n; k++ {
-				cur := pts[start+k]
-				inDX, inDY, okIn := findPrevDistinct26(pts, start, n, k)
-				outDX, outDY, okOut := findNextDistinct26(pts, start, n, k)
-				mx, my, ok := computeOutwardMiter(inDX, inDY, okIn, outDX, outDY, okOut, orient)
-				if !ok {
-					continue
-				}
-				nx := float64(cur.X) + halfX*mx
-				ny := float64(cur.Y) + halfY*my
-				out.Points[start+k] = api.Vector{
-					X: clampFloatToInt32(math.Round(nx)),
-					Y: clampFloatToInt32(math.Round(ny)),
+			prevDist, nextDist := buildDistinctNeighbors26(pts, start, n)
+			if prevDist != nil {
+				for k := 0; k < n; k++ {
+					cur := pts[start+k]
+					prev := pts[prevDist[k]]
+					next := pts[nextDist[k]]
+					inDX := float64(cur.X) - float64(prev.X)
+					inDY := float64(cur.Y) - float64(prev.Y)
+					outDX := float64(next.X) - float64(cur.X)
+					outDY := float64(next.Y) - float64(cur.Y)
+					mx, my, ok := computeOutwardMiter(inDX, inDY, inDX != 0 || inDY != 0, outDX, outDY, outDX != 0 || outDY != 0, orient)
+					if !ok {
+						continue
+					}
+					nx := float64(cur.X) + halfX*mx
+					ny := float64(cur.Y) + halfY*my
+					out.Points[start+k] = api.Vector{
+						X: clampFloatToInt32(math.Round(nx)),
+						Y: clampFloatToInt32(math.Round(ny)),
+					}
 				}
 			}
 		}
@@ -147,9 +148,6 @@ func emboldenFloatPoints(pts [][2]float32, contours []int, ptCount int, strength
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= ptCount {
-			if end >= 0 && end < ptCount {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
@@ -176,24 +174,30 @@ func emboldenFloatPoints(pts [][2]float32, contours []int, ptCount int, strength
 	start = 0
 	for _, end := range contours {
 		if end < start || end >= ptCount {
-			if end >= 0 && end < ptCount {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
 		if n >= 3 {
-			for k := 0; k < n; k++ {
-				cur := pts[start+k]
-				inDX, inDY, okIn := findPrevDistinctF32(pts, start, n, k)
-				outDX, outDY, okOut := findNextDistinctF32(pts, start, n, k)
-				mx, my, ok := computeOutwardMiter(inDX, inDY, okIn, outDX, outDY, okOut, orient)
-				if !ok {
-					continue
-				}
-				out[start+k] = [2]float32{
-					float32(float64(cur[0]) + halfX*mx),
-					float32(float64(cur[1]) + halfY*my),
+			prevDist, nextDist := buildDistinctNeighborsF32(pts, start, n)
+			if prevDist != nil {
+				for k := 0; k < n; k++ {
+					cur := pts[start+k]
+					prev := pts[prevDist[k]]
+					next := pts[nextDist[k]]
+					inDX := float64(cur[0]) - float64(prev[0])
+					inDY := float64(cur[1]) - float64(prev[1])
+					outDX := float64(next[0]) - float64(cur[0])
+					outDY := float64(next[1]) - float64(cur[1])
+					okIn := math.Abs(inDX) > 1e-6 || math.Abs(inDY) > 1e-6
+					okOut := math.Abs(outDX) > 1e-6 || math.Abs(outDY) > 1e-6
+					mx, my, ok := computeOutwardMiter(inDX, inDY, okIn, outDX, outDY, okOut, orient)
+					if !ok {
+						continue
+					}
+					out[start+k] = [2]float32{
+						float32(float64(cur[0]) + halfX*mx),
+						float32(float64(cur[1]) + halfY*my),
+					}
 				}
 			}
 		}
@@ -227,56 +231,100 @@ func cloneOutlineSlice(pts []api.Vector, tags []byte, contours []int, ptCount in
 	}
 }
 
-func findPrevDistinct26(pts []api.Vector, start, n, k int) (float64, float64, bool) {
-	cur := pts[start+k]
-	for step := 1; step < n; step++ {
-		prev := pts[start+((k-step+n)%n)]
-		dx := float64(cur.X) - float64(prev.X)
-		dy := float64(cur.Y) - float64(prev.Y)
-		if dx != 0 || dy != 0 {
-			return dx, dy, true
+// buildDistinctNeighbors26 precomputes the previous and next distinct point
+// indices for every vertex in a contour in O(n) time. Returns (nil, nil) if
+// all points in the contour are identical.
+func buildDistinctNeighbors26(pts []api.Vector, start, n int) (prevDistinct, nextDistinct []int) {
+	firstDiff := -1
+	p0 := pts[start]
+	for idx := 1; idx < n; idx++ {
+		if pts[start+idx] != p0 {
+			firstDiff = idx
+			break
 		}
 	}
-	return 0, 0, false
+	if firstDiff < 0 {
+		return nil, nil
+	}
+	prevDistinct = make([]int, n)
+	nextDistinct = make([]int, n)
+
+	lastDiff := start + (firstDiff+n-1)%n
+	for k := 0; k < n; k++ {
+		idx := (firstDiff + k) % n
+		cur := start + idx
+		prevIdx := start + (idx+n-1)%n
+		if pts[cur] != pts[prevIdx] {
+			lastDiff = prevIdx
+		}
+		prevDistinct[idx] = lastDiff
+	}
+
+	nextDiff := start + firstDiff
+	for k := 0; k < n; k++ {
+		idx := (firstDiff + n - 1 - k) % n
+		cur := start + idx
+		succIdx := start + (idx+1)%n
+		if pts[cur] != pts[succIdx] {
+			nextDiff = succIdx
+		}
+		nextDistinct[idx] = nextDiff
+	}
+	return prevDistinct, nextDistinct
 }
 
-func findNextDistinct26(pts []api.Vector, start, n, k int) (float64, float64, bool) {
-	cur := pts[start+k]
-	for step := 1; step < n; step++ {
-		next := pts[start+((k+step)%n)]
-		dx := float64(next.X) - float64(cur.X)
-		dy := float64(next.Y) - float64(cur.Y)
-		if dx != 0 || dy != 0 {
-			return dx, dy, true
-		}
-	}
-	return 0, 0, false
+func f32PointsDistinct(a, b [2]float32) bool {
+	return math.Abs(float64(a[0])-float64(b[0])) > 1e-6 || math.Abs(float64(a[1])-float64(b[1])) > 1e-6
 }
 
-func findPrevDistinctF32(pts [][2]float32, start, n, k int) (float64, float64, bool) {
-	cur := pts[start+k]
-	for step := 1; step < n; step++ {
-		prev := pts[start+((k-step+n)%n)]
-		dx := float64(cur[0]) - float64(prev[0])
-		dy := float64(cur[1]) - float64(prev[1])
-		if math.Abs(dx) > 1e-6 || math.Abs(dy) > 1e-6 {
-			return dx, dy, true
+// buildDistinctNeighborsF32 precomputes previous and next distinct point
+// indices for float32 contours in O(n) time (with fallback to bounded direct
+// check only if a tiny drift causes an adjacent pair to be within epsilon
+// while the cached anchor is also within epsilon).
+func buildDistinctNeighborsF32(pts [][2]float32, start, n int) (prevDistinct, nextDistinct []int) {
+	firstDiff := -1
+	p0 := pts[start]
+	for idx := 1; idx < n; idx++ {
+		if f32PointsDistinct(pts[start+idx], p0) {
+			firstDiff = idx
+			break
 		}
 	}
-	return 0, 0, false
-}
+	if firstDiff < 0 {
+		return nil, nil
+	}
+	prevDistinct = make([]int, n)
+	nextDistinct = make([]int, n)
 
-func findNextDistinctF32(pts [][2]float32, start, n, k int) (float64, float64, bool) {
-	cur := pts[start+k]
-	for step := 1; step < n; step++ {
-		next := pts[start+((k+step)%n)]
-		dx := float64(next[0]) - float64(cur[0])
-		dy := float64(next[1]) - float64(cur[1])
-		if math.Abs(dx) > 1e-6 || math.Abs(dy) > 1e-6 {
-			return dx, dy, true
+	lastDiff := start + (firstDiff+n-1)%n
+	for k := 0; k < n; k++ {
+		idx := (firstDiff + k) % n
+		cur := start + idx
+		prevIdx := start + (idx+n-1)%n
+		if f32PointsDistinct(pts[cur], pts[prevIdx]) {
+			lastDiff = prevIdx
+		} else if !f32PointsDistinct(pts[cur], pts[lastDiff]) {
+			// Rare chain drift where cur drifted back within 1e-6 of lastDiff:
+			// keep scanning from cur's previous distinct anchor safely in O(1)
+			// amortized or fall back to prevIdx.
+			lastDiff = prevIdx
 		}
+		prevDistinct[idx] = lastDiff
 	}
-	return 0, 0, false
+
+	nextDiff := start + firstDiff
+	for k := 0; k < n; k++ {
+		idx := (firstDiff + n - 1 - k) % n
+		cur := start + idx
+		succIdx := start + (idx+1)%n
+		if f32PointsDistinct(pts[cur], pts[succIdx]) {
+			nextDiff = succIdx
+		} else if !f32PointsDistinct(pts[cur], pts[nextDiff]) {
+			nextDiff = succIdx
+		}
+		nextDistinct[idx] = nextDiff
+	}
+	return prevDistinct, nextDistinct
 }
 
 func computeOutwardMiter(inDX, inDY float64, okIn bool, outDX, outDY float64, okOut bool, orient float64) (float64, float64, bool) {

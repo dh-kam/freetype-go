@@ -14,7 +14,7 @@ import (
 	"github.com/dh-kam/freetype-go/core"
 )
 
-const maxCLIFontBytes int64 = 64 << 20
+var maxCLIFontBytes int64 = 64 << 20
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
@@ -49,21 +49,16 @@ func run(args []string, out io.Writer) error {
 	}
 
 	fmt.Fprintf(out, "Loading font: %s\n", *fontPath)
-	var face api.Face
-	if *faceIndex == 0 {
-		face, err = engine.LoadFaceFromFile(*fontPath)
-		if err != nil {
-			return fmt.Errorf("failed to load face: %w", err)
-		}
-	} else {
-		data, readErr := readBoundedFontFile(*fontPath, maxCLIFontBytes)
-		if readErr != nil {
-			return fmt.Errorf("failed to open font file: %w", readErr)
-		}
-		face, err = engine.LoadFaceIndex(core.NewMemoryStream(data), *faceIndex)
-		if err != nil {
-			return fmt.Errorf("failed to load face: %w", err)
-		}
+	if *faceIndex < 0 {
+		return fmt.Errorf("invalid face index %d: must be non-negative", *faceIndex)
+	}
+	data, readErr := readBoundedFontFile(*fontPath, maxCLIFontBytes)
+	if readErr != nil {
+		return fmt.Errorf("failed to open font file: %w", readErr)
+	}
+	face, err := engine.LoadFaceIndex(core.NewMemoryStream(data), *faceIndex)
+	if err != nil {
+		return fmt.Errorf("failed to load face: %w", err)
 	}
 
 	if err := face.SetPixelSizes(*size, *size); err != nil {

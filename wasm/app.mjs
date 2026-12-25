@@ -853,13 +853,34 @@ function renderFontList() {
   updateActiveFontBar();
 }
 
+function sanitizeFamilyToken(raw) {
+  const cleaned = String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  return cleaned || 'FTGoRef_font';
+}
+
+function buildManifestFontUrl(file) {
+  if (typeof file !== 'string' || !file || file.includes('\0') || file.includes('\\')) {
+    return null;
+  }
+  const segments = file.split('/');
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..' || segment.startsWith('.')) {
+      return null;
+    }
+  }
+  if (!isSupportedFontFile(segments[segments.length - 1])) {
+    return null;
+  }
+  return 'fonts/' + segments.map(encodeURIComponent).join('/');
+}
+
 async function loadFontBytesIntoEngines(id, fontBytes, familyTokenOverride) {
   const meta = globalThis.loadFont(id, fontBytes, 0);
   if (typeof meta === 'string') {
     throw new Error(meta);
   }
 
-  const familyToken = familyTokenOverride || `FTGoRef_${id}`;
+  const familyToken = sanitizeFamilyToken(familyTokenOverride || `FTGoRef_${id}`);
   let fontFace = null;
   let nativeReady = false;
   let nativeError = '';
@@ -889,37 +910,45 @@ async function ensureFallbackFontsLoaded() {
   }
 
   state.fallbackLoadPromise = (async () => {
-    const entries = await Promise.all(
-      FALLBACK_FONT_SPECS.map(async (spec) => {
-        try {
-          const resp = await fetch(spec.url);
-          if (!resp.ok) {
-            throw new Error(`HTTP ${resp.status}`);
+    try {
+      const entries = await Promise.all(
+        FALLBACK_FONT_SPECS.map(async (spec) => {
+          try {
+            const resp = await fetch(spec.url);
+            if (!resp.ok) {
+              throw new Error(`HTTP ${resp.status}`);
+            }
+            const bytes = new Uint8Array(await resp.arrayBuffer());
+            const loaded = await loadFontBytesIntoEngines(spec.id, bytes, spec.familyToken);
+            return {
+              id: spec.id,
+              name: spec.name,
+              url: spec.url,
+              familyToken: loaded.familyToken,
+              fontFace: loaded.fontFace,
+              loaded: true,
+              nativeReady: loaded.nativeReady,
+            };
+          } catch (err) {
+            console.warn(`Fallback font ${spec.name} unavailable:`, err);
+            return null;
           }
-          const bytes = new Uint8Array(await resp.arrayBuffer());
-          const loaded = await loadFontBytesIntoEngines(spec.id, bytes, spec.familyToken);
-          return {
-            id: spec.id,
-            name: spec.name,
-            url: spec.url,
-            familyToken: loaded.familyToken,
-            fontFace: loaded.fontFace,
-            loaded: true,
-            nativeReady: loaded.nativeReady,
-          };
-        } catch (err) {
-          console.warn(`Fallback font ${spec.name} unavailable:`, err);
-          return null;
-        }
-      })
-    );
+        })
+      );
 
-    const ready = entries.filter((e) => e && e.loaded);
-    state.fallbackFonts = ready;
-    if (typeof globalThis.setFallbackFonts === 'function') {
-      globalThis.setFallbackFonts(ready.map((e) => e.id));
+      const ready = entries.filter((e) => e && e.loaded);
+      state.fallbackFonts = ready;
+      if (typeof globalThis.setFallbackFonts === 'function') {
+        globalThis.setFallbackFonts(ready.map((e) => e.id));
+      }
+      if (ready.length === 0) {
+        state.fallbackLoadPromise = null;
+      }
+      return ready;
+    } catch (err) {
+      state.fallbackLoadPromise = null;
+      throw err;
     }
-    return ready;
   })();
 
   return state.fallbackLoadPromise;
@@ -1095,14 +1124,22 @@ async function populateBuiltInCatalog(manifest) {
   const existingIds = new Set(state.fonts.map((f) => f.id));
 
   for (const item of manifest.fonts) {
+    if (!item || typeof item !== 'object' || typeof item.id !== 'string' || !item.id.trim()) {
+      continue;
+    }
+    const fontUrl = buildManifestFontUrl(item.file);
+    if (!fontUrl) {
+      continue;
+    }
     const id = `builtin_${item.id}`;
     if (existingIds.has(id)) continue;
+    existingIds.add(id);
     state.fonts.push({
       id,
       manifestId: item.id,
       name: item.name,
       fileName: item.file,
-      url: `fonts/${item.file}`,
+      url: fontUrl,
       category: normalizeFontCategory(item.category),
       format: item.format || 'WOFF2',
       byteLength: item.byteLength || 0,
@@ -1114,7 +1151,7 @@ async function populateBuiltInCatalog(manifest) {
       loadPromise: null,
       meta: null,
       fontFace: null,
-      familyToken: `FTGoRef_${id}`,
+      familyToken: sanitizeFamilyToken(`FTGoRef_${id}`),
       nativeReady: false,
       nativeError: '',
     });
@@ -1342,7 +1379,7 @@ function renderActiveSpecimen() {
   }
 
   const size = parseInt(els.sizeInput.value, 10);
-  if (!Number.isFinite(size) || size < 1 || size > 4096) {
+  if (!Number.isFinite(size) || size < 1 || size > 512) {
     setStatus('Enter a valid pixel size (8–512).', true);
     return;
   }

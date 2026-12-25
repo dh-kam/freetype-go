@@ -64,6 +64,8 @@ func DecryptEexec(data []byte, r uint16) []byte {
 	return result
 }
 
+const maxType1Tokens = 262144
+
 // Token represents a PostScript token.
 type Token struct {
 	Type  string
@@ -74,7 +76,7 @@ type Token struct {
 func Lexer(data []byte) []Token {
 	var tokens []Token
 	i := 0
-	for i < len(data) {
+	for i < len(data) && len(tokens) < maxType1Tokens {
 		c := data[i]
 		if unicode.IsSpace(rune(c)) {
 			i++

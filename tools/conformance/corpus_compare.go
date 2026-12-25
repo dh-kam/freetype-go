@@ -186,7 +186,11 @@ func compareCorpusFont(opts corpusCompareOptions, fontPath string, index int, re
 
 	if opts.OutputDir != "" {
 		stem := fmt.Sprintf("%02d-%s", index+1, sanitizeFileStem(strings.TrimSuffix(res.FontName, filepath.Ext(res.FontName))))
-		refPath := filepath.Join(opts.OutputDir, stem+batchEngineSuffix(opts.ReferenceEngine))
+		refSuffix := batchEngineSuffix(opts.ReferenceEngine)
+		if opts.ReferenceEngine == "go" {
+			refSuffix = ".ref.go.json"
+		}
+		refPath := filepath.Join(opts.OutputDir, stem+refSuffix)
 		candPath := filepath.Join(opts.OutputDir, stem+".go.json")
 		if err := writeDump(refDump, refPath, io.Discard); err != nil {
 			res.Status = "ERROR"
@@ -329,12 +333,40 @@ func printCorpusCompareReport(w io.Writer, report corpusCompareReport) {
 }
 
 func writeCorpusCompareReportJSON(report corpusCompareReport, path string) error {
+	if err := ensureNotSymlinkTarget(path); err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
-	return os.WriteFile(path, data, 0o644)
+	tmpFile, err := os.CreateTemp(filepath.Dir(path), ".ftgo-report-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := ensureNotSymlinkTarget(path); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func parseCorpusCompareOptions(args []string, output io.Writer) (corpusCompareOptions, error) {
@@ -390,6 +422,9 @@ func parseCorpusCompareOptions(args []string, output io.Writer) (corpusCompareOp
 	opts.ReferenceEngine = engine
 	if opts.Limit <= 0 {
 		return opts, errors.New("-limit must be positive")
+	}
+	if opts.FaceIndex < 0 || opts.FaceIndex > maxFaceIndex {
+		return opts, fmt.Errorf("invalid -face index %d: must be in [0, %d]", opts.FaceIndex, maxFaceIndex)
 	}
 	if opts.Compare.MetricTolerance < 0 || opts.Compare.PointTolerance < 0 {
 		return opts, errors.New("tolerances must be non-negative")

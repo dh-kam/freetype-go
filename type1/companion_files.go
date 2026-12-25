@@ -178,6 +178,10 @@ func ReadCompanionMetricsForFont(fontPath string, encoding [256]string) (*Compan
 	if err != nil {
 		return nil, err
 	}
+	return readCompanionMetricsForSplitPath(dir, baseStem, encoding)
+}
+
+func readCompanionMetricsForSplitPath(dir, baseStem string, encoding [256]string) (*CompanionMetrics, error) {
 	metrics := &CompanionMetrics{Encoding: encoding}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -226,8 +230,12 @@ func readCompanionMetricsForStream(stream interface{}, encoding [256]string) (*C
 	if fontPath == "" {
 		return nil, false, nil
 	}
+	dir, baseStem, err := splitCompanionFontPath(fontPath)
+	if err != nil {
+		return nil, false, nil
+	}
 
-	metrics, err := ReadCompanionMetricsForFont(fontPath, encoding)
+	metrics, err := readCompanionMetricsForSplitPath(dir, baseStem, encoding)
 	if err != nil {
 		return nil, true, err
 	}
@@ -293,7 +301,7 @@ func readAFMFile(path string) (*AFM, error) {
 	if err := validateExplicitCompanionPath(path, "AFM"); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(path)
+	f, err := openExplicitCompanionFileHandle(path)
 	if err != nil {
 		return nil, fmt.Errorf("type1: open AFM companion metrics %q: %w", path, err)
 	}
@@ -314,7 +322,7 @@ func readPFMFile(path string) (*PFM, error) {
 	if err := validateExplicitCompanionPath(path, "PFM"); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(path)
+	f, err := openExplicitCompanionFileHandle(path)
 	if err != nil {
 		return nil, fmt.Errorf("type1: open PFM companion metrics %q: %w", path, err)
 	}
@@ -361,9 +369,9 @@ func openDiscoveredCompanionFile(root *os.Root, dir, baseStem, ext string, maxBy
 		if !linfo.Mode().IsRegular() {
 			continue
 		}
-		f, err := root.Open(name)
+		f, err := openDiscoveredCompanionFileHandle(root, name)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) || isSymlinkOpenError(err) {
 				continue
 			}
 			return nil, "", fmt.Errorf("type1: open %s companion metrics %q: %w", kind, fullPath, err)
@@ -384,25 +392,6 @@ func openDiscoveredCompanionFile(root *os.Root, dir, baseStem, ext string, maxBy
 		return f, fullPath, nil
 	}
 	return nil, "", nil
-}
-
-func discoverCompanionMetricFile(stem, ext string) (string, error) {
-	base := filepath.Base(stem)
-	if stem == "" || strings.HasSuffix(stem, string(os.PathSeparator)) || strings.HasSuffix(stem, "/") || base == "" || base == "." || base == ".." {
-		return "", fmt.Errorf("type1: invalid companion metrics stem %q", stem)
-	}
-	for _, path := range companionMetricFileCandidates(stem, ext) {
-		info, err := os.Lstat(path)
-		if err == nil {
-			if !info.Mode().IsRegular() {
-				continue
-			}
-			return path, nil
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("type1: probe companion metrics %q: %w", path, err)
-		}
-	}
-	return "", nil
 }
 
 func companionMetricFileCandidates(stem, ext string) []string {

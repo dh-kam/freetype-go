@@ -405,11 +405,46 @@ const (
 	cmapFormat2MinSize    = cmapFormat2HeaderSize + 8
 	cmapFormat8Is32Size   = 8192
 	cmapFormat8HeaderSize = 12 + cmapFormat8Is32Size + 4
+	maxCMapTotalEntries   = 2 << 20
+	maxCMapTotalBytes     = 32 << 20
 )
 
+var errCMapParseBudgetExceeded = errors.New("cmap table exceeds maximum parse budget")
+
+type cmapParseBudget struct {
+	remainingEntries int
+	remainingBytes   int64
+}
+
+func newCMapParseBudget() cmapParseBudget {
+	return cmapParseBudget{
+		remainingEntries: maxCMapTotalEntries,
+		remainingBytes:   maxCMapTotalBytes,
+	}
+}
+
+func (b *cmapParseBudget) consume(entries int, allocBytes int64) error {
+	if b == nil {
+		return nil
+	}
+	if entries < 0 || allocBytes < 0 || entries > b.remainingEntries || allocBytes > b.remainingBytes {
+		return errCMapParseBudgetExceeded
+	}
+	b.remainingEntries -= entries
+	b.remainingBytes -= allocBytes
+	return nil
+}
+
 func parseCMap(s api.Stream) (CMap, error) {
-	if s.Size() < 4 {
+	if s == nil {
+		return nil, errors.New("cmap table stream is nil")
+	}
+	size := s.Size()
+	if size < 4 {
 		return nil, errors.New("cmap table too short")
+	}
+	if size > maxSFNTTableStreamBytes {
+		return nil, fmt.Errorf("cmap table size %d exceeds maximum allowed table size", size)
 	}
 
 	numTables, err := readUint16(s, 2)
@@ -417,20 +452,21 @@ func parseCMap(s api.Stream) (CMap, error) {
 		return nil, err
 	}
 
-	if s.Size() < 4+int64(numTables)*8 {
+	if size < 4+int64(numTables)*8 {
 		return nil, errors.New("cmap table too short for encoding records")
 	}
 
-	type cachedCMapSubtable struct {
-		cmap CMap
-		err  error
-	}
-	parsedByOffset := make(map[uint32]cachedCMapSubtable)
+	// parsedOffsets tracks lightweight status (true = failed, false = parsed)
+	// without retaining superseded CMap allocations live on the heap.
+	parsedOffsets := make(map[uint32]bool)
 	const maxUniqueParsedCMapSubtables = 64
+	budget := newCMapParseBudget()
 
 	var bestCMap CMap
+	var bestCMapOffset uint32
 	bestScore := -1
 	var bestVariation *CMapFormat14
+	var bestVariationOffset uint32
 	bestVariationScore := -1
 
 	for i := 0; i < int(numTables); i++ {
@@ -455,19 +491,55 @@ func parseCMap(s api.Stream) (CMap, error) {
 			continue
 		}
 
-		var cmap CMap
-		if cached, ok := parsedByOffset[offset]; ok {
-			cmap, err = cached.cmap, cached.err
-		} else {
-			if len(parsedByOffset) >= maxUniqueParsedCMapSubtables {
-				continue
-			}
-			cmap, err = parseCMapSubtable(s, int64(offset))
-			parsedByOffset[offset] = cachedCMapSubtable{cmap: cmap, err: err}
-		}
-		if err != nil {
+		onlyFormat2 := isFormat2Candidate
+		onlyFormat14 := isFormat14Candidate && score <= bestScore
+		if onlyFormat2 && bestScore >= 0 {
 			continue
 		}
+		if onlyFormat14 && score <= bestVariationScore {
+			continue
+		}
+
+		if failed, seen := parsedOffsets[offset]; seen && failed {
+			continue
+		}
+
+		format, err := readUint16(s, int64(offset))
+		if err != nil {
+			parsedOffsets[offset] = true
+			continue
+		}
+		if onlyFormat2 && format != 2 {
+			continue
+		}
+		if onlyFormat14 && format != 14 {
+			continue
+		}
+		if format == 14 && score <= bestVariationScore {
+			continue
+		}
+
+		var cmap CMap
+		if bestCMap != nil && offset == bestCMapOffset {
+			cmap = bestCMap
+		} else if bestVariation != nil && offset == bestVariationOffset {
+			cmap = bestVariation
+		} else {
+			_, seen := parsedOffsets[offset]
+			if !seen && len(parsedOffsets) >= maxUniqueParsedCMapSubtables {
+				continue
+			}
+			cmap, err = parseCMapSubtableWithBudget(s, int64(offset), &budget)
+			if err != nil {
+				if errors.Is(err, errCMapParseBudgetExceeded) {
+					return nil, err
+				}
+				parsedOffsets[offset] = true
+				continue
+			}
+			parsedOffsets[offset] = false
+		}
+
 		if score < 0 {
 			if _, ok := cmap.(*CMapFormat2); ok && isCMapFormat2Encoding(platformID, encodingID) {
 				score = 0
@@ -476,12 +548,14 @@ func parseCMap(s api.Stream) (CMap, error) {
 		if variation, ok := cmap.(*CMapFormat14); ok {
 			if score > bestVariationScore {
 				bestVariation = variation
+				bestVariationOffset = offset
 				bestVariationScore = score
 			}
 			continue
 		}
 		if score > bestScore {
 			bestCMap = cmap
+			bestCMapOffset = offset
 			bestScore = score
 		}
 	}
@@ -534,6 +608,17 @@ func isCMapFormat2Encoding(platformID uint16, encodingID uint16) bool {
 }
 
 func parseCMapSubtable(s api.Stream, offset int64) (CMap, error) {
+	budget := newCMapParseBudget()
+	return parseCMapSubtableWithBudget(s, offset, &budget)
+}
+
+func parseCMapSubtableWithBudget(s api.Stream, offset int64, budget *cmapParseBudget) (CMap, error) {
+	if s == nil {
+		return nil, errors.New("cmap table stream is nil")
+	}
+	if s.Size() > maxSFNTTableStreamBytes {
+		return nil, fmt.Errorf("cmap table size %d exceeds maximum allowed table size", s.Size())
+	}
 	format, err := readUint16(s, offset)
 	if err != nil {
 		return nil, err
@@ -546,6 +631,9 @@ func parseCMapSubtable(s api.Stream, offset int64) (CMap, error) {
 			return nil, err
 		}
 		if err := checkCMapSubtableLength(s, offset, uint32(length), 262, "cmap format 0"); err != nil {
+			return nil, err
+		}
+		if err := budget.consume(256, 256); err != nil {
 			return nil, err
 		}
 		var m CMapFormat0
@@ -595,11 +683,15 @@ func parseCMapSubtable(s api.Stream, offset int64) (CMap, error) {
 		if (uint32(length)-glyphArrayOffset)%2 != 0 {
 			return nil, errors.New("cmap format 2 glyph array has odd byte length")
 		}
+		glyphCount := int((uint32(length) - glyphArrayOffset) / 2)
+		if err := budget.consume(subHeaderCountInt+glyphCount, 512+int64(subHeaderCountInt)*16+int64(glyphCount)*2); err != nil {
+			return nil, err
+		}
 
 		m := &CMapFormat2{
 			SubHeaderKeys: subHeaderKeys,
 			SubHeaders:    make([]CMapFormat2SubHeader, subHeaderCountInt),
-			GlyphIdArray:  make([]uint16, int((uint32(length)-glyphArrayOffset)/2)),
+			GlyphIdArray:  make([]uint16, glyphCount),
 		}
 		for i := 0; i < subHeaderCountInt; i++ {
 			subHeaderOffset := offset + cmapFormat2HeaderSize + int64(i*8)
@@ -669,6 +761,9 @@ func parseCMapSubtable(s api.Stream, offset int64) (CMap, error) {
 		if !cmapItemsFit(uint32(length), 10, 2, uint32(entryCount)) {
 			return nil, errors.New("cmap format 6 too short for glyph array")
 		}
+		if err := budget.consume(int(entryCount), int64(entryCount)*2); err != nil {
+			return nil, err
+		}
 
 		m := &CMapFormat6{
 			FirstCode:    firstCode,
@@ -700,6 +795,10 @@ func parseCMapSubtable(s api.Stream, offset int64) (CMap, error) {
 		segCount := int(segCountX2 / 2)
 		if !cmapItemsFit(uint32(length), 16, 8, uint32(segCount)) {
 			return nil, errors.New("cmap format 4 too short for segment arrays")
+		}
+		glyphIdArraySize := (int(length) - (16 + segCount*8)) / 2
+		if err := budget.consume(segCount*4+glyphIdArraySize, int64(segCount)*8+int64(glyphIdArraySize)*2); err != nil {
+			return nil, err
 		}
 
 		m := &CMapFormat4{
@@ -736,7 +835,6 @@ func parseCMapSubtable(s api.Stream, offset int64) (CMap, error) {
 			}
 		}
 
-		glyphIdArraySize := (int(length) - (16 + segCount*8)) / 2
 		if glyphIdArraySize > 0 {
 			m.glyphIdArray = make([]uint16, glyphIdArraySize)
 			for i := 0; i < glyphIdArraySize; i++ {
@@ -769,6 +867,9 @@ func parseCMapSubtable(s api.Stream, offset int64) (CMap, error) {
 		}
 		groupCount, err := cmapCountToInt(numGroups)
 		if err != nil {
+			return nil, err
+		}
+		if err := budget.consume(groupCount+256, cmapFormat8Is32Size+int64(groupCount)*12); err != nil {
 			return nil, err
 		}
 
@@ -835,6 +936,9 @@ func parseCMapSubtable(s api.Stream, offset int64) (CMap, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := budget.consume(count, int64(count)*2); err != nil {
+			return nil, err
+		}
 
 		m := &CMapFormat10{
 			StartCharCode: startCharCode,
@@ -865,6 +969,9 @@ func parseCMapSubtable(s api.Stream, offset int64) (CMap, error) {
 		}
 		groupCount, err := cmapCountToInt(numGroups)
 		if err != nil {
+			return nil, err
+		}
+		if err := budget.consume(groupCount, int64(groupCount)*12); err != nil {
 			return nil, err
 		}
 
@@ -915,6 +1022,9 @@ func parseCMapSubtable(s api.Stream, offset int64) (CMap, error) {
 		}
 		groupCount, err := cmapCountToInt(numGroups)
 		if err != nil {
+			return nil, err
+		}
+		if err := budget.consume(groupCount, int64(groupCount)*12); err != nil {
 			return nil, err
 		}
 
@@ -969,6 +1079,9 @@ func parseCMapSubtable(s api.Stream, offset int64) (CMap, error) {
 		if recordCount > maxCMap14TotalEntries {
 			return nil, errors.New("cmap format 14 exceeds maximum entry limit")
 		}
+		if err := budget.consume(recordCount, int64(recordCount)*56); err != nil {
+			return nil, err
+		}
 
 		m := &CMapFormat14{
 			VariationSelectors: make([]CMapVariationSelectorRecord, recordCount),
@@ -1006,7 +1119,7 @@ func parseCMapSubtable(s api.Stream, offset int64) (CMap, error) {
 				if cached, ok := defaultCache[defaultOffset]; ok {
 					record.DefaultUVS = cached
 				} else {
-					ranges, err := parseCMap14DefaultUVS(s, offset, length, defaultOffset, &remainingEntries)
+					ranges, err := parseCMap14DefaultUVSWithBudget(s, offset, length, defaultOffset, &remainingEntries, budget)
 					if err != nil {
 						return nil, err
 					}
@@ -1018,7 +1131,7 @@ func parseCMapSubtable(s api.Stream, offset int64) (CMap, error) {
 				if cached, ok := nonDefaultCache[nonDefaultOffset]; ok {
 					record.NonDefaultUVS = cached
 				} else {
-					mappings, err := parseCMap14NonDefaultUVS(s, offset, length, nonDefaultOffset, &remainingEntries)
+					mappings, err := parseCMap14NonDefaultUVSWithBudget(s, offset, length, nonDefaultOffset, &remainingEntries, budget)
 					if err != nil {
 						return nil, err
 					}
@@ -1067,6 +1180,10 @@ const (
 )
 
 func parseCMap14DefaultUVS(s api.Stream, cmapOffset int64, cmapLength uint32, tableOffset uint32, remainingEntries *int) ([]CMapDefaultUVSRange, error) {
+	return parseCMap14DefaultUVSWithBudget(s, cmapOffset, cmapLength, tableOffset, remainingEntries, nil)
+}
+
+func parseCMap14DefaultUVSWithBudget(s api.Stream, cmapOffset int64, cmapLength uint32, tableOffset uint32, remainingEntries *int, budget *cmapParseBudget) ([]CMapDefaultUVSRange, error) {
 	offset, available, err := checkedCMap14SubtableOffset(cmapOffset, cmapLength, tableOffset, 4, "cmap format 14 default UVS table")
 	if err != nil {
 		return nil, err
@@ -1087,6 +1204,9 @@ func parseCMap14DefaultUVS(s api.Stream, cmapOffset int64, cmapLength uint32, ta
 			return nil, errors.New("cmap format 14 exceeds maximum entry limit")
 		}
 		*remainingEntries -= rangeCount
+	}
+	if err := budget.consume(rangeCount, int64(rangeCount)*8); err != nil {
+		return nil, err
 	}
 
 	ranges := make([]CMapDefaultUVSRange, rangeCount)
@@ -1118,6 +1238,10 @@ func parseCMap14DefaultUVS(s api.Stream, cmapOffset int64, cmapLength uint32, ta
 }
 
 func parseCMap14NonDefaultUVS(s api.Stream, cmapOffset int64, cmapLength uint32, tableOffset uint32, remainingEntries *int) ([]CMapNonDefaultUVSMapping, error) {
+	return parseCMap14NonDefaultUVSWithBudget(s, cmapOffset, cmapLength, tableOffset, remainingEntries, nil)
+}
+
+func parseCMap14NonDefaultUVSWithBudget(s api.Stream, cmapOffset int64, cmapLength uint32, tableOffset uint32, remainingEntries *int, budget *cmapParseBudget) ([]CMapNonDefaultUVSMapping, error) {
 	offset, available, err := checkedCMap14SubtableOffset(cmapOffset, cmapLength, tableOffset, 4, "cmap format 14 non-default UVS table")
 	if err != nil {
 		return nil, err
@@ -1138,6 +1262,9 @@ func parseCMap14NonDefaultUVS(s api.Stream, cmapOffset int64, cmapLength uint32,
 			return nil, errors.New("cmap format 14 exceeds maximum entry limit")
 		}
 		*remainingEntries -= mappingCount
+	}
+	if err := budget.consume(mappingCount, int64(mappingCount)*8); err != nil {
+		return nil, err
 	}
 
 	mappings := make([]CMapNonDefaultUVSMapping, mappingCount)

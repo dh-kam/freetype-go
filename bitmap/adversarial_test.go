@@ -373,3 +373,100 @@ func TestFNT_RejectsTruncatedOffsetsUnsupportedVersionsAndCumulativeOOM(t *testi
 		wg.Wait()
 	})
 }
+
+type repeatingLineReader struct {
+	line []byte
+	off  int
+}
+
+func (r *repeatingLineReader) Read(p []byte) (int, error) {
+	n := 0
+	for n < len(p) {
+		copied := copy(p[n:], r.line[r.off:])
+		n += copied
+		r.off += copied
+		if r.off == len(r.line) {
+			r.off = 0
+		}
+	}
+	return n, nil
+}
+
+func TestParseBDF_RejectsOversizedStream(t *testing.T) {
+	// Infinite stream of 4KB blank lines must stop and fail once maxBitmapStreamBytes is exceeded.
+	line := append(bytes.Repeat([]byte{' '}, 4095), '\n')
+	if _, err := ParseBDF(&repeatingLineReader{line: line}); err == nil {
+		t.Fatal("expected ParseBDF to reject stream exceeding maxBitmapStreamBytes")
+	}
+}
+
+func TestPCF_ConcurrentGetBitmapsRaceSafe(t *testing.T) {
+	var nilPCF *PCF
+	if _, err := nilPCF.GetBitmaps(); err == nil {
+		t.Fatal("expected nil PCF GetBitmaps to return error")
+	}
+
+	// Build a minimal valid PCF with 2 glyphs and call GetBitmaps concurrently.
+	const glyphCount = 2
+	buf := new(bytes.Buffer)
+	buf.Write([]byte{0x01, 'p', 'c', 'f'})
+	binary.Write(buf, binary.LittleEndian, uint32(2))
+
+	metricsOffset := uint32(4 + 4 + 2*16)
+	metricsSize := uint32(4 + 4 + glyphCount*12)
+	bitmapsOffset := metricsOffset + metricsSize
+	bitmapsSize := uint32(4 + 4 + glyphCount*4 + 16 + 8)
+
+	binary.Write(buf, binary.LittleEndian, uint32(PCF_METRICS))
+	binary.Write(buf, binary.LittleEndian, uint32(PCF_DEFAULT_FORMAT))
+	binary.Write(buf, binary.LittleEndian, metricsSize)
+	binary.Write(buf, binary.LittleEndian, metricsOffset)
+
+	binary.Write(buf, binary.LittleEndian, uint32(PCF_BITMAPS))
+	binary.Write(buf, binary.LittleEndian, uint32(PCF_DEFAULT_FORMAT))
+	binary.Write(buf, binary.LittleEndian, bitmapsSize)
+	binary.Write(buf, binary.LittleEndian, bitmapsOffset)
+
+	binary.Write(buf, binary.LittleEndian, uint32(PCF_DEFAULT_FORMAT))
+	binary.Write(buf, binary.LittleEndian, uint32(glyphCount))
+	for i := 0; i < glyphCount; i++ {
+		binary.Write(buf, binary.LittleEndian, int16(0)) // Left
+		binary.Write(buf, binary.LittleEndian, int16(4)) // Right
+		binary.Write(buf, binary.LittleEndian, int16(4)) // Width
+		binary.Write(buf, binary.LittleEndian, int16(4)) // Ascent
+		binary.Write(buf, binary.LittleEndian, int16(0)) // Descent
+		binary.Write(buf, binary.LittleEndian, int16(0)) // Attr
+	}
+
+	binary.Write(buf, binary.LittleEndian, uint32(PCF_DEFAULT_FORMAT))
+	binary.Write(buf, binary.LittleEndian, uint32(glyphCount))
+	binary.Write(buf, binary.LittleEndian, uint32(0))
+	binary.Write(buf, binary.LittleEndian, uint32(4))
+	for i := 0; i < 4; i++ {
+		binary.Write(buf, binary.LittleEndian, uint32(8))
+	}
+	buf.Write([]byte{0xFF, 0x81, 0x81, 0xFF, 0x0F, 0x09, 0x09, 0x0F})
+
+	pcf, err := ParsePCF(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("ParsePCF failed: %v", err)
+	}
+	// Reset fileSize to also exercise lazy streamSizeLocked under concurrent load.
+	pcf.fileSize = 0
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				bms, err := pcf.GetBitmaps()
+				if err != nil || len(bms) != glyphCount {
+					t.Errorf("concurrent GetBitmaps failed: (%d, %v)", len(bms), err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}

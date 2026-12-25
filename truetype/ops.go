@@ -1487,6 +1487,7 @@ func (e *ExecutionEnv) Step(opcode byte) error {
 			return nil
 		}
 		res := e.CallStack[lastIdx]
+		e.CallStack[lastIdx] = CallRecord{}
 		e.CallStack = e.CallStack[:lastIdx]
 		e.IP = res.ReturnIP
 		e.Code = res.ReturnCode

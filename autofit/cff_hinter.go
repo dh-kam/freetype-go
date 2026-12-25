@@ -419,8 +419,26 @@ func cf2ScalePoint16(pt26Dot6FU, scale16 int32) int32 {
 	return cf2MulFix(pt26Dot6FU<<10, scale16)
 }
 
+func cf2IsFinite64(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func cf2FloatToFixed16(fu float64) int32 {
+	if !cf2IsFinite64(fu) {
+		return 0
+	}
+	v := math.Round(fu * 65536.0)
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if v < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(v)
+}
+
 func cf2ScaleFU16(fu float64, scale16 int32) int32 {
-	fu16 := int32(math.Round(fu * 65536.0))
+	fu16 := cf2FloatToFixed16(fu)
 	return cf2MulFix(fu16, scale16)
 }
 
@@ -479,7 +497,7 @@ type cf2HintEdge16 struct {
 // applies vertical-only Adobe CFF hinting (BlueValues/OtherBlues with small-size
 // boost, CJK LanguageGroup=1 em-box hints, hstem/ghost stems, and hintmask spans).
 func ScaleAndHintCFFOutline(outline api.Outline, params *CFFHintParams) error {
-	if outline == nil || params == nil || params.UnitsPerEm <= 0 {
+	if outline == nil || params == nil || params.UnitsPerEm <= 0 || params.XPPEM <= 0 || params.YPPEM <= 0 {
 		return nil
 	}
 	points := outline.GetPoints()
@@ -525,14 +543,17 @@ func ScaleAndHintCFFOutline(outline api.Outline, params *CFFHintParams) error {
 	}
 	stems := make([]cf2Stem16, 0, len(rawHStems))
 	for _, hs := range rawHStems {
+		if !cf2IsFinite64(hs.Y) || !cf2IsFinite64(hs.DY) {
+			continue
+		}
 		var ghostKind int8
 		if hs.DY == -20 {
 			ghostKind = -20
 		} else if hs.DY == -21 {
 			ghostKind = -21
 		}
-		bCS16 := int32(math.Round(hs.Y * 65536.0))
-		tCS16 := int32(math.Round((hs.Y + hs.DY) * 65536.0))
+		bCS16 := cf2FloatToFixed16(hs.Y)
+		tCS16 := cf2FloatToFixed16(hs.Y + hs.DY)
 		stems = append(stems, cf2Stem16{
 			bottomCS16: bCS16,
 			topCS16:    tCS16,
@@ -587,15 +608,15 @@ func ScaleAndHintCFFOutline(outline api.Outline, params *CFFHintParams) error {
 
 func prepareCF2Blues16(params *CFFHintParams, yScale16 int32) cf2Blues16 {
 	blueScale := params.BlueScale
-	if blueScale <= 0 {
+	if !cf2IsFinite64(blueScale) || blueScale <= 0 {
 		blueScale = 0.039625
 	}
 	blueShiftFU := params.BlueShift
-	if blueShiftFU < 0 {
+	if !cf2IsFinite64(blueShiftFU) || blueShiftFU < 0 {
 		blueShiftFU = 0
 	}
 	blueFuzzFU := params.BlueFuzz
-	if blueFuzzFU < 0 {
+	if !cf2IsFinite64(blueFuzzFU) || blueFuzzFU < 0 {
 		blueFuzzFU = 0
 	}
 
@@ -637,10 +658,16 @@ func prepareCF2Blues16(params *CFFHintParams, yScale16 int32) cf2Blues16 {
 	appendZones := func(vals []float64, allBottom bool) {
 		var cur float64
 		for i := 0; i+1 < len(vals) && len(blues.zones) < cf2MaxBlueZones; i += 2 {
+			if !cf2IsFinite64(vals[i]) || !cf2IsFinite64(vals[i+1]) {
+				break
+			}
 			cur += vals[i]
 			loFU := cur
 			cur += vals[i+1]
 			hiFU := cur
+			if !cf2IsFinite64(loFU) || !cf2IsFinite64(hiFU) {
+				break
+			}
 			isBottom := allBottom || i == 0
 			var flatFU, overFU float64
 			if isBottom {

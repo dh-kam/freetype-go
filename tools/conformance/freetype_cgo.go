@@ -19,46 +19,79 @@ package main
 #endif
 
 static long ftgo_face_num_faces(FT_Face face) {
+	if (face == NULL) {
+		return 0;
+	}
 	return face->num_faces;
 }
 
 static long ftgo_face_num_glyphs(FT_Face face) {
+	if (face == NULL) {
+		return 0;
+	}
 	return face->num_glyphs;
 }
 
 static unsigned short ftgo_face_units_per_em(FT_Face face) {
+	if (face == NULL) {
+		return 0;
+	}
 	return face->units_per_EM;
 }
 
 static long ftgo_metric_hori_advance(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
 	return face->glyph->metrics.horiAdvance;
 }
 
 static long ftgo_metric_width(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
 	return face->glyph->metrics.width;
 }
 
 static long ftgo_metric_height(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
 	return face->glyph->metrics.height;
 }
 
 static long ftgo_metric_hori_bearing_x(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
 	return face->glyph->metrics.horiBearingX;
 }
 
 static long ftgo_metric_hori_bearing_y(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
 	return face->glyph->metrics.horiBearingY;
 }
 
 static long ftgo_metric_vert_bearing_x(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
 	return face->glyph->metrics.vertBearingX;
 }
 
 static long ftgo_metric_vert_bearing_y(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
 	return face->glyph->metrics.vertBearingY;
 }
 
 static long ftgo_metric_vert_advance(FT_Face face) {
+	if (face == NULL || face->glyph == NULL) {
+		return 0;
+	}
 	return face->glyph->metrics.vertAdvance;
 }
 
@@ -224,11 +257,29 @@ import (
 
 const maxFreeTypeBitmapBytes uint64 = 64 << 20
 
+func clampCLongToInt32(v C.long) int32 {
+	val := int64(v)
+	if val > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if val < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(val)
+}
+
 func buildFreeTypeDump(opts dumpOptions) (*Dump, error) {
-	source, err := buildSourceInfo(opts.FontPath)
+	if opts.FaceIndex < 0 || opts.FaceIndex > maxFaceIndex {
+		return nil, fmt.Errorf("invalid face index %d: must be in [0, %d]", opts.FaceIndex, maxFaceIndex)
+	}
+	data, err := readBoundedRegularFile(opts.FontPath, maxConformanceFontBytes)
 	if err != nil {
 		return nil, err
 	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("font file %q is empty", opts.FontPath)
+	}
+	source := buildSourceInfoFromBytes(opts.FontPath, data)
 
 	var library C.FT_Library
 	if code := C.FT_Init_FreeType(&library); code != 0 {
@@ -236,17 +287,27 @@ func buildFreeTypeDump(opts dumpOptions) (*Dump, error) {
 	}
 	defer C.FT_Done_FreeType(library)
 
-	path := C.CString(opts.FontPath)
-	defer C.free(unsafe.Pointer(path))
+	cFontData := C.CBytes(data)
+	defer C.free(cFontData)
 
 	var face C.FT_Face
-	if code := C.FT_New_Face(library, path, C.FT_Long(opts.FaceIndex), &face); code != 0 {
-		return nil, fmt.Errorf("FT_New_Face(%q, %d) failed: %d", opts.FontPath, opts.FaceIndex, int(code))
+	if code := C.FT_New_Memory_Face(
+		library,
+		(*C.FT_Byte)(cFontData),
+		C.FT_Long(len(data)),
+		C.FT_Long(opts.FaceIndex),
+		&face,
+	); code != 0 {
+		return nil, fmt.Errorf("FT_New_Memory_Face(%q, %d) failed: %d", opts.FontPath, opts.FaceIndex, int(code))
 	}
 	defer C.FT_Done_Face(face)
 	_ = C.FT_Select_Charmap(face, C.FT_ENCODING_UNICODE)
 
 	selections, charmap := resolveFreeTypeSelections(face, opts)
+	if err := checkDumpMatrixWorkCap(len(opts.LoadFlags), len(opts.RenderModes), len(opts.PPEMs), len(selections)); err != nil {
+		return nil, err
+	}
+
 	dump := newDump("freetype", freeTypeVersion(library), source, opts, FaceInfo{
 		FaceIndex:  opts.FaceIndex,
 		NumFaces:   int(C.ftgo_face_num_faces(face)),
@@ -263,6 +324,11 @@ func buildFreeTypeDump(opts dumpOptions) (*Dump, error) {
 					LoadFlags:  loadFlags.Name,
 					RenderMode: renderMode.Name,
 					Glyphs:     []GlyphRecord{},
+				}
+				if ppem.X <= 0 || ppem.X > maxPPEMValue || ppem.Y <= 0 || ppem.Y > maxPPEMValue {
+					sizeDump.Error = fmt.Sprintf("invalid ppem %dx%d: must be in [1, %d]", ppem.X, ppem.Y, maxPPEMValue)
+					dump.Sizes = append(dump.Sizes, sizeDump)
+					continue
 				}
 				if code := C.FT_Set_Pixel_Sizes(face, C.FT_UInt(ppem.X), C.FT_UInt(ppem.Y)); code != 0 {
 					sizeDump.Error = fmt.Sprintf("FT_Set_Pixel_Sizes failed: %d", int(code))
@@ -323,11 +389,21 @@ func resolveFreeTypeSelections(face C.FT_Face, opts dumpOptions) ([]glyphSelecti
 func dumpFreeTypeGlyph(face C.FT_Face, sel glyphSelection, loadFlags loadFlagSpec, renderMode renderModeSpec, includeBitmapBuffer bool) GlyphRecord {
 	record := GlyphRecord{
 		GlyphIndex: sel.GlyphIndex,
-		GlyphName:  dumpFreeTypeGlyphName(face, sel.GlyphIndex),
 		Chars:      sel.Chars,
 		Outline:    OutlineRecord{Available: false},
 		Bitmap:     BitmapRecord{Available: false},
 	}
+
+	if sel.GlyphIndex < 0 || int64(sel.GlyphIndex) > math.MaxUint32 {
+		err := fmt.Sprintf("invalid glyph index %d: out of uint32 range", sel.GlyphIndex)
+		record.LoadError = err
+		record.Metrics = MetricsRecord{Available: false, Error: err}
+		record.Outline.Error = err
+		record.Bitmap.Error = err
+		return record
+	}
+
+	record.GlyphName = dumpFreeTypeGlyphName(face, sel.GlyphIndex)
 
 	if code := C.FT_Load_Glyph(face, C.FT_UInt(sel.GlyphIndex), freeTypeLoadFlags(loadFlags)); code != 0 {
 		err := fmt.Sprintf("FT_Load_Glyph failed: %d", int(code))
@@ -340,8 +416,8 @@ func dumpFreeTypeGlyph(face C.FT_Face, sel glyphSelection, loadFlags loadFlagSpe
 
 	record.Metrics = MetricsRecord{
 		Available: true,
-		Advance:   int32(C.ftgo_metric_hori_advance(face)),
-		LSB:       int32(C.ftgo_metric_hori_bearing_x(face)),
+		Advance:   clampCLongToInt32(C.ftgo_metric_hori_advance(face)),
+		LSB:       clampCLongToInt32(C.ftgo_metric_hori_bearing_x(face)),
 	}
 	record.SlotMetrics = dumpFreeTypeSlotMetrics(face)
 	record.Format = freeTypeGlyphFormatName(face)
@@ -360,6 +436,9 @@ func dumpFreeTypeGlyph(face C.FT_Face, sel glyphSelection, loadFlags loadFlagSpe
 }
 
 func dumpFreeTypeGlyphName(face C.FT_Face, glyphIndex int) string {
+	if glyphIndex < 0 || int64(glyphIndex) > math.MaxUint32 {
+		return ""
+	}
 	var buf [128]C.char
 	if code := C.ftgo_get_glyph_name(face, C.FT_UInt(glyphIndex), &buf[0], C.FT_UInt(len(buf))); code != 0 {
 		return ""
@@ -370,14 +449,14 @@ func dumpFreeTypeGlyphName(face C.FT_Face, glyphIndex int) string {
 
 func dumpFreeTypeSlotMetrics(face C.FT_Face) *SlotMetricsRecord {
 	return slotMetricsRecord(api.GlyphMetrics{
-		Width:        int32(C.ftgo_metric_width(face)),
-		Height:       int32(C.ftgo_metric_height(face)),
-		HoriBearingX: int32(C.ftgo_metric_hori_bearing_x(face)),
-		HoriBearingY: int32(C.ftgo_metric_hori_bearing_y(face)),
-		HoriAdvance:  int32(C.ftgo_metric_hori_advance(face)),
-		VertBearingX: int32(C.ftgo_metric_vert_bearing_x(face)),
-		VertBearingY: int32(C.ftgo_metric_vert_bearing_y(face)),
-		VertAdvance:  int32(C.ftgo_metric_vert_advance(face)),
+		Width:        clampCLongToInt32(C.ftgo_metric_width(face)),
+		Height:       clampCLongToInt32(C.ftgo_metric_height(face)),
+		HoriBearingX: clampCLongToInt32(C.ftgo_metric_hori_bearing_x(face)),
+		HoriBearingY: clampCLongToInt32(C.ftgo_metric_hori_bearing_y(face)),
+		HoriAdvance:  clampCLongToInt32(C.ftgo_metric_hori_advance(face)),
+		VertBearingX: clampCLongToInt32(C.ftgo_metric_vert_bearing_x(face)),
+		VertBearingY: clampCLongToInt32(C.ftgo_metric_vert_bearing_y(face)),
+		VertAdvance:  clampCLongToInt32(C.ftgo_metric_vert_advance(face)),
 	})
 }
 
@@ -393,8 +472,8 @@ func dumpFreeTypeOutline(face C.FT_Face) OutlineRecord {
 	contours := make([]int, contourCount)
 	for i := 0; i < pointCount; i++ {
 		points[i] = Point{
-			X: int32(C.ftgo_outline_point_x(face, C.int(i))),
-			Y: int32(C.ftgo_outline_point_y(face, C.int(i))),
+			X: clampCLongToInt32(C.ftgo_outline_point_x(face, C.int(i))),
+			Y: clampCLongToInt32(C.ftgo_outline_point_y(face, C.int(i))),
 		}
 		tags[i] = int(C.ftgo_outline_tag(face, C.int(i)))
 	}

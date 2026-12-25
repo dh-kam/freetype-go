@@ -12,6 +12,8 @@ import (
 const maxGPOSNestingDepth = maxLayoutNestingDepth
 
 type gposCache struct {
+	meta layoutMetaCache
+
 	single       map[int]parsedSinglePosSubtable
 	pair         map[int]parsedPairPosSubtable
 	cursive      map[int]parsedCursivePosSubtable
@@ -20,6 +22,16 @@ type gposCache struct {
 	markMark     map[int]parsedMarkMarkSubtable
 	context      map[int]parsedContextSubtable
 	chainContext map[int]parsedContextSubtable
+
+	resolvedExt        map[*LookupTable]*LookupTable
+	lookupSingle       map[*LookupTable][]parsedSinglePosSubtable
+	lookupPair         map[*LookupTable][]parsedPairPosSubtable
+	lookupCursive      map[*LookupTable][]parsedCursivePosSubtable
+	lookupMarkBase     map[*LookupTable][]parsedMarkBaseSubtable
+	lookupMarkLig      map[*LookupTable][]parsedMarkLigSubtable
+	lookupMarkMark     map[*LookupTable][]parsedMarkMarkSubtable
+	lookupContext      map[*LookupTable][]parsedContextSubtable
+	lookupChainContext map[*LookupTable][]parsedContextSubtable
 }
 
 type gposSession struct {
@@ -59,6 +71,13 @@ func (s *gposSession) consumeOp() bool {
 	}
 	s.opsLeft--
 	return true
+}
+
+func (s *gposSession) opsPtr() *int {
+	if s == nil {
+		return nil
+	}
+	return &s.opsLeft
 }
 
 func (s *gposSession) ensurePrevNonMark(gdef *GDEF, glyphs []int) []int {
@@ -231,17 +250,50 @@ func ParseGPOS(data []byte) (*GPOS, error) {
 func (g *GPOS) ensureCacheLocked() *gposCache {
 	if g.cache == nil {
 		g.cache = &gposCache{
-			single:       make(map[int]parsedSinglePosSubtable),
-			pair:         make(map[int]parsedPairPosSubtable),
-			cursive:      make(map[int]parsedCursivePosSubtable),
-			markBase:     make(map[int]parsedMarkBaseSubtable),
-			markLig:      make(map[int]parsedMarkLigSubtable),
-			markMark:     make(map[int]parsedMarkMarkSubtable),
-			context:      make(map[int]parsedContextSubtable),
-			chainContext: make(map[int]parsedContextSubtable),
+			meta:               newLayoutMetaCache(),
+			single:             make(map[int]parsedSinglePosSubtable),
+			pair:               make(map[int]parsedPairPosSubtable),
+			cursive:            make(map[int]parsedCursivePosSubtable),
+			markBase:           make(map[int]parsedMarkBaseSubtable),
+			markLig:            make(map[int]parsedMarkLigSubtable),
+			markMark:           make(map[int]parsedMarkMarkSubtable),
+			context:            make(map[int]parsedContextSubtable),
+			chainContext:       make(map[int]parsedContextSubtable),
+			resolvedExt:        make(map[*LookupTable]*LookupTable),
+			lookupSingle:       make(map[*LookupTable][]parsedSinglePosSubtable),
+			lookupPair:         make(map[*LookupTable][]parsedPairPosSubtable),
+			lookupCursive:      make(map[*LookupTable][]parsedCursivePosSubtable),
+			lookupMarkBase:     make(map[*LookupTable][]parsedMarkBaseSubtable),
+			lookupMarkLig:      make(map[*LookupTable][]parsedMarkLigSubtable),
+			lookupMarkMark:     make(map[*LookupTable][]parsedMarkMarkSubtable),
+			lookupContext:      make(map[*LookupTable][]parsedContextSubtable),
+			lookupChainContext: make(map[*LookupTable][]parsedContextSubtable),
 		}
 	}
 	return g.cache
+}
+
+func (g *GPOS) getResolvedExtensionLookup(lookup *LookupTable) (*LookupTable, bool) {
+	if lookup == nil {
+		return nil, false
+	}
+	g.cacheMu.RLock()
+	if g.cache != nil {
+		if resolved, found := g.cache.resolvedExt[lookup]; found {
+			g.cacheMu.RUnlock()
+			return resolved, resolved != nil
+		}
+	}
+	g.cacheMu.RUnlock()
+
+	resolved, ok := resolveExtensionLookup(g.Data, lookup, 9)
+	if !ok {
+		resolved = nil
+	}
+	g.cacheMu.Lock()
+	g.ensureCacheLocked().resolvedExt[lookup] = resolved
+	g.cacheMu.Unlock()
+	return resolved, resolved != nil
 }
 
 // GlyphPosition holds separate placement offsets and advance deltas for a positioned glyph.
@@ -385,17 +437,6 @@ func (g *GPOS) PositionDefaultDetailedForRunWithLigCompsBudgetInto(glyphs []int,
 		return
 	}
 
-	featureIndices := defaultShapingFeatureIndicesForScript(g.ScriptList, g.FeatureList, g.Data, scriptTag, isDefaultGPOSFeatureTag)
-	activeLookups := make([]bool, len(g.LookupList.Lookups))
-	for _, fIdx := range featureIndices {
-		lIndices := g.FeatureList.GetFeatureLookups(g.Data, fIdx)
-		for _, lIdx := range lIndices {
-			if int(lIdx) < len(activeLookups) {
-				activeLookups[int(lIdx)] = true
-			}
-		}
-	}
-
 	session := newGPOSSessionForDir(len(glyphs), dir)
 	session.ligComp = ligComps
 	if opsBudget != nil {
@@ -405,12 +446,18 @@ func (g *GPOS) PositionDefaultDetailedForRunWithLigCompsBudgetInto(glyphs []int,
 			session.opsLeft = *opsBudget
 		}
 	}
-	for i, lookup := range g.LookupList.Lookups {
-		if activeLookups[i] {
-			if !session.consumeOp() {
-				break
+	if session.opsLeft > 0 {
+		featureIndices := defaultShapingFeatureIndicesForScript(g.ScriptList, g.FeatureList, g.Data, scriptTag, isDefaultGPOSFeatureTag)
+		activeLookups, anyActive := collectActiveLookups(g.FeatureList, g.Data, featureIndices, len(g.LookupList.Lookups), session.opsPtr())
+		if anyActive {
+			for i, lookup := range g.LookupList.Lookups {
+				if activeLookups[i] {
+					if !session.consumeOp() {
+						break
+					}
+					g.applyLookupSession(lookup, glyphs, positions, session)
+				}
 			}
-			g.applyLookupSession(lookup, glyphs, positions, session)
 		}
 	}
 	if opsBudget != nil {
@@ -458,7 +505,7 @@ func (g *GPOS) HasKernFeatureForScript(scriptTag uint32) bool {
 		if g.FeatureList.Features[fIdx].Tag != tagKern {
 			continue
 		}
-		if len(g.FeatureList.GetFeatureLookups(g.Data, fIdx)) > 0 {
+		if g.FeatureList.featureHasLookups(g.Data, fIdx) {
 			return true
 		}
 	}
@@ -486,23 +533,16 @@ func (g *GPOS) PositionFeaturesDetailedInto(glyphs []int, featureIndices []int, 
 		glyphs = glyphs[:len(positions)]
 	}
 
-	activeLookups := make([]bool, len(g.LookupList.Lookups))
-	for _, fIdx := range featureIndices {
-		lIndices := g.FeatureList.GetFeatureLookups(g.Data, fIdx)
-		for _, lIdx := range lIndices {
-			if int(lIdx) < len(activeLookups) {
-				activeLookups[int(lIdx)] = true
-			}
-		}
-	}
-
 	session := newGPOSSession(len(glyphs))
-	for i, lookup := range g.LookupList.Lookups {
-		if activeLookups[i] {
-			if !session.consumeOp() {
-				break
+	activeLookups, anyActive := collectActiveLookups(g.FeatureList, g.Data, featureIndices, len(g.LookupList.Lookups), session.opsPtr())
+	if anyActive {
+		for i, lookup := range g.LookupList.Lookups {
+			if activeLookups[i] {
+				if !session.consumeOp() {
+					break
+				}
+				g.applyLookupSession(lookup, glyphs, positions, session)
 			}
-			g.applyLookupSession(lookup, glyphs, positions, session)
 		}
 	}
 	finishCursiveAttachments(positions, session.cursiveParent)
@@ -533,7 +573,7 @@ func (g *GPOS) applyLookupSession(lookup *LookupTable, glyphs []int, positions [
 		return
 	}
 	if lookup.Type == 9 {
-		resolved, ok := resolveExtensionLookup(g.Data, lookup, 9)
+		resolved, ok := g.getResolvedExtensionLookup(lookup)
 		if !ok {
 			return
 		}
@@ -572,36 +612,41 @@ type parsedCursivePosSubtable struct {
 }
 
 func (g *GPOS) getCursivePosSubtables(lookup *LookupTable) []parsedCursivePosSubtable {
+	if lookup == nil {
+		return nil
+	}
+	g.cacheMu.RLock()
+	if g.cache != nil {
+		if subtables, found := g.cache.lookupCursive[lookup]; found {
+			g.cacheMu.RUnlock()
+			return subtables
+		}
+	}
+	g.cacheMu.RUnlock()
+
+	g.cacheMu.Lock()
+	defer g.cacheMu.Unlock()
+	c := g.ensureCacheLocked()
+	if subtables, found := c.lookupCursive[lookup]; found {
+		return subtables
+	}
 	offsets := lookup.getSubtableOffsets()
 	subtables := make([]parsedCursivePosSubtable, 0, len(offsets))
 	for _, off := range offsets {
-		g.cacheMu.RLock()
-		var cached parsedCursivePosSubtable
-		var found bool
-		if g.cache != nil {
-			cached, found = g.cache.cursive[off]
+		parsed, found := c.cursive[off]
+		if !found {
+			parsed = g.parseCursivePosSubtableAtLocked(off, &c.meta)
+			c.cursive[off] = parsed
 		}
-		g.cacheMu.RUnlock()
-
-		if found {
-			if cached.valid {
-				subtables = append(subtables, cached)
-			}
-			continue
-		}
-
-		parsed := g.parseCursivePosSubtableAt(off)
-		g.cacheMu.Lock()
-		g.ensureCacheLocked().cursive[off] = parsed
-		g.cacheMu.Unlock()
 		if parsed.valid {
 			subtables = append(subtables, parsed)
 		}
 	}
+	c.lookupCursive[lookup] = subtables
 	return subtables
 }
 
-func (g *GPOS) parseCursivePosSubtableAt(off int) parsedCursivePosSubtable {
+func (g *GPOS) parseCursivePosSubtableAtLocked(off int, meta *layoutMetaCache) parsedCursivePosSubtable {
 	if !hasBytesAt(g.Data, off, 6) {
 		return parsedCursivePosSubtable{}
 	}
@@ -609,12 +654,8 @@ func (g *GPOS) parseCursivePosSubtableAt(off int) parsedCursivePosSubtable {
 	if binary.BigEndian.Uint16(d[0:2]) != 1 {
 		return parsedCursivePosSubtable{}
 	}
-	coverageOffset, ok := resolveOffset(off, binary.BigEndian.Uint16(d[2:4]))
+	coverage, ok := parseCoverageAtDataCached(g.Data, off, binary.BigEndian.Uint16(d[2:4]), meta)
 	if !ok {
-		return parsedCursivePosSubtable{}
-	}
-	coverage, err := parseCoverage(g.Data, coverageOffset)
-	if err != nil {
 		return parsedCursivePosSubtable{}
 	}
 	entryExitCount := binary.BigEndian.Uint16(d[4:6])
@@ -661,7 +702,7 @@ func (g *GPOS) applyCursivePosSession(lookup *LookupTable, glyphs []int, positio
 }
 
 func (g *GPOS) applyCursivePosAt(lookup *LookupTable, subtables []parsedCursivePosSubtable, glyphs []int, positions []GlyphPosition, i int, session *gposSession) bool {
-	prevGlyphIndex := prevLookupGlyphIndex(g.GDEF, lookup, glyphs, i-1)
+	prevGlyphIndex := prevLookupGlyphIndexBudgeted(g.GDEF, lookup, glyphs, i-1, session.opsPtr())
 	if prevGlyphIndex < 0 {
 		return false
 	}
@@ -734,8 +775,11 @@ func (g *GPOS) applyCursivePosAt(lookup *LookupTable, subtables []parsedCursiveP
 }
 
 func (g *GPOS) readEntryExitRecord(cursiveOffset int, coverageIndex int) (*anchor, *anchor, bool) {
-	recordOffset := cursiveOffset + 6 + coverageIndex*4
-	if coverageIndex < 0 || !hasBytesAt(g.Data, recordOffset, 4) {
+	if coverageIndex < 0 {
+		return nil, nil, false
+	}
+	recordOffset, ok := indexedOffsetInBounds(cursiveOffset, 6+uint64(coverageIndex)*4, 4, len(g.Data))
+	if !ok {
 		return nil, nil, false
 	}
 
@@ -784,51 +828,48 @@ type parsedSinglePosSubtable struct {
 }
 
 func (g *GPOS) getSinglePosSubtables(lookup *LookupTable) []parsedSinglePosSubtable {
+	if lookup == nil {
+		return nil
+	}
+	g.cacheMu.RLock()
+	if g.cache != nil {
+		if subtables, found := g.cache.lookupSingle[lookup]; found {
+			g.cacheMu.RUnlock()
+			return subtables
+		}
+	}
+	g.cacheMu.RUnlock()
+
+	g.cacheMu.Lock()
+	defer g.cacheMu.Unlock()
+	c := g.ensureCacheLocked()
+	if subtables, found := c.lookupSingle[lookup]; found {
+		return subtables
+	}
 	offsets := lookup.getSubtableOffsets()
 	subtables := make([]parsedSinglePosSubtable, 0, len(offsets))
 	for _, off := range offsets {
-		g.cacheMu.RLock()
-		var cached parsedSinglePosSubtable
-		var found bool
-		if g.cache != nil {
-			cached, found = g.cache.single[off]
+		parsed, found := c.single[off]
+		if !found {
+			parsed = g.parseSinglePosSubtableAtLocked(off, &c.meta)
+			c.single[off] = parsed
 		}
-		g.cacheMu.RUnlock()
-
-		if found {
-			if cached.valid {
-				subtables = append(subtables, cached)
-			}
-			continue
-		}
-
-		parsed := g.parseSinglePosSubtableAt(off)
-		g.cacheMu.Lock()
-		g.ensureCacheLocked().single[off] = parsed
-		g.cacheMu.Unlock()
 		if parsed.valid {
 			subtables = append(subtables, parsed)
 		}
 	}
+	c.lookupSingle[lookup] = subtables
 	return subtables
 }
 
-func (g *GPOS) parseSinglePosSubtableAt(off int) parsedSinglePosSubtable {
+func (g *GPOS) parseSinglePosSubtableAtLocked(off int, meta *layoutMetaCache) parsedSinglePosSubtable {
 	if !hasBytesAt(g.Data, off, 6) {
 		return parsedSinglePosSubtable{}
 	}
 	d := g.Data[off:]
 	format := binary.BigEndian.Uint16(d[0:2])
-	coverageOff := binary.BigEndian.Uint16(d[2:4])
-	if coverageOff == 0 {
-		return parsedSinglePosSubtable{}
-	}
-	coverageOffset, ok := resolveOffset(off, coverageOff)
+	coverage, ok := parseCoverageAtDataCached(g.Data, off, binary.BigEndian.Uint16(d[2:4]), meta)
 	if !ok {
-		return parsedSinglePosSubtable{}
-	}
-	coverage, err := parseCoverage(g.Data, coverageOffset)
-	if err != nil {
 		return parsedSinglePosSubtable{}
 	}
 	valueFormat := binary.BigEndian.Uint16(d[4:6])
@@ -887,12 +928,15 @@ func (g *GPOS) applySinglePosSession(lookup *LookupTable, glyphs []int, position
 		if lookupIgnoresGlyph(g.GDEF, lookup, gid) {
 			continue
 		}
-		g.applySinglePosSubtablesAt(subtables, gid, positions, i)
+		g.applySinglePosSubtablesAt(subtables, gid, positions, i, session)
 	}
 }
 
-func (g *GPOS) applySinglePosSubtablesAt(subtables []parsedSinglePosSubtable, gid int, positions []GlyphPosition, index int) bool {
+func (g *GPOS) applySinglePosSubtablesAt(subtables []parsedSinglePosSubtable, gid int, positions []GlyphPosition, index int, session *gposSession) bool {
 	for si := range subtables {
+		if si > 0 && !session.consumeOp() {
+			return false
+		}
 		st := &subtables[si]
 		idx := st.coverage.GetIndex(gid)
 		if idx < 0 {
@@ -903,7 +947,10 @@ func (g *GPOS) applySinglePosSubtablesAt(subtables []parsedSinglePosSubtable, gi
 			return true
 		}
 		if idx < int(st.valueCount) {
-			valueOff := st.valuesStart + idx*st.valueSize
+			valueOff, ok := indexedOffsetInBounds(st.valuesStart, uint64(idx)*uint64(st.valueSize), st.valueSize, len(g.Data))
+			if !ok {
+				continue
+			}
 			vr, _ := ParseValueRecord(g.Data[valueOff:valueOff+st.valueSize], st.valueFormat)
 			applyValueRecordDetailed(positions, index, vr)
 			return true
@@ -924,36 +971,41 @@ type parsedMarkBaseSubtable struct {
 }
 
 func (g *GPOS) getMarkBaseSubtables(lookup *LookupTable) []parsedMarkBaseSubtable {
+	if lookup == nil {
+		return nil
+	}
+	g.cacheMu.RLock()
+	if g.cache != nil {
+		if subtables, found := g.cache.lookupMarkBase[lookup]; found {
+			g.cacheMu.RUnlock()
+			return subtables
+		}
+	}
+	g.cacheMu.RUnlock()
+
+	g.cacheMu.Lock()
+	defer g.cacheMu.Unlock()
+	c := g.ensureCacheLocked()
+	if subtables, found := c.lookupMarkBase[lookup]; found {
+		return subtables
+	}
 	offsets := lookup.getSubtableOffsets()
 	subtables := make([]parsedMarkBaseSubtable, 0, len(offsets))
 	for _, off := range offsets {
-		g.cacheMu.RLock()
-		var cached parsedMarkBaseSubtable
-		var found bool
-		if g.cache != nil {
-			cached, found = g.cache.markBase[off]
+		parsed, found := c.markBase[off]
+		if !found {
+			parsed = g.parseMarkBaseSubtableAtLocked(off, &c.meta)
+			c.markBase[off] = parsed
 		}
-		g.cacheMu.RUnlock()
-
-		if found {
-			if cached.valid {
-				subtables = append(subtables, cached)
-			}
-			continue
-		}
-
-		parsed := g.parseMarkBaseSubtableAt(off)
-		g.cacheMu.Lock()
-		g.ensureCacheLocked().markBase[off] = parsed
-		g.cacheMu.Unlock()
 		if parsed.valid {
 			subtables = append(subtables, parsed)
 		}
 	}
+	c.lookupMarkBase[lookup] = subtables
 	return subtables
 }
 
-func (g *GPOS) parseMarkBaseSubtableAt(off int) parsedMarkBaseSubtable {
+func (g *GPOS) parseMarkBaseSubtableAtLocked(off int, meta *layoutMetaCache) parsedMarkBaseSubtable {
 	if !hasBytesAt(g.Data, off, 12) {
 		return parsedMarkBaseSubtable{}
 	}
@@ -970,11 +1022,11 @@ func (g *GPOS) parseMarkBaseSubtableAt(off int) parsedMarkBaseSubtable {
 		return parsedMarkBaseSubtable{}
 	}
 
-	markCoverage, ok := parseCoverageAtData(g.Data, off, markCoverageOff)
+	markCoverage, ok := parseCoverageAtDataCached(g.Data, off, markCoverageOff, meta)
 	if !ok {
 		return parsedMarkBaseSubtable{}
 	}
-	baseCoverage, ok := parseCoverageAtData(g.Data, off, baseCoverageOff)
+	baseCoverage, ok := parseCoverageAtDataCached(g.Data, off, baseCoverageOff, meta)
 	if !ok {
 		return parsedMarkBaseSubtable{}
 	}
@@ -1118,36 +1170,41 @@ type parsedMarkLigSubtable struct {
 }
 
 func (g *GPOS) getMarkLigSubtables(lookup *LookupTable) []parsedMarkLigSubtable {
+	if lookup == nil {
+		return nil
+	}
+	g.cacheMu.RLock()
+	if g.cache != nil {
+		if subtables, found := g.cache.lookupMarkLig[lookup]; found {
+			g.cacheMu.RUnlock()
+			return subtables
+		}
+	}
+	g.cacheMu.RUnlock()
+
+	g.cacheMu.Lock()
+	defer g.cacheMu.Unlock()
+	c := g.ensureCacheLocked()
+	if subtables, found := c.lookupMarkLig[lookup]; found {
+		return subtables
+	}
 	offsets := lookup.getSubtableOffsets()
 	subtables := make([]parsedMarkLigSubtable, 0, len(offsets))
 	for _, off := range offsets {
-		g.cacheMu.RLock()
-		var cached parsedMarkLigSubtable
-		var found bool
-		if g.cache != nil {
-			cached, found = g.cache.markLig[off]
+		parsed, found := c.markLig[off]
+		if !found {
+			parsed = g.parseMarkLigSubtableAtLocked(off, &c.meta)
+			c.markLig[off] = parsed
 		}
-		g.cacheMu.RUnlock()
-
-		if found {
-			if cached.valid {
-				subtables = append(subtables, cached)
-			}
-			continue
-		}
-
-		parsed := g.parseMarkLigSubtableAt(off)
-		g.cacheMu.Lock()
-		g.ensureCacheLocked().markLig[off] = parsed
-		g.cacheMu.Unlock()
 		if parsed.valid {
 			subtables = append(subtables, parsed)
 		}
 	}
+	c.lookupMarkLig[lookup] = subtables
 	return subtables
 }
 
-func (g *GPOS) parseMarkLigSubtableAt(off int) parsedMarkLigSubtable {
+func (g *GPOS) parseMarkLigSubtableAtLocked(off int, meta *layoutMetaCache) parsedMarkLigSubtable {
 	if !hasBytesAt(g.Data, off, 12) {
 		return parsedMarkLigSubtable{}
 	}
@@ -1164,11 +1221,11 @@ func (g *GPOS) parseMarkLigSubtableAt(off int) parsedMarkLigSubtable {
 		return parsedMarkLigSubtable{}
 	}
 
-	markCoverage, ok := parseCoverageAtData(g.Data, off, markCoverageOff)
+	markCoverage, ok := parseCoverageAtDataCached(g.Data, off, markCoverageOff, meta)
 	if !ok {
 		return parsedMarkLigSubtable{}
 	}
-	ligatureCoverage, ok := parseCoverageAtData(g.Data, off, ligatureCoverageOff)
+	ligatureCoverage, ok := parseCoverageAtDataCached(g.Data, off, ligatureCoverageOff, meta)
 	if !ok {
 		return parsedMarkLigSubtable{}
 	}
@@ -1294,7 +1351,7 @@ func (g *GPOS) applyMarkToLigatureAt(lookup *LookupTable, subtables []parsedMark
 				// All intervening glyphs between ligatureGlyphIndex and i are marks.
 				componentIndex = 0
 			} else {
-				componentIndex = countNonMarkGlyphs(g.GDEF, lookup, glyphs, ligatureGlyphIndex+1, i)
+				componentIndex = countNonMarkGlyphsBudgeted(g.GDEF, lookup, glyphs, ligatureGlyphIndex+1, i, session.opsPtr())
 			}
 		}
 		ligatureAnchor, ok := g.readLigatureArrayAnchor(st.ligatureArrayOffset, ligatureCoverageIndex, componentIndex, int(class), st.markClassCount)
@@ -1324,36 +1381,41 @@ type parsedMarkMarkSubtable struct {
 }
 
 func (g *GPOS) getMarkMarkSubtables(lookup *LookupTable) []parsedMarkMarkSubtable {
+	if lookup == nil {
+		return nil
+	}
+	g.cacheMu.RLock()
+	if g.cache != nil {
+		if subtables, found := g.cache.lookupMarkMark[lookup]; found {
+			g.cacheMu.RUnlock()
+			return subtables
+		}
+	}
+	g.cacheMu.RUnlock()
+
+	g.cacheMu.Lock()
+	defer g.cacheMu.Unlock()
+	c := g.ensureCacheLocked()
+	if subtables, found := c.lookupMarkMark[lookup]; found {
+		return subtables
+	}
 	offsets := lookup.getSubtableOffsets()
 	subtables := make([]parsedMarkMarkSubtable, 0, len(offsets))
 	for _, off := range offsets {
-		g.cacheMu.RLock()
-		var cached parsedMarkMarkSubtable
-		var found bool
-		if g.cache != nil {
-			cached, found = g.cache.markMark[off]
+		parsed, found := c.markMark[off]
+		if !found {
+			parsed = g.parseMarkMarkSubtableAtLocked(off, &c.meta)
+			c.markMark[off] = parsed
 		}
-		g.cacheMu.RUnlock()
-
-		if found {
-			if cached.valid {
-				subtables = append(subtables, cached)
-			}
-			continue
-		}
-
-		parsed := g.parseMarkMarkSubtableAt(off)
-		g.cacheMu.Lock()
-		g.ensureCacheLocked().markMark[off] = parsed
-		g.cacheMu.Unlock()
 		if parsed.valid {
 			subtables = append(subtables, parsed)
 		}
 	}
+	c.lookupMarkMark[lookup] = subtables
 	return subtables
 }
 
-func (g *GPOS) parseMarkMarkSubtableAt(off int) parsedMarkMarkSubtable {
+func (g *GPOS) parseMarkMarkSubtableAtLocked(off int, meta *layoutMetaCache) parsedMarkMarkSubtable {
 	if !hasBytesAt(g.Data, off, 12) {
 		return parsedMarkMarkSubtable{}
 	}
@@ -1370,11 +1432,11 @@ func (g *GPOS) parseMarkMarkSubtableAt(off int) parsedMarkMarkSubtable {
 		return parsedMarkMarkSubtable{}
 	}
 
-	mark1Coverage, ok := parseCoverageAtData(g.Data, off, mark1CoverageOff)
+	mark1Coverage, ok := parseCoverageAtDataCached(g.Data, off, mark1CoverageOff, meta)
 	if !ok {
 		return parsedMarkMarkSubtable{}
 	}
-	mark2Coverage, ok := parseCoverageAtData(g.Data, off, mark2CoverageOff)
+	mark2Coverage, ok := parseCoverageAtDataCached(g.Data, off, mark2CoverageOff, meta)
 	if !ok {
 		return parsedMarkMarkSubtable{}
 	}
@@ -1521,9 +1583,9 @@ func (g *GPOS) readBaseArrayAnchor(baseArrayOffset int, baseIndex int, class int
 	if baseIndex >= int(baseCount) {
 		return anchor{}, false
 	}
-	recordOffset := baseArrayOffset + 2 + baseIndex*int(markClassCount)*2
-	anchorOffsetEntry := recordOffset + class*2
-	if !hasBytesAt(g.Data, anchorOffsetEntry, 2) {
+	delta := 2 + (uint64(baseIndex)*uint64(markClassCount)+uint64(class))*2
+	anchorOffsetEntry, ok := indexedOffsetInBounds(baseArrayOffset, delta, 2, len(g.Data))
+	if !ok {
 		return anchor{}, false
 	}
 	anchorOffset := binary.BigEndian.Uint16(g.Data[anchorOffsetEntry : anchorOffsetEntry+2])
@@ -1546,8 +1608,8 @@ func (g *GPOS) readMarkArrayRecord(markArrayOffset int, markIndex int, markClass
 		return 0, anchor{}, false
 	}
 
-	recordOffset := markArrayOffset + 2 + markIndex*4
-	if !hasBytesAt(g.Data, recordOffset, 4) {
+	recordOffset, ok := indexedOffsetInBounds(markArrayOffset, 2+uint64(markIndex)*4, 4, len(g.Data))
+	if !ok {
 		return 0, anchor{}, false
 	}
 	class := binary.BigEndian.Uint16(g.Data[recordOffset : recordOffset+2])
@@ -1575,9 +1637,9 @@ func (g *GPOS) readMark2ArrayAnchor(mark2ArrayOffset int, mark2Index int, class 
 		return anchor{}, false
 	}
 
-	recordOffset := mark2ArrayOffset + 2 + mark2Index*int(markClassCount)*2
-	anchorOffsetEntry := recordOffset + class*2
-	if !hasBytesAt(g.Data, anchorOffsetEntry, 2) {
+	delta := 2 + (uint64(mark2Index)*uint64(markClassCount)+uint64(class))*2
+	anchorOffsetEntry, ok := indexedOffsetInBounds(mark2ArrayOffset, delta, 2, len(g.Data))
+	if !ok {
 		return anchor{}, false
 	}
 	anchorOffset := binary.BigEndian.Uint16(g.Data[anchorOffsetEntry : anchorOffsetEntry+2])
@@ -1601,8 +1663,8 @@ func (g *GPOS) readLigatureArrayAnchor(ligatureArrayOffset int, ligatureIndex in
 		return anchor{}, false
 	}
 
-	ligatureAttachOffsetEntry := ligatureArrayOffset + 2 + ligatureIndex*2
-	if !hasBytesAt(g.Data, ligatureAttachOffsetEntry, 2) {
+	ligatureAttachOffsetEntry, ok := indexedOffsetInBounds(ligatureArrayOffset, 2+uint64(ligatureIndex)*2, 2, len(g.Data))
+	if !ok {
 		return anchor{}, false
 	}
 	ligatureAttachRel := binary.BigEndian.Uint16(g.Data[ligatureAttachOffsetEntry : ligatureAttachOffsetEntry+2])
@@ -1624,9 +1686,9 @@ func (g *GPOS) readLigatureArrayAnchor(ligatureArrayOffset int, ligatureIndex in
 		componentIndex = int(componentCount) - 1
 	}
 
-	recordOffset := ligatureAttachOffset + 2 + componentIndex*int(markClassCount)*2
-	anchorOffsetEntry := recordOffset + class*2
-	if !hasBytesAt(g.Data, anchorOffsetEntry, 2) {
+	delta := 2 + (uint64(componentIndex)*uint64(markClassCount)+uint64(class))*2
+	anchorOffsetEntry, ok := indexedOffsetInBounds(ligatureAttachOffset, delta, 2, len(g.Data))
+	if !ok {
 		return anchor{}, false
 	}
 	anchorOffset := binary.BigEndian.Uint16(g.Data[anchorOffsetEntry : anchorOffsetEntry+2])
@@ -1684,51 +1746,48 @@ type parsedPairPosSubtable struct {
 }
 
 func (g *GPOS) getPairPosSubtables(lookup *LookupTable) []parsedPairPosSubtable {
+	if lookup == nil {
+		return nil
+	}
+	g.cacheMu.RLock()
+	if g.cache != nil {
+		if subtables, found := g.cache.lookupPair[lookup]; found {
+			g.cacheMu.RUnlock()
+			return subtables
+		}
+	}
+	g.cacheMu.RUnlock()
+
+	g.cacheMu.Lock()
+	defer g.cacheMu.Unlock()
+	c := g.ensureCacheLocked()
+	if subtables, found := c.lookupPair[lookup]; found {
+		return subtables
+	}
 	offsets := lookup.getSubtableOffsets()
 	subtables := make([]parsedPairPosSubtable, 0, len(offsets))
 	for _, off := range offsets {
-		g.cacheMu.RLock()
-		var cached parsedPairPosSubtable
-		var found bool
-		if g.cache != nil {
-			cached, found = g.cache.pair[off]
+		parsed, found := c.pair[off]
+		if !found {
+			parsed = g.parsePairPosSubtableAtLocked(off, &c.meta)
+			c.pair[off] = parsed
 		}
-		g.cacheMu.RUnlock()
-
-		if found {
-			if cached.valid {
-				subtables = append(subtables, cached)
-			}
-			continue
-		}
-
-		parsed := g.parsePairPosSubtableAt(off)
-		g.cacheMu.Lock()
-		g.ensureCacheLocked().pair[off] = parsed
-		g.cacheMu.Unlock()
 		if parsed.valid {
 			subtables = append(subtables, parsed)
 		}
 	}
+	c.lookupPair[lookup] = subtables
 	return subtables
 }
 
-func (g *GPOS) parsePairPosSubtableAt(off int) parsedPairPosSubtable {
+func (g *GPOS) parsePairPosSubtableAtLocked(off int, meta *layoutMetaCache) parsedPairPosSubtable {
 	if !hasBytesAt(g.Data, off, 8) {
 		return parsedPairPosSubtable{}
 	}
 	d := g.Data[off:]
 	format := binary.BigEndian.Uint16(d[0:2])
-	coverageOff := binary.BigEndian.Uint16(d[2:4])
-	if coverageOff == 0 {
-		return parsedPairPosSubtable{}
-	}
-	coverageOffset, ok := resolveOffset(off, coverageOff)
+	coverage, ok := parseCoverageAtDataCached(g.Data, off, binary.BigEndian.Uint16(d[2:4]), meta)
 	if !ok {
-		return parsedPairPosSubtable{}
-	}
-	coverage, err := parseCoverage(g.Data, coverageOffset)
-	if err != nil {
 		return parsedPairPosSubtable{}
 	}
 
@@ -1769,11 +1828,11 @@ func (g *GPOS) parsePairPosSubtableAt(off int) parsedPairPosSubtable {
 			return parsedPairPosSubtable{}
 		}
 
-		classDef1, ok := parseOptionalClassDefAtData(g.Data, off, classDef1Off)
+		classDef1, ok := parseOptionalClassDefAtDataCached(g.Data, off, classDef1Off, meta)
 		if !ok {
 			return parsedPairPosSubtable{}
 		}
-		classDef2, ok := parseOptionalClassDefAtData(g.Data, off, classDef2Off)
+		classDef2, ok := parseOptionalClassDefAtDataCached(g.Data, off, classDef2Off, meta)
 		if !ok {
 			return parsedPairPosSubtable{}
 		}
@@ -1809,6 +1868,7 @@ func (g *GPOS) applyPairAdjSession(lookup *LookupTable, glyphs []int, positions 
 		return
 	}
 
+	opsPtr := session.opsPtr()
 	for i := 0; i < len(glyphs); i++ {
 		if !session.consumeOp() {
 			break
@@ -1816,21 +1876,24 @@ func (g *GPOS) applyPairAdjSession(lookup *LookupTable, glyphs []int, positions 
 		if lookupIgnoresGlyph(g.GDEF, lookup, glyphs[i]) {
 			continue
 		}
-		secondIndex := nextLookupGlyphIndex(g.GDEF, lookup, glyphs, i+1)
+		secondIndex := nextLookupGlyphIndexBudgeted(g.GDEF, lookup, glyphs, i+1, opsPtr)
 		if secondIndex < 0 {
 			continue
 		}
-		if matched, advanceSecond := g.applyPairPosSubtablesAt(subtables, glyphs, positions, i, secondIndex); matched && advanceSecond {
+		if matched, advanceSecond := g.applyPairPosSubtablesAt(subtables, glyphs, positions, i, secondIndex, session); matched && advanceSecond {
 			i = secondIndex
 		}
 	}
 }
 
-func (g *GPOS) applyPairPosSubtablesAt(subtables []parsedPairPosSubtable, glyphs []int, positions []GlyphPosition, i int, secondIndex int) (matched bool, advanceSecond bool) {
+func (g *GPOS) applyPairPosSubtablesAt(subtables []parsedPairPosSubtable, glyphs []int, positions []GlyphPosition, i int, secondIndex int, session *gposSession) (matched bool, advanceSecond bool) {
 	gid1 := glyphs[i]
 	gid2 := glyphs[secondIndex]
 
 	for si := range subtables {
+		if si > 0 && !session.consumeOp() {
+			return false, false
+		}
 		st := &subtables[si]
 		covIdx := st.coverage.GetIndex(gid1)
 		if covIdx < 0 {
@@ -1884,9 +1947,10 @@ func (g *GPOS) applyPairPosSubtablesAt(subtables []parsedPairPosSubtable, glyphs
 			}
 			class2RecordSize := st.class2RecordSize
 			if class2RecordSize > 0 {
-				pairIndex := class1*int(st.class2Count) + class2
-				recordOffset := st.classRecordsOffset + pairIndex*class2RecordSize
-				if recordOffset < st.classRecordsOffset || !hasBytesAt(g.Data, recordOffset, class2RecordSize) {
+				pairIndex := uint64(class1)*uint64(st.class2Count) + uint64(class2)
+				delta := pairIndex * uint64(class2RecordSize)
+				recordOffset, ok := indexedOffsetInBounds(st.classRecordsOffset, delta, class2RecordSize, len(g.Data))
+				if !ok {
 					continue
 				}
 				vr1, _ := ParseValueRecord(g.Data[recordOffset:recordOffset+st.valueSize1], st.valFormat1)
@@ -1902,50 +1966,68 @@ func (g *GPOS) applyPairPosSubtablesAt(subtables []parsedPairPosSubtable, glyphs
 
 // --- Type 7 (ContextPos) & Type 8 (ChainingContextPos) ---
 
-func (g *GPOS) getContextPosSubtable(off int, chained bool) (parsedContextSubtable, bool) {
+func (g *GPOS) getContextPosSubtableLocked(c *gposCache, off int, chained bool) (parsedContextSubtable, bool) {
+	if chained {
+		if st, ok := c.chainContext[off]; ok {
+			return st, st.valid
+		}
+		parsed, ok := parseChainingContextSubtableDataCached(g.Data, off, &c.meta)
+		parsed.valid = ok
+		c.chainContext[off] = parsed
+		return parsed, ok
+	}
+	if st, ok := c.context[off]; ok {
+		return st, st.valid
+	}
+	parsed, ok := parseContextSubtableDataCached(g.Data, off, &c.meta)
+	parsed.valid = ok
+	c.context[off] = parsed
+	return parsed, ok
+}
+
+func (g *GPOS) getContextualPosSubtables(lookup *LookupTable, chained bool) []parsedContextSubtable {
+	if lookup == nil {
+		return nil
+	}
 	g.cacheMu.RLock()
 	if g.cache != nil {
 		if chained {
-			if st, ok := g.cache.chainContext[off]; ok {
+			if subtables, found := g.cache.lookupChainContext[lookup]; found {
 				g.cacheMu.RUnlock()
-				return st, st.valid
+				return subtables
 			}
 		} else {
-			if st, ok := g.cache.context[off]; ok {
+			if subtables, found := g.cache.lookupContext[lookup]; found {
 				g.cacheMu.RUnlock()
-				return st, st.valid
+				return subtables
 			}
 		}
 	}
 	g.cacheMu.RUnlock()
 
-	var parsed parsedContextSubtable
-	var ok bool
-	if chained {
-		parsed, ok = parseChainingContextSubtableData(g.Data, off)
-	} else {
-		parsed, ok = parseContextSubtableData(g.Data, off)
-	}
-	parsed.valid = ok
-
 	g.cacheMu.Lock()
+	defer g.cacheMu.Unlock()
 	c := g.ensureCacheLocked()
 	if chained {
-		c.chainContext[off] = parsed
+		if subtables, found := c.lookupChainContext[lookup]; found {
+			return subtables
+		}
 	} else {
-		c.context[off] = parsed
+		if subtables, found := c.lookupContext[lookup]; found {
+			return subtables
+		}
 	}
-	g.cacheMu.Unlock()
-	return parsed, ok
-}
-
-func (g *GPOS) getContextualPosSubtables(lookup *LookupTable, chained bool) []parsedContextSubtable {
 	offsets := lookup.getSubtableOffsets()
 	subtables := make([]parsedContextSubtable, 0, len(offsets))
 	for _, off := range offsets {
-		if st, ok := g.getContextPosSubtable(off, chained); ok {
+		if st, ok := g.getContextPosSubtableLocked(c, off, chained); ok {
 			subtables = append(subtables, st)
 		}
+	}
+	if chained {
+		c.lookupChainContext[lookup] = subtables
+	} else {
+		c.lookupContext[lookup] = subtables
 	}
 	return subtables
 }
@@ -2010,15 +2092,12 @@ func (g *GPOS) applyContextPosSubtablesAt(
 		return index, false
 	}
 
-	var consume func() bool
-	if session != nil {
-		consume = session.consumeOp
-	}
+	opsPtr := session.opsPtr()
 	for si := range subtables {
 		if si > 0 && !session.consumeOp() {
 			break
 		}
-		rule, inputIndexes, ok := subtables[si].matchAtBudgeted(g.GDEF, lookup, glyphs, index, limit, consume)
+		rule, inputIndexes, ok := subtables[si].matchAtOps(g.GDEF, lookup, glyphs, index, limit, opsPtr)
 		if !ok {
 			continue
 		}
@@ -2058,7 +2137,7 @@ func (g *GPOS) applyContextPosLookupAt(
 		return
 	}
 	if lookup.Type == 9 {
-		resolved, ok := resolveExtensionLookup(g.Data, lookup, 9)
+		resolved, ok := g.getResolvedExtensionLookup(lookup)
 		if !ok {
 			return
 		}
@@ -2077,14 +2156,14 @@ func (g *GPOS) applyContextPosLookupAt(
 	switch lookup.Type {
 	case 1: // Single Adjustment
 		subtables := g.getSinglePosSubtables(lookup)
-		g.applySinglePosSubtablesAt(subtables, glyphs[index], positions, index)
+		g.applySinglePosSubtablesAt(subtables, glyphs[index], positions, index, session)
 	case 2: // Pair Adjustment
-		secondIndex := nextLookupGlyphIndex(g.GDEF, lookup, glyphs, index+1)
+		secondIndex := nextLookupGlyphIndexBudgeted(g.GDEF, lookup, glyphs, index+1, session.opsPtr())
 		if secondIndex < 0 || secondIndex >= limit {
 			return
 		}
 		subtables := g.getPairPosSubtables(lookup)
-		g.applyPairPosSubtablesAt(subtables, glyphs, positions, index, secondIndex)
+		g.applyPairPosSubtablesAt(subtables, glyphs, positions, index, secondIndex, session)
 	case 3: // Cursive Attachment
 		subtables := g.getCursivePosSubtables(lookup)
 		g.applyCursivePosAt(lookup, subtables, glyphs, positions, index, session)
@@ -2129,7 +2208,7 @@ func (g *GPOS) applyExtensionPos(lookup *LookupTable, glyphs []int, adjustments 
 }
 
 func (g *GPOS) applyExtensionPosDetailed(lookup *LookupTable, glyphs []int, positions []GlyphPosition) {
-	if resolved, ok := resolveExtensionLookup(g.Data, lookup, 9); ok {
+	if resolved, ok := g.getResolvedExtensionLookup(lookup); ok {
 		g.applyLookupDetailed(resolved, glyphs, positions)
 	}
 }

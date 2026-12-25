@@ -51,6 +51,9 @@ const (
 	defaultMaxCanvasDimension    = 4096
 	defaultMaxActiveSurfaceBytes = int64(64 << 20) // 64 MiB cumulative surface, mask & output budget
 	defaultMaxGlyphPixelOps      = int64(64_000_000)
+	defaultMaxGlyphVertexOps     = int64(2_000_000)
+	defaultMaxGlyphColorStopOps  = int64(262_144)
+	maxCOLRV0Layers              = maxGlyphPaintNodes
 	bytesPerPremulPixel          = 16 // 4 * float32
 	bytesPerOutputPixel          = 4  // 4 * uint8 RGBA
 	maxSafeRasterCoordPx         = 16384.0
@@ -963,6 +966,13 @@ func clipPolyEdge(poly []floatPoint, inside func(floatPoint) bool, intersect fun
 	return out
 }
 
+func outlinePointCount(ol loadedOutline) int {
+	if ol.outline == nil {
+		return 0
+	}
+	return len(ol.outline.GetPoints())
+}
+
 // --- COLR v0 Rendering ---
 
 func (r *Renderer) renderV0(record BaseGlyphRecord, opts RenderOptions) (*RenderedGlyph, error) {
@@ -970,26 +980,59 @@ func (r *Renderer) renderV0(record BaseGlyphRecord, opts RenderOptions) (*Render
 	if end > len(r.colr.LayerRecords) {
 		return nil, errors.New("invalid layer index in COLR table")
 	}
+	if int(record.NumLayers) > maxCOLRV0Layers {
+		return nil, fmt.Errorf("%w: COLR v0 glyph has %d layers (limit %d)", ErrPaintNodeLimitExceeded, record.NumLayers, maxCOLRV0Layers)
+	}
 
 	scaleX, scaleY := resolveScales(opts)
 	fg := resolveForeground(opts)
 	maxDim := maxCanvasDim(opts)
 
-	var outlines []loadedOutline
+	outlineCache := make(map[uint16]loadedOutline)
+	getOutline := func(glyphID uint16) (loadedOutline, bool, error) {
+		if ol, ok := outlineCache[glyphID]; ok {
+			return ol, true, nil
+		}
+		ol, err := loadOutline(opts.OutlineLoader, glyphID)
+		if err != nil {
+			return loadedOutline{}, false, err
+		}
+		outlineCache[glyphID] = ol
+		return ol, false, nil
+	}
+
+	remainingPixelOps := defaultMaxGlyphPixelOps
+	remainingVertexOps := defaultMaxGlyphVertexOps
+	consumeVertexOps := func(points int) error {
+		if points <= 0 {
+			return nil
+		}
+		ops := int64(points)
+		if ops > remainingVertexOps || ops > remainingPixelOps {
+			return fmt.Errorf("%w: COLR v0 glyph exceeded outline vertex budget (%d)", ErrPixelBudgetExceeded, defaultMaxGlyphVertexOps)
+		}
+		remainingVertexOps -= ops
+		remainingPixelOps -= ops
+		return nil
+	}
+
 	var canvas Rect
 	if opts.Canvas != nil {
 		canvas = *opts.Canvas
 	} else {
-		outlines = make([]loadedOutline, int(record.NumLayers))
 		var bb boundsBuilder
 		for i := 0; i < int(record.NumLayers); i++ {
 			lr := r.colr.LayerRecords[int(record.FirstLayerIndex)+i]
-			ol, err := loadOutline(opts.OutlineLoader, lr.GlyphID)
+			ol, cached, err := getOutline(lr.GlyphID)
 			if err != nil {
 				return nil, err
 			}
-			outlines[i] = ol
-			bb.addOutline(ol, identityMat(), scaleX, scaleY)
+			if !cached {
+				if err := consumeVertexOps(outlinePointCount(ol)); err != nil {
+					return nil, err
+				}
+				bb.addOutline(ol, identityMat(), scaleX, scaleY)
+			}
 		}
 		if !bb.valid {
 			return encodeSurface(nil, Rect{}, opts.Premultiplied), nil
@@ -1024,20 +1067,16 @@ func (r *Renderer) renderV0(record BaseGlyphRecord, opts RenderOptions) (*Render
 	dst := newRGBASurface(w, h)
 	mask := make([]byte, w*h)
 	f2c := fontToCanvasMat(canvas, scaleX, scaleY)
-	remainingPixelOps := defaultMaxGlyphPixelOps
 	layerOps := int64(w) * int64(h)
 
 	for i := 0; i < int(record.NumLayers); i++ {
 		lr := r.colr.LayerRecords[int(record.FirstLayerIndex)+i]
-		var ol loadedOutline
-		if outlines != nil {
-			ol = outlines[i]
-		} else {
-			var err error
-			ol, err = loadOutline(opts.OutlineLoader, lr.GlyphID)
-			if err != nil {
-				return nil, err
-			}
+		ol, _, err := getOutline(lr.GlyphID)
+		if err != nil {
+			return nil, err
+		}
+		if err := consumeVertexOps(outlinePointCount(ol)); err != nil {
+			return nil, err
 		}
 		tOutline, ok := transformOutlineToCanvas(ol, f2c, w, h)
 		if !ok {
@@ -1081,22 +1120,33 @@ func (r *Renderer) renderV0(record BaseGlyphRecord, opts RenderOptions) (*Render
 
 // --- COLR v1 Rendering ---
 
+type colorLineRenderKey struct {
+	firstStop *ColorStop
+	numStops  int
+	extend    uint8
+	variable  bool
+}
+
 type renderV1State struct {
-	colr               *COLR
-	cpal               *CPAL
-	opts               RenderOptions
-	fg                 RGBA
-	scaleX             float64
-	scaleY             float64
-	canvas             Rect
-	f2c                mat2x3
-	activePaints       map[Paint]bool
-	activeGlyphs       map[uint16]bool
-	visitedNodes       int
-	outlineCache       map[uint16]loadedOutline
-	activeSurfaceBytes int64
-	maxSurfaceBytes    int64
-	remainingPixelOps  int64
+	colr                  *COLR
+	cpal                  *CPAL
+	opts                  RenderOptions
+	fg                    RGBA
+	scaleX                float64
+	scaleY                float64
+	canvas                Rect
+	f2c                   mat2x3
+	varCache              *variationEvalCache
+	activePaints          map[Paint]bool
+	activeGlyphs          map[uint16]bool
+	visitedNodes          int
+	outlineCache          map[uint16]loadedOutline
+	colorLineCache        map[colorLineRenderKey]*preparedColorLine
+	activeSurfaceBytes    int64
+	maxSurfaceBytes       int64
+	remainingPixelOps     int64
+	remainingVertexOps    int64
+	remainingColorStopOps int64
 }
 
 func (st *renderV1State) consumePixelOps(box pixelBox) error {
@@ -1111,6 +1161,32 @@ func (st *renderV1State) consumePixelOps(box pixelBox) error {
 	if ops > st.remainingPixelOps {
 		return fmt.Errorf("%w: glyph exceeded pixel operation budget (%d)", ErrPixelBudgetExceeded, defaultMaxGlyphPixelOps)
 	}
+	st.remainingPixelOps -= ops
+	return nil
+}
+
+func (st *renderV1State) consumeVertexOps(points int) error {
+	if points <= 0 {
+		return nil
+	}
+	ops := int64(points)
+	if ops > st.remainingVertexOps || ops > st.remainingPixelOps {
+		return fmt.Errorf("%w: glyph exceeded outline vertex budget (%d)", ErrPixelBudgetExceeded, defaultMaxGlyphVertexOps)
+	}
+	st.remainingVertexOps -= ops
+	st.remainingPixelOps -= ops
+	return nil
+}
+
+func (st *renderV1State) consumeColorStopOps(stops int) error {
+	if stops <= 0 {
+		return nil
+	}
+	ops := int64(stops)
+	if ops > st.remainingColorStopOps || ops > st.remainingPixelOps {
+		return fmt.Errorf("%w: glyph exceeded gradient color stop budget (%d)", ErrPixelBudgetExceeded, defaultMaxGlyphColorStopOps)
+	}
+	st.remainingColorStopOps -= ops
 	st.remainingPixelOps -= ops
 	return nil
 }
@@ -1195,17 +1271,21 @@ func (r *Renderer) renderV1(glyphID uint16, rootPaint Paint, opts RenderOptions)
 	maxDim := maxCanvasDim(opts)
 
 	st := &renderV1State{
-		colr:              r.colr,
-		cpal:              r.cpal,
-		opts:              opts,
-		fg:                fg,
-		scaleX:            scaleX,
-		scaleY:            scaleY,
-		activePaints:      make(map[Paint]bool),
-		activeGlyphs:      make(map[uint16]bool),
-		outlineCache:      make(map[uint16]loadedOutline),
-		maxSurfaceBytes:   maxSurfaceBytes(opts),
-		remainingPixelOps: defaultMaxGlyphPixelOps,
+		colr:                  r.colr,
+		cpal:                  r.cpal,
+		opts:                  opts,
+		fg:                    fg,
+		scaleX:                scaleX,
+		scaleY:                scaleY,
+		varCache:              newVariationEvalCache(r.colr, opts.VarCoords),
+		activePaints:          make(map[Paint]bool),
+		activeGlyphs:          make(map[uint16]bool),
+		outlineCache:          make(map[uint16]loadedOutline),
+		colorLineCache:        make(map[colorLineRenderKey]*preparedColorLine),
+		maxSurfaceBytes:       maxSurfaceBytes(opts),
+		remainingPixelOps:     defaultMaxGlyphPixelOps,
+		remainingVertexOps:    defaultMaxGlyphVertexOps,
+		remainingColorStopOps: defaultMaxGlyphColorStopOps,
 	}
 
 	// Evaluate top-level ClipBox if present in ClipList.
@@ -1213,7 +1293,7 @@ func (r *Renderer) renderV1(glyphID uint16, rootPaint Paint, opts RenderOptions)
 	var clipFXMin, clipFYMin, clipFXMax, clipFYMax float64
 	var clipRect Rect
 	if rawClip, ok := r.colr.ClipBoxForGlyph(glyphID); ok && rawClip != nil {
-		evalClip := r.colr.EvaluateClipBox(rawClip, opts.VarCoords)
+		evalClip := st.varCache.evaluateClipBox(rawClip)
 		clipFXMin = float64(evalClip.XMin) * scaleX
 		clipFYMin = float64(evalClip.YMin) * scaleY
 		clipFXMax = float64(evalClip.XMax) * scaleX
@@ -1394,6 +1474,9 @@ func (st *renderV1State) collectBounds(p Paint, ctm mat2x3, depth int, bb *bound
 		if err != nil {
 			return err
 		}
+		if err := st.consumeVertexOps(outlinePointCount(ol)); err != nil {
+			return err
+		}
 		bb.addOutline(ol, ctm, st.scaleX, st.scaleY)
 		// Still walk child to catch cycles/errors.
 		return st.collectBounds(paint.Paint, ctm, depth+1, bb)
@@ -1500,7 +1583,7 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 		if err := st.consumePixelOps(region); err != nil {
 			return err
 		}
-		alpha := clampF2Dot1401(st.colr.addDeltaF2Dot14(paint.Alpha, paint.VarIndexBase, 0, st.opts.VarCoords))
+		alpha := clampF2Dot1401(st.varCache.addDeltaF2Dot14(paint.Alpha, paint.VarIndexBase, 0))
 		col := resolveColor(st.cpal, st.opts.PaletteIndex, paint.PaletteIndex, st.fg, float64(alpha))
 		fillSolid(dst, col, mask, region)
 		return nil
@@ -1509,8 +1592,11 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 		if err := st.consumePixelOps(region); err != nil {
 			return err
 		}
-		line := evaluateColorLine(nil, paint.ColorLine, nil, false)
-		st.renderLinearGradient(dst, ctm, region, mask, line,
+		cl, err := st.getPreparedColorLine(paint.ColorLine, false)
+		if err != nil {
+			return err
+		}
+		st.renderLinearGradient(dst, ctm, region, mask, cl,
 			float64(paint.X0), float64(paint.Y0),
 			float64(paint.X1), float64(paint.Y1),
 			float64(paint.X2), float64(paint.Y2))
@@ -1520,22 +1606,28 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 		if err := st.consumePixelOps(region); err != nil {
 			return err
 		}
-		line := evaluateColorLine(st.colr, paint.ColorLine, st.opts.VarCoords, true)
-		x0 := float64(st.colr.addDeltaInt16(paint.X0, paint.VarIndexBase, 0, st.opts.VarCoords))
-		y0 := float64(st.colr.addDeltaInt16(paint.Y0, paint.VarIndexBase, 1, st.opts.VarCoords))
-		x1 := float64(st.colr.addDeltaInt16(paint.X1, paint.VarIndexBase, 2, st.opts.VarCoords))
-		y1 := float64(st.colr.addDeltaInt16(paint.Y1, paint.VarIndexBase, 3, st.opts.VarCoords))
-		x2 := float64(st.colr.addDeltaInt16(paint.X2, paint.VarIndexBase, 4, st.opts.VarCoords))
-		y2 := float64(st.colr.addDeltaInt16(paint.Y2, paint.VarIndexBase, 5, st.opts.VarCoords))
-		st.renderLinearGradient(dst, ctm, region, mask, line, x0, y0, x1, y1, x2, y2)
+		cl, err := st.getPreparedColorLine(paint.ColorLine, true)
+		if err != nil {
+			return err
+		}
+		x0 := float64(st.varCache.addDeltaInt16(paint.X0, paint.VarIndexBase, 0))
+		y0 := float64(st.varCache.addDeltaInt16(paint.Y0, paint.VarIndexBase, 1))
+		x1 := float64(st.varCache.addDeltaInt16(paint.X1, paint.VarIndexBase, 2))
+		y1 := float64(st.varCache.addDeltaInt16(paint.Y1, paint.VarIndexBase, 3))
+		x2 := float64(st.varCache.addDeltaInt16(paint.X2, paint.VarIndexBase, 4))
+		y2 := float64(st.varCache.addDeltaInt16(paint.Y2, paint.VarIndexBase, 5))
+		st.renderLinearGradient(dst, ctm, region, mask, cl, x0, y0, x1, y1, x2, y2)
 		return nil
 
 	case *PaintRadialGradient:
 		if err := st.consumePixelOps(region); err != nil {
 			return err
 		}
-		line := evaluateColorLine(nil, paint.ColorLine, nil, false)
-		st.renderRadialGradient(dst, ctm, region, mask, line,
+		cl, err := st.getPreparedColorLine(paint.ColorLine, false)
+		if err != nil {
+			return err
+		}
+		st.renderRadialGradient(dst, ctm, region, mask, cl,
 			float64(paint.X0), float64(paint.Y0), float64(paint.R0),
 			float64(paint.X1), float64(paint.Y1), float64(paint.R1))
 		return nil
@@ -1544,37 +1636,44 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 		if err := st.consumePixelOps(region); err != nil {
 			return err
 		}
-		line := evaluateColorLine(st.colr, paint.ColorLine, st.opts.VarCoords, true)
-		x0 := float64(st.colr.addDeltaInt16(paint.X0, paint.VarIndexBase, 0, st.opts.VarCoords))
-		y0 := float64(st.colr.addDeltaInt16(paint.Y0, paint.VarIndexBase, 1, st.opts.VarCoords))
-		r0 := float64(st.colr.addDeltaUint16(paint.R0, paint.VarIndexBase, 2, st.opts.VarCoords))
-		x1 := float64(st.colr.addDeltaInt16(paint.X1, paint.VarIndexBase, 3, st.opts.VarCoords))
-		y1 := float64(st.colr.addDeltaInt16(paint.Y1, paint.VarIndexBase, 4, st.opts.VarCoords))
-		r1 := float64(st.colr.addDeltaUint16(paint.R1, paint.VarIndexBase, 5, st.opts.VarCoords))
-		st.renderRadialGradient(dst, ctm, region, mask, line, x0, y0, r0, x1, y1, r1)
+		cl, err := st.getPreparedColorLine(paint.ColorLine, true)
+		if err != nil {
+			return err
+		}
+		x0 := float64(st.varCache.addDeltaInt16(paint.X0, paint.VarIndexBase, 0))
+		y0 := float64(st.varCache.addDeltaInt16(paint.Y0, paint.VarIndexBase, 1))
+		r0 := float64(st.varCache.addDeltaUint16(paint.R0, paint.VarIndexBase, 2))
+		x1 := float64(st.varCache.addDeltaInt16(paint.X1, paint.VarIndexBase, 3))
+		y1 := float64(st.varCache.addDeltaInt16(paint.Y1, paint.VarIndexBase, 4))
+		r1 := float64(st.varCache.addDeltaUint16(paint.R1, paint.VarIndexBase, 5))
+		st.renderRadialGradient(dst, ctm, region, mask, cl, x0, y0, r0, x1, y1, r1)
 		return nil
 
 	case *PaintSweepGradient:
 		if err := st.consumePixelOps(region); err != nil {
 			return err
 		}
-		line := evaluateColorLine(nil, paint.ColorLine, nil, false)
-		st.renderSweepGradient(dst, ctm, region, mask, line,
+		cl, err := st.getPreparedColorLine(paint.ColorLine, false)
+		if err != nil {
+			return err
+		}
+		return st.renderSweepGradient(dst, ctm, region, mask, cl,
 			float64(paint.CenterX), float64(paint.CenterY),
 			float64(paint.StartAngle), float64(paint.EndAngle))
-		return nil
 
 	case *PaintVarSweepGradient:
 		if err := st.consumePixelOps(region); err != nil {
 			return err
 		}
-		line := evaluateColorLine(st.colr, paint.ColorLine, st.opts.VarCoords, true)
-		cx := float64(st.colr.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 0, st.opts.VarCoords))
-		cy := float64(st.colr.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 1, st.opts.VarCoords))
-		sa := float64(st.colr.addDeltaF2Dot14(paint.StartAngle, paint.VarIndexBase, 2, st.opts.VarCoords))
-		ea := float64(st.colr.addDeltaF2Dot14(paint.EndAngle, paint.VarIndexBase, 3, st.opts.VarCoords))
-		st.renderSweepGradient(dst, ctm, region, mask, line, cx, cy, sa, ea)
-		return nil
+		cl, err := st.getPreparedColorLine(paint.ColorLine, true)
+		if err != nil {
+			return err
+		}
+		cx := float64(st.varCache.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 0))
+		cy := float64(st.varCache.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 1))
+		sa := float64(st.varCache.addDeltaF2Dot14(paint.StartAngle, paint.VarIndexBase, 2))
+		ea := float64(st.varCache.addDeltaF2Dot14(paint.EndAngle, paint.VarIndexBase, 3))
+		return st.renderSweepGradient(dst, ctm, region, mask, cl, cx, cy, sa, ea)
 
 	case *PaintGlyph:
 		return st.renderPaintGlyph(paint, ctm, dst, region, mask, depth)
@@ -1663,8 +1762,7 @@ func (st *renderV1State) renderPaint(p Paint, ctm mat2x3, dst *rgbaSurface, regi
 }
 
 func (st *renderV1State) evalTransformPaint(p Paint) (child Paint, m mat2x3, ok bool, err error) {
-	coords := st.opts.VarCoords
-	c := st.colr
+	vc := st.varCache
 	switch paint := p.(type) {
 	case *PaintTransform:
 		t := paint.Transform
@@ -1676,76 +1774,76 @@ func (st *renderV1State) evalTransformPaint(p Paint) (child Paint, m mat2x3, ok 
 	case *PaintVarTransform:
 		t := paint.Transform
 		m = mat2x3{
-			xx: float64(c.addDeltaFixed1616(t.XX, paint.VarIndexBase, 0, coords)),
-			yx: float64(c.addDeltaFixed1616(t.YX, paint.VarIndexBase, 1, coords)),
-			xy: float64(c.addDeltaFixed1616(t.XY, paint.VarIndexBase, 2, coords)),
-			yy: float64(c.addDeltaFixed1616(t.YY, paint.VarIndexBase, 3, coords)),
-			dx: float64(c.addDeltaFixed1616(t.DX, paint.VarIndexBase, 4, coords)),
-			dy: float64(c.addDeltaFixed1616(t.DY, paint.VarIndexBase, 5, coords)),
+			xx: float64(vc.addDeltaFixed1616(t.XX, paint.VarIndexBase, 0)),
+			yx: float64(vc.addDeltaFixed1616(t.YX, paint.VarIndexBase, 1)),
+			xy: float64(vc.addDeltaFixed1616(t.XY, paint.VarIndexBase, 2)),
+			yy: float64(vc.addDeltaFixed1616(t.YY, paint.VarIndexBase, 3)),
+			dx: float64(vc.addDeltaFixed1616(t.DX, paint.VarIndexBase, 4)),
+			dy: float64(vc.addDeltaFixed1616(t.DY, paint.VarIndexBase, 5)),
 		}
 		return paint.Paint, m, m.isFinite(), nil
 	case *PaintTranslate:
 		return paint.Paint, translateMat(float64(paint.DX), float64(paint.DY)), true, nil
 	case *PaintVarTranslate:
-		dx := float64(c.addDeltaInt16(paint.DX, paint.VarIndexBase, 0, coords))
-		dy := float64(c.addDeltaInt16(paint.DY, paint.VarIndexBase, 1, coords))
+		dx := float64(vc.addDeltaInt16(paint.DX, paint.VarIndexBase, 0))
+		dy := float64(vc.addDeltaInt16(paint.DY, paint.VarIndexBase, 1))
 		return paint.Paint, translateMat(dx, dy), true, nil
 	case *PaintScale:
 		return paint.Paint, scaleMat(float64(paint.ScaleX), float64(paint.ScaleY)), true, nil
 	case *PaintVarScale:
-		sx := float64(c.addDeltaF2Dot14(paint.ScaleX, paint.VarIndexBase, 0, coords))
-		sy := float64(c.addDeltaF2Dot14(paint.ScaleY, paint.VarIndexBase, 1, coords))
+		sx := float64(vc.addDeltaF2Dot14(paint.ScaleX, paint.VarIndexBase, 0))
+		sy := float64(vc.addDeltaF2Dot14(paint.ScaleY, paint.VarIndexBase, 1))
 		return paint.Paint, scaleMat(sx, sy), true, nil
 	case *PaintScaleAroundCenter:
 		return paint.Paint, scaleAroundMat(float64(paint.ScaleX), float64(paint.ScaleY), float64(paint.CenterX), float64(paint.CenterY)), true, nil
 	case *PaintVarScaleAroundCenter:
-		sx := float64(c.addDeltaF2Dot14(paint.ScaleX, paint.VarIndexBase, 0, coords))
-		sy := float64(c.addDeltaF2Dot14(paint.ScaleY, paint.VarIndexBase, 1, coords))
-		cx := float64(c.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 2, coords))
-		cy := float64(c.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 3, coords))
+		sx := float64(vc.addDeltaF2Dot14(paint.ScaleX, paint.VarIndexBase, 0))
+		sy := float64(vc.addDeltaF2Dot14(paint.ScaleY, paint.VarIndexBase, 1))
+		cx := float64(vc.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 2))
+		cy := float64(vc.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 3))
 		return paint.Paint, scaleAroundMat(sx, sy, cx, cy), true, nil
 	case *PaintScaleUniform:
 		s := float64(paint.Scale)
 		return paint.Paint, scaleMat(s, s), true, nil
 	case *PaintVarScaleUniform:
-		s := float64(c.addDeltaF2Dot14(paint.Scale, paint.VarIndexBase, 0, coords))
+		s := float64(vc.addDeltaF2Dot14(paint.Scale, paint.VarIndexBase, 0))
 		return paint.Paint, scaleMat(s, s), true, nil
 	case *PaintScaleUniformAroundCenter:
 		s := float64(paint.Scale)
 		return paint.Paint, scaleAroundMat(s, s, float64(paint.CenterX), float64(paint.CenterY)), true, nil
 	case *PaintVarScaleUniformAroundCenter:
-		s := float64(c.addDeltaF2Dot14(paint.Scale, paint.VarIndexBase, 0, coords))
-		cx := float64(c.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 1, coords))
-		cy := float64(c.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 2, coords))
+		s := float64(vc.addDeltaF2Dot14(paint.Scale, paint.VarIndexBase, 0))
+		cx := float64(vc.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 1))
+		cy := float64(vc.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 2))
 		return paint.Paint, scaleAroundMat(s, s, cx, cy), true, nil
 	case *PaintRotate:
 		return paint.Paint, rotateMat(float64(paint.Angle)), true, nil
 	case *PaintVarRotate:
-		a := float64(c.addDeltaF2Dot14(paint.Angle, paint.VarIndexBase, 0, coords))
+		a := float64(vc.addDeltaF2Dot14(paint.Angle, paint.VarIndexBase, 0))
 		return paint.Paint, rotateMat(a), true, nil
 	case *PaintRotateAroundCenter:
 		return paint.Paint, rotateAroundMat(float64(paint.Angle), float64(paint.CenterX), float64(paint.CenterY)), true, nil
 	case *PaintVarRotateAroundCenter:
-		a := float64(c.addDeltaF2Dot14(paint.Angle, paint.VarIndexBase, 0, coords))
-		cx := float64(c.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 1, coords))
-		cy := float64(c.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 2, coords))
+		a := float64(vc.addDeltaF2Dot14(paint.Angle, paint.VarIndexBase, 0))
+		cx := float64(vc.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 1))
+		cy := float64(vc.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 2))
 		return paint.Paint, rotateAroundMat(a, cx, cy), true, nil
 	case *PaintSkew:
 		m, ok = skewMat(float64(paint.XSkewAngle), float64(paint.YSkewAngle))
 		return paint.Paint, m, ok, nil
 	case *PaintVarSkew:
-		ax := float64(c.addDeltaF2Dot14(paint.XSkewAngle, paint.VarIndexBase, 0, coords))
-		ay := float64(c.addDeltaF2Dot14(paint.YSkewAngle, paint.VarIndexBase, 1, coords))
+		ax := float64(vc.addDeltaF2Dot14(paint.XSkewAngle, paint.VarIndexBase, 0))
+		ay := float64(vc.addDeltaF2Dot14(paint.YSkewAngle, paint.VarIndexBase, 1))
 		m, ok = skewMat(ax, ay)
 		return paint.Paint, m, ok, nil
 	case *PaintSkewAroundCenter:
 		m, ok = skewAroundMat(float64(paint.XSkewAngle), float64(paint.YSkewAngle), float64(paint.CenterX), float64(paint.CenterY))
 		return paint.Paint, m, ok, nil
 	case *PaintVarSkewAroundCenter:
-		ax := float64(c.addDeltaF2Dot14(paint.XSkewAngle, paint.VarIndexBase, 0, coords))
-		ay := float64(c.addDeltaF2Dot14(paint.YSkewAngle, paint.VarIndexBase, 1, coords))
-		cx := float64(c.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 2, coords))
-		cy := float64(c.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 3, coords))
+		ax := float64(vc.addDeltaF2Dot14(paint.XSkewAngle, paint.VarIndexBase, 0))
+		ay := float64(vc.addDeltaF2Dot14(paint.YSkewAngle, paint.VarIndexBase, 1))
+		cx := float64(vc.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 2))
+		cy := float64(vc.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 3))
 		m, ok = skewAroundMat(ax, ay, cx, cy)
 		return paint.Paint, m, ok, nil
 	default:
@@ -1758,10 +1856,17 @@ func (st *renderV1State) renderPaintGlyph(paint *PaintGlyph, ctm mat2x3, dst *rg
 	if err != nil {
 		return err
 	}
+	numPts := outlinePointCount(ol)
+	if err := st.consumeVertexOps(numPts); err != nil {
+		return err
+	}
 	totalM := st.f2c.mul(ctm)
 	maskBox, ok := outlineCanvasBounds(ol, totalM, region)
 	if !ok {
 		return nil
+	}
+	if err := st.consumeVertexOps(numPts); err != nil {
+		return err
 	}
 	maskW, maskH := maskBox.width(), maskBox.height()
 	localM := translateMat(-float64(maskBox.x0), -float64(maskBox.y0)).mul(totalM)
@@ -1891,25 +1996,44 @@ type resolvedStop struct {
 }
 
 type preparedColorLine struct {
-	extend uint8
-	stops  []resolvedStop
-	tMin   float64
-	tMax   float64
-	span   float64
+	extend   uint8
+	stops    []resolvedStop
+	tMin     float64
+	tMax     float64
+	span     float64
+	reversed *preparedColorLine
 }
 
-func (st *renderV1State) prepareColorLine(line ColorLine) preparedColorLine {
+func (st *renderV1State) getPreparedColorLine(line ColorLine, variable bool) (*preparedColorLine, error) {
 	n := len(line.ColorStops)
 	if n == 0 {
-		return preparedColorLine{extend: line.Extend}
+		return &preparedColorLine{extend: line.Extend}, nil
+	}
+	key := colorLineRenderKey{
+		firstStop: &line.ColorStops[0],
+		numStops:  n,
+		extend:    line.Extend,
+		variable:  variable,
+	}
+	if cl, ok := st.colorLineCache[key]; ok {
+		return cl, nil
+	}
+	if err := st.consumeColorStopOps(n); err != nil {
+		return nil, err
 	}
 	stops := make([]resolvedStop, n)
 	sorted := true
 	for i, s := range line.ColorStops {
-		off := float64(s.StopOffset)
+		stopOffset := s.StopOffset
+		alpha := clampF2Dot1401(s.Alpha)
+		if variable {
+			stopOffset = st.varCache.addDeltaF2Dot14(s.StopOffset, s.VarIndexBase, 0)
+			alpha = clampF2Dot1401(st.varCache.addDeltaF2Dot14(s.Alpha, s.VarIndexBase, 1))
+		}
+		off := float64(stopOffset)
 		stops[i] = resolvedStop{
 			offset: off,
-			color:  resolveColor(st.cpal, st.opts.PaletteIndex, s.PaletteIndex, st.fg, float64(clampF2Dot1401(s.Alpha))),
+			color:  resolveColor(st.cpal, st.opts.PaletteIndex, s.PaletteIndex, st.fg, float64(alpha)),
 		}
 		if i > 0 && off < stops[i-1].offset {
 			sorted = false
@@ -1922,13 +2046,41 @@ func (st *renderV1State) prepareColorLine(line ColorLine) preparedColorLine {
 	}
 	tMin := stops[0].offset
 	tMax := stops[n-1].offset
-	return preparedColorLine{
+	cl := &preparedColorLine{
 		extend: line.Extend,
 		stops:  stops,
 		tMin:   tMin,
 		tMax:   tMax,
 		span:   tMax - tMin,
 	}
+	st.colorLineCache[key] = cl
+	return cl, nil
+}
+
+func (st *renderV1State) getReversedColorLine(cl *preparedColorLine) (*preparedColorLine, error) {
+	if cl.reversed != nil {
+		return cl.reversed, nil
+	}
+	n := len(cl.stops)
+	if err := st.consumeColorStopOps(n); err != nil {
+		return nil, err
+	}
+	rev := make([]resolvedStop, n)
+	for i := 0; i < n; i++ {
+		s := cl.stops[n-1-i]
+		if cl.span > 0 {
+			s.offset = cl.tMin + (cl.tMax - s.offset)
+		}
+		rev[i] = s
+	}
+	cl.reversed = &preparedColorLine{
+		extend: cl.extend,
+		stops:  rev,
+		tMin:   cl.tMin,
+		tMax:   cl.tMax,
+		span:   cl.span,
+	}
+	return cl.reversed, nil
 }
 
 // sample evaluates the color line at parameter t (in original stop-offset space).
@@ -2028,9 +2180,8 @@ func (cl *preparedColorLine) interpolateClamped(t float64) premulRGBA {
 	}
 }
 
-func (st *renderV1State) renderLinearGradient(dst *rgbaSurface, ctm mat2x3, region pixelBox, mask *alphaMask, line ColorLine, x0, y0, x1, y1, x2, y2 float64) {
-	cl := st.prepareColorLine(line)
-	if len(cl.stops) == 0 {
+func (st *renderV1State) renderLinearGradient(dst *rgbaSurface, ctm mat2x3, region pixelBox, mask *alphaMask, cl *preparedColorLine, x0, y0, x1, y1, x2, y2 float64) {
+	if cl == nil || len(cl.stops) == 0 {
 		return
 	}
 	invTotal, ok := st.f2c.mul(ctm).invert()
@@ -2083,9 +2234,8 @@ func (st *renderV1State) renderLinearGradient(dst *rgbaSurface, ctm mat2x3, regi
 	}
 }
 
-func (st *renderV1State) renderRadialGradient(dst *rgbaSurface, ctm mat2x3, region pixelBox, mask *alphaMask, line ColorLine, x0, y0, r0, x1, y1, r1 float64) {
-	cl := st.prepareColorLine(line)
-	if len(cl.stops) == 0 {
+func (st *renderV1State) renderRadialGradient(dst *rgbaSurface, ctm mat2x3, region pixelBox, mask *alphaMask, cl *preparedColorLine, x0, y0, r0, x1, y1, r1 float64) {
+	if cl == nil || len(cl.stops) == 0 {
 		return
 	}
 	invTotal, ok := st.f2c.mul(ctm).invert()
@@ -2178,15 +2328,14 @@ func (st *renderV1State) renderRadialGradient(dst *rgbaSurface, ctm mat2x3, regi
 	}
 }
 
-func (st *renderV1State) renderSweepGradient(dst *rgbaSurface, ctm mat2x3, region pixelBox, mask *alphaMask, line ColorLine, cx, cy, startAngleHalfTurns, endAngleHalfTurns float64) {
-	cl := st.prepareColorLine(line)
-	n := len(cl.stops)
-	if n == 0 {
-		return
+func (st *renderV1State) renderSweepGradient(dst *rgbaSurface, ctm mat2x3, region pixelBox, mask *alphaMask, cl *preparedColorLine, cx, cy, startAngleHalfTurns, endAngleHalfTurns float64) error {
+	if cl == nil || len(cl.stops) == 0 {
+		return nil
 	}
+	n := len(cl.stops)
 	invTotal, ok := st.f2c.mul(ctm).invert()
 	if !ok {
-		return
+		return nil
 	}
 
 	// Single stop paints solid everywhere unless start == end with repeat/reflect.
@@ -2194,16 +2343,16 @@ func (st *renderV1State) renderSweepGradient(dst *rgbaSurface, ctm mat2x3, regio
 	a1Deg := endAngleHalfTurns * 180.0
 	if a0Deg == a1Deg {
 		if cl.extend == ExtendRepeat || cl.extend == ExtendReflect {
-			return
+			return nil
 		}
 		if n == 1 {
 			fillSolid(dst, cl.stops[0].color, mask, region)
-			return
+			return nil
 		}
 	}
 	if n == 1 {
 		fillSolid(dst, cl.stops[0].color, mask, region)
-		return
+		return nil
 	}
 
 	// Normalize stop range [tMin, tMax] onto effective angular interval [effStart, effEnd].
@@ -2211,27 +2360,22 @@ func (st *renderV1State) renderSweepGradient(dst *rgbaSurface, ctm mat2x3, regio
 	effStart := a0Deg + cl.tMin*delta
 	effEnd := a0Deg + cl.tMax*delta
 	stops := cl.stops
-	tMin, spanStop := cl.tMin, cl.span
 
 	// Ensure counter-clockwise orientation (effEnd >= effStart); if reversed, flip stops.
 	if effEnd < effStart {
 		effStart, effEnd = effEnd, effStart
-		rev := make([]resolvedStop, n)
-		for i := 0; i < n; i++ {
-			s := stops[n-1-i]
-			if spanStop > 0 {
-				s.offset = tMin + (cl.tMax - s.offset)
-			}
-			rev[i] = s
+		var err error
+		cl, err = st.getReversedColorLine(cl)
+		if err != nil {
+			return err
 		}
-		stops = rev
-		cl.stops = rev
+		stops = cl.stops
 	}
 	angSpan := effEnd - effStart
 
 	if angSpan <= 1e-12 {
 		if cl.extend == ExtendRepeat || cl.extend == ExtendReflect {
-			return
+			return nil
 		}
 	}
 
@@ -2313,6 +2457,7 @@ func (st *renderV1State) renderSweepGradient(dst *rgbaSurface, ctm mat2x3, regio
 			dst.pixels[dstIdx] = compositeSrcOver(col, dst.pixels[dstIdx])
 		}
 	}
+	return nil
 }
 
 // --- Porter-Duff and W3C Blend Mode Compositing (0..27) ---

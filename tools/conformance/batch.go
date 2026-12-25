@@ -79,18 +79,17 @@ func runBatchCommand(args []string, stdout, stderr io.Writer) error {
 		}
 		return err
 	}
+	outputPaths, err := resolveBatchOutputPaths(opts.OutputDir, opts.Requests, opts.OutputSuffix)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(opts.OutputDir, 0o755); err != nil {
 		return err
 	}
 
 	failures := 0
 	for i, requestPath := range opts.Requests {
-		outputPath, err := batchOutputPath(opts.OutputDir, requestPath, opts.OutputSuffix)
-		if err != nil {
-			failures++
-			fmt.Fprintf(stdout, "[%d/%d] %s\n  FAIL: %v\n", i+1, len(opts.Requests), requestPath, err)
-			continue
-		}
+		outputPath := outputPaths[i]
 		fmt.Fprintf(stdout, "[%d/%d] %s -> %s\n", i+1, len(opts.Requests), requestPath, outputPath)
 
 		dump, err := buildBatchDump(opts, requestPath, outputPath, stderr)
@@ -119,22 +118,20 @@ func runBatchCompareCommand(args []string, stdout, stderr io.Writer) error {
 		}
 		return err
 	}
+	refPaths, err := resolveBatchOutputPaths(opts.ReferenceDir, opts.Requests, opts.ReferenceSuffix)
+	if err != nil {
+		return fmt.Errorf("invalid reference output paths: %w", err)
+	}
+	candPaths, err := resolveBatchOutputPaths(opts.CandidateDir, opts.Requests, opts.CandidateSuffix)
+	if err != nil {
+		return fmt.Errorf("invalid candidate output paths: %w", err)
+	}
 
 	summary := newBatchCompareSummary(len(opts.Requests))
 	for i, requestPath := range opts.Requests {
 		fmt.Fprintf(stdout, "[%d/%d] %s\n", i+1, len(opts.Requests), requestPath)
-		refPath, err := batchOutputPath(opts.ReferenceDir, requestPath, opts.ReferenceSuffix)
-		if err != nil {
-			summary.ReadErrors++
-			fmt.Fprintf(stdout, "  FAIL: invalid reference path: %v\n", err)
-			continue
-		}
-		candPath, err := batchOutputPath(opts.CandidateDir, requestPath, opts.CandidateSuffix)
-		if err != nil {
-			summary.ReadErrors++
-			fmt.Fprintf(stdout, "  FAIL: invalid candidate path: %v\n", err)
-			continue
-		}
+		refPath := refPaths[i]
+		candPath := candPaths[i]
 
 		request, err := readDumpRequest(requestPath)
 		if err != nil {
@@ -252,8 +249,8 @@ func parseBatchOptions(args []string, output io.Writer) (batchOptions, error) {
 	if opts.OutputDir == "" {
 		return opts, errors.New("missing required -out-dir")
 	}
-	if opts.visited["face"] && opts.FaceIndex < 0 {
-		return opts, fmt.Errorf("invalid -face index %d: must be non-negative", opts.FaceIndex)
+	if opts.visited["face"] && (opts.FaceIndex < 0 || opts.FaceIndex > maxFaceIndex) {
+		return opts, fmt.Errorf("invalid -face index %d: must be in [0, %d]", opts.FaceIndex, maxFaceIndex)
 	}
 
 	requests, err := expandRequestPaths([]string(requestInputs))
@@ -581,6 +578,48 @@ func validateOutputSuffix(suffix string) error {
 	return nil
 }
 
+func resolveBatchOutputPaths(outputDir string, requests []string, suffix string) ([]string, error) {
+	paths := make([]string, 0, len(requests))
+	seen := make(map[string]string, len(requests))
+	for _, requestPath := range requests {
+		outPath, err := batchOutputPath(outputDir, requestPath, suffix)
+		if err != nil {
+			return nil, err
+		}
+		key := filepath.Clean(outPath)
+		if prevReq, exists := seen[key]; exists {
+			return nil, fmt.Errorf("colliding batch output filename %q for requests %q and %q", outPath, prevReq, requestPath)
+		}
+		seen[key] = requestPath
+		paths = append(paths, outPath)
+	}
+	return paths, nil
+}
+
+func checkBatchDirNotSymlink(absDir string) error {
+	cur := filepath.Clean(absDir)
+	for {
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("batch output directory or parent %q must not be a symlink", cur)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("batch output directory parent %q is not a directory", cur)
+			}
+			return nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		cur = parent
+	}
+}
+
 func batchOutputPath(outputDir, requestPath, suffix string) (string, error) {
 	if err := validateOutputSuffix(suffix); err != nil {
 		return "", err
@@ -588,7 +627,7 @@ func batchOutputPath(outputDir, requestPath, suffix string) (string, error) {
 	base := filepath.Base(requestPath)
 	ext := filepath.Ext(base)
 	name := strings.TrimSuffix(base, ext)
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, '\x00') {
+	if name == "" || name == "." || name == ".." || strings.HasPrefix(name, ".") || strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, '\x00') {
 		return "", fmt.Errorf("invalid request filename %q", requestPath)
 	}
 	fileName := name + suffix
@@ -599,10 +638,28 @@ func batchOutputPath(outputDir, requestPath, suffix string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := checkBatchDirNotSymlink(absDir); err != nil {
+		return "", err
+	}
 	target := filepath.Join(absDir, fileName)
+	if err := ensureNotSymlinkTarget(target); err != nil {
+		return "", err
+	}
 	rel, err := filepath.Rel(absDir, target)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("batch output path %q escapes output directory %q", target, outputDir)
+	}
+	realDir, err := resolveWithExistingParentSymlinks(absDir)
+	if err != nil {
+		return "", err
+	}
+	realTarget, err := resolveWithExistingParentSymlinks(target)
+	if err != nil {
+		return "", err
+	}
+	realRel, err := filepath.Rel(realDir, realTarget)
+	if err != nil || realRel == "." || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) || filepath.IsAbs(realRel) {
+		return "", fmt.Errorf("batch output path %q escapes resolved output directory %q", target, outputDir)
 	}
 	return filepath.Join(outputDir, fileName), nil
 }

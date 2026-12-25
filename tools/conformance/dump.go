@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,7 +25,15 @@ import (
 const (
 	dumpSchema              = "ftgo.conformance.dump/v1"
 	maxGlyphListEntries     = 65536
+	maxCharListEntries      = 65536
+	maxPPEMValue            = 65535
+	maxPPEMListEntries      = 64
+	maxLoadFlagSets         = 32
+	maxRenderModeEntries    = 16
+	maxFaceIndex            = 0x7fff
+	maxDumpMatrixWork       = 1_000_000
 	maxConformanceFontBytes = 64 << 20
+	maxConformanceJSONBytes = 16 << 20
 )
 
 var errNotStandaloneType1 = errors.New("not a standalone Type 1 font")
@@ -224,6 +234,15 @@ type fileStream struct {
 }
 
 func (s *fileStream) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("negative read offset")
+	}
+	if off >= s.size {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > s.size-off {
+		p = p[:s.size-off]
+	}
 	return s.file.ReadAt(p, off)
 }
 
@@ -301,8 +320,8 @@ func parseDumpOptions(name string, args []string, output io.Writer) (dumpOptions
 	if opts.FontPath == "" {
 		return opts, errors.New("missing required -font")
 	}
-	if opts.FaceIndex < 0 {
-		return opts, fmt.Errorf("invalid -face index %d: must be non-negative", opts.FaceIndex)
+	if opts.FaceIndex < 0 || opts.FaceIndex > maxFaceIndex {
+		return opts, fmt.Errorf("invalid -face index %d: must be in [0, %d]", opts.FaceIndex, maxFaceIndex)
 	}
 
 	ppems, err := parsePPEMList(ppemList)
@@ -326,6 +345,14 @@ func parseDumpOptions(name string, args []string, output io.Writer) (dumpOptions
 		return opts, err
 	}
 
+	estSelections := len(glyphs) + len(chars)
+	if estSelections == 0 {
+		estSelections = 1
+	}
+	if err := checkDumpMatrixWorkCap(len(loadFlags), len(renderModes), len(ppems), estSelections); err != nil {
+		return opts, err
+	}
+
 	opts.PPEMs = ppems
 	opts.Glyphs = glyphs
 	opts.Chars = chars
@@ -334,7 +361,24 @@ func parseDumpOptions(name string, args []string, output io.Writer) (dumpOptions
 	return opts, nil
 }
 
+func checkDumpMatrixWorkCap(loadFlagCount, renderModeCount, ppemCount, selectionCount int) error {
+	total := int64(1)
+	for _, factor := range []int{loadFlagCount, renderModeCount, ppemCount, selectionCount} {
+		if factor <= 0 {
+			return nil
+		}
+		if total > maxDumpMatrixWork/int64(factor) {
+			return fmt.Errorf("conformance dump matrix exceeds maximum of %d glyph operations", maxDumpMatrixWork)
+		}
+		total *= int64(factor)
+	}
+	return nil
+}
+
 func buildGoDump(opts dumpOptions) (*Dump, error) {
+	if opts.FaceIndex < 0 || opts.FaceIndex > maxFaceIndex {
+		return nil, fmt.Errorf("invalid face index %d: must be in [0, %d]", opts.FaceIndex, maxFaceIndex)
+	}
 	stream, closeFn, err := openFileStream(opts.FontPath)
 	if err != nil {
 		return nil, err
@@ -352,6 +396,9 @@ func buildGoDump(opts dumpOptions) (*Dump, error) {
 	}
 
 	selections, charmap := resolveGoSelections(face, opts)
+	if err := checkDumpMatrixWorkCap(len(opts.LoadFlags), len(opts.RenderModes), len(opts.PPEMs), len(selections)); err != nil {
+		return nil, err
+	}
 	dump := newDump("go-freetype", "", source, opts, FaceInfo{
 		FaceIndex:  opts.FaceIndex,
 		NumFaces:   numFaces,
@@ -784,26 +831,63 @@ func newDump(engineName, engineVersion string, source SourceInfo, opts dumpOptio
 }
 
 func writeDump(dump *Dump, outputPath string, stdout io.Writer) error {
-	var w io.Writer = stdout
-	var file *os.File
-	if outputPath != "" && outputPath != "-" {
-		var err error
-		file, err = os.Create(outputPath)
-		if err != nil {
-			return err
-		}
-		w = file
+	if outputPath == "" || outputPath == "-" {
+		encoder := json.NewEncoder(stdout)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(dump)
 	}
 
-	encoder := json.NewEncoder(w)
-	encoder.SetIndent("", "  ")
-	encodeErr := encoder.Encode(dump)
-	if file != nil {
-		if closeErr := file.Close(); closeErr != nil && encodeErr == nil {
-			return closeErr
-		}
+	if err := ensureNotSymlinkTarget(outputPath); err != nil {
+		return err
 	}
-	return encodeErr
+
+	dir := filepath.Dir(outputPath)
+	tmpFile, err := os.CreateTemp(dir, ".ftgo-dump-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	encoder := json.NewEncoder(tmpFile)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(dump); err != nil {
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := ensureNotSymlinkTarget(outputPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, outputPath); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func ensureNotSymlinkTarget(outputPath string) error {
+	info, err := os.Lstat(outputPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to write through symlink output path %q", outputPath)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("output path %q is a directory", outputPath)
+	}
+	return nil
 }
 
 func openFileStream(path string) (*fileStream, func(), error) {
@@ -815,6 +899,14 @@ func openFileStream(path string) (*fileStream, func(), error) {
 	if err != nil {
 		file.Close()
 		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		file.Close()
+		return nil, nil, fmt.Errorf("font path %q is not a regular file", path)
+	}
+	if info.Size() > maxConformanceFontBytes {
+		file.Close()
+		return nil, nil, fmt.Errorf("font file %q exceeds maximum size of %d bytes", path, maxConformanceFontBytes)
 	}
 	return &fileStream{file: file, size: info.Size()}, func() { _ = file.Close() }, nil
 }
@@ -830,16 +922,35 @@ func buildSourceInfo(path string) (SourceInfo, error) {
 	if err != nil {
 		return SourceInfo{}, err
 	}
+	if !info.Mode().IsRegular() {
+		return SourceInfo{}, fmt.Errorf("font path %q is not a regular file", path)
+	}
+	if info.Size() > maxConformanceFontBytes {
+		return SourceInfo{}, fmt.Errorf("font file %q exceeds maximum size of %d bytes", path, maxConformanceFontBytes)
+	}
 	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
+	n, err := io.Copy(hash, io.LimitReader(file, maxConformanceFontBytes+1))
+	if err != nil {
 		return SourceInfo{}, err
+	}
+	if n > maxConformanceFontBytes {
+		return SourceInfo{}, fmt.Errorf("font file %q exceeds maximum size of %d bytes", path, maxConformanceFontBytes)
 	}
 
 	return SourceInfo{
 		Path:   path,
-		Size:   info.Size(),
+		Size:   n,
 		SHA256: fmt.Sprintf("%x", hash.Sum(nil)),
 	}, nil
+}
+
+func buildSourceInfoFromBytes(path string, data []byte) SourceInfo {
+	sum := sha256.Sum256(data)
+	return SourceInfo{
+		Path:   path,
+		Size:   int64(len(data)),
+		SHA256: fmt.Sprintf("%x", sum),
+	}
 }
 
 type dumpRequestFile struct {
@@ -866,7 +977,7 @@ type intList []int
 func (l *intList) UnmarshalJSON(data []byte) error {
 	var one int
 	if err := json.Unmarshal(data, &one); err == nil {
-		if one < 0 {
+		if one < 0 || int64(one) > math.MaxUint32 {
 			return fmt.Errorf("invalid glyph %d", one)
 		}
 		*l = []int{one}
@@ -888,7 +999,7 @@ func (l *intList) UnmarshalJSON(data []byte) error {
 		}
 		out := make([]int, len(many))
 		for i, glyph := range many {
-			if glyph < 0 {
+			if glyph < 0 || int64(glyph) > math.MaxUint32 {
 				return fmt.Errorf("invalid glyph %d", glyph)
 			}
 			out[i] = glyph
@@ -946,14 +1057,13 @@ func splitRequestList(raw string) []string {
 }
 
 func readDumpRequest(path string) (*dumpRequestFile, error) {
-	file, err := os.Open(path)
+	data, err := readBoundedRegularFile(path, maxConformanceJSONBytes)
 	if err != nil {
 		return nil, fmt.Errorf("open request: %w", err)
 	}
-	defer file.Close()
 
 	var request dumpRequestFile
-	decoder := json.NewDecoder(file)
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
 		return nil, fmt.Errorf("decode request: %w", err)
@@ -962,6 +1072,42 @@ func readDumpRequest(path string) (*dumpRequestFile, error) {
 		return nil, fmt.Errorf("decode request: %w", err)
 	}
 	return &request, nil
+}
+
+func resolveWithExistingParentSymlinks(absPath string) (string, error) {
+	cur := filepath.Clean(absPath)
+	var suffix []string
+	for {
+		_, err := os.Lstat(cur)
+		if err == nil {
+			resolved, evalErr := filepath.EvalSymlinks(cur)
+			if evalErr != nil {
+				return "", evalErr
+			}
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return resolved, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func hasDotPrefixedSegment(relPath string) bool {
+	for _, seg := range strings.Split(relPath, string(filepath.Separator)) {
+		if seg == "" || strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
 }
 
 func validateRequestOutputPath(raw string) (string, error) {
@@ -978,14 +1124,40 @@ func validateRequestOutputPath(raw string) (string, error) {
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
 		return "", fmt.Errorf("request output path %q escapes current working directory (pass -out explicitly)", raw)
 	}
+	if hasDotPrefixedSegment(clean) {
+		return "", fmt.Errorf("request output path %q contains disallowed dot-prefixed segment", raw)
+	}
+	if !strings.EqualFold(filepath.Ext(clean), ".json") {
+		return "", fmt.Errorf("request output path %q must use a .json extension", raw)
+	}
+
 	cwd, err := os.Getwd()
 	if err != nil {
 		return "", err
 	}
-	absOut := filepath.Join(cwd, clean)
-	rel, err := filepath.Rel(cwd, absOut)
+	cwdReal, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return "", err
+	}
+	absOut := filepath.Join(cwdReal, clean)
+	if info, err := os.Lstat(absOut); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("request output path %q must not be a symlink", raw)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+
+	resolvedOut, err := resolveWithExistingParentSymlinks(absOut)
+	if err != nil {
+		return "", fmt.Errorf("resolve request output path %q: %w", raw, err)
+	}
+	rel, err := filepath.Rel(cwdReal, resolvedOut)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("request output path %q escapes current working directory", raw)
+	}
+	if hasDotPrefixedSegment(rel) {
+		return "", fmt.Errorf("request output path %q resolves to disallowed dot-prefixed segment", raw)
 	}
 	return clean, nil
 }
@@ -1061,27 +1233,40 @@ func parsePPEMList(raw string) ([]SizeSpec, error) {
 		return nil, errors.New("empty -ppem list")
 	}
 	parts := strings.Split(raw, ",")
+	if len(parts) > maxPPEMListEntries*4 {
+		return nil, fmt.Errorf("ppem list exceeds maximum of %d entries", maxPPEMListEntries)
+	}
 	ppems := make([]SizeSpec, 0, len(parts))
+	seen := make(map[SizeSpec]bool, len(parts))
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
 		}
+		var spec SizeSpec
 		sep := strings.IndexAny(part, "xX")
 		if sep < 0 {
 			size, err := strconv.Atoi(part)
-			if err != nil || size <= 0 {
+			if err != nil || size <= 0 || size > maxPPEMValue {
 				return nil, fmt.Errorf("invalid ppem %q", part)
 			}
-			ppems = append(ppems, SizeSpec{X: size, Y: size})
+			spec = SizeSpec{X: size, Y: size}
+		} else {
+			x, errX := strconv.Atoi(part[:sep])
+			y, errY := strconv.Atoi(part[sep+1:])
+			if errX != nil || errY != nil || x <= 0 || y <= 0 || x > maxPPEMValue || y > maxPPEMValue {
+				return nil, fmt.Errorf("invalid ppem %q", part)
+			}
+			spec = SizeSpec{X: x, Y: y}
+		}
+		if seen[spec] {
 			continue
 		}
-		x, errX := strconv.Atoi(part[:sep])
-		y, errY := strconv.Atoi(part[sep+1:])
-		if errX != nil || errY != nil || x <= 0 || y <= 0 {
-			return nil, fmt.Errorf("invalid ppem %q", part)
+		if len(ppems) >= maxPPEMListEntries {
+			return nil, fmt.Errorf("ppem list exceeds maximum of %d entries", maxPPEMListEntries)
 		}
-		ppems = append(ppems, SizeSpec{X: x, Y: y})
+		seen[spec] = true
+		ppems = append(ppems, spec)
 	}
 	if len(ppems) == 0 {
 		return nil, errors.New("empty -ppem list")
@@ -1095,7 +1280,12 @@ func parseGlyphList(raw string) ([]int, error) {
 		return nil, nil
 	}
 	parts := strings.Split(raw, ",")
+	if len(parts) > maxGlyphListEntries*2 {
+		return nil, fmt.Errorf("glyph list exceeds maximum of %d entries", maxGlyphListEntries)
+	}
 	var glyphs []int
+	seen := make(map[int]bool)
+	var totalParsed uint64
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -1105,25 +1295,35 @@ func parseGlyphList(raw string) ([]int, error) {
 			bounds := strings.SplitN(part, "-", 2)
 			start, errStart := strconv.Atoi(strings.TrimSpace(bounds[0]))
 			end, errEnd := strconv.Atoi(strings.TrimSpace(bounds[1]))
-			if errStart != nil || errEnd != nil || start < 0 || end < start {
+			if errStart != nil || errEnd != nil || start < 0 || end < start || int64(end) > math.MaxUint32 {
 				return nil, fmt.Errorf("invalid glyph range %q", part)
 			}
 			span := uint64(end) - uint64(start) + 1
-			if span > uint64(maxGlyphListEntries) || uint64(len(glyphs))+span > uint64(maxGlyphListEntries) {
+			if span > uint64(maxGlyphListEntries) || totalParsed+span > uint64(maxGlyphListEntries) {
 				return nil, fmt.Errorf("glyph list exceeds maximum of %d entries", maxGlyphListEntries)
 			}
+			totalParsed += span
 			for glyph := start; glyph <= end; glyph++ {
+				if seen[glyph] {
+					continue
+				}
+				seen[glyph] = true
 				glyphs = append(glyphs, glyph)
 			}
 			continue
 		}
 		glyph, err := strconv.Atoi(part)
-		if err != nil || glyph < 0 {
+		if err != nil || glyph < 0 || int64(glyph) > math.MaxUint32 {
 			return nil, fmt.Errorf("invalid glyph %q", part)
 		}
-		if len(glyphs) >= maxGlyphListEntries {
+		if totalParsed >= uint64(maxGlyphListEntries) {
 			return nil, fmt.Errorf("glyph list exceeds maximum of %d entries", maxGlyphListEntries)
 		}
+		totalParsed++
+		if seen[glyph] {
+			continue
+		}
+		seen[glyph] = true
 		glyphs = append(glyphs, glyph)
 	}
 	return glyphs, nil
@@ -1135,7 +1335,11 @@ func parseCharList(raw string) ([]CharSpec, error) {
 		return nil, nil
 	}
 	parts := strings.Split(raw, ",")
+	if len(parts) > maxCharListEntries*2 {
+		return nil, fmt.Errorf("char list exceeds maximum of %d entries", maxCharListEntries)
+	}
 	chars := make([]CharSpec, 0, len(parts))
+	seen := make(map[rune]bool, len(parts))
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -1145,6 +1349,13 @@ func parseCharList(raw string) ([]CharSpec, error) {
 		if err != nil {
 			return nil, err
 		}
+		if seen[r] {
+			continue
+		}
+		if len(chars) >= maxCharListEntries {
+			return nil, fmt.Errorf("char list exceeds maximum of %d entries", maxCharListEntries)
+		}
+		seen[r] = true
 		chars = append(chars, CharSpec{Label: formatRune(r), Rune: r})
 	}
 	return chars, nil
@@ -1197,7 +1408,11 @@ func parseLoadFlagSets(raw string) ([]loadFlagSpec, error) {
 		raw = "default"
 	}
 	parts := strings.Split(raw, ",")
+	if len(parts) > maxLoadFlagSets*4 {
+		return nil, fmt.Errorf("load-flags list exceeds maximum of %d sets", maxLoadFlagSets)
+	}
 	specs := make([]loadFlagSpec, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -1207,6 +1422,13 @@ func parseLoadFlagSets(raw string) ([]loadFlagSpec, error) {
 		if err != nil {
 			return nil, err
 		}
+		if seen[spec.Name] {
+			continue
+		}
+		if len(specs) >= maxLoadFlagSets {
+			return nil, fmt.Errorf("load-flags list exceeds maximum of %d sets", maxLoadFlagSets)
+		}
+		seen[spec.Name] = true
 		specs = append(specs, spec)
 	}
 	if len(specs) == 0 {
@@ -1338,7 +1560,11 @@ func parseRenderModeList(raw string) ([]renderModeSpec, error) {
 		raw = "none"
 	}
 	parts := strings.Split(raw, ",")
+	if len(parts) > maxRenderModeEntries*4 {
+		return nil, fmt.Errorf("render-mode list exceeds maximum of %d entries", maxRenderModeEntries)
+	}
 	modes := make([]renderModeSpec, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -1348,6 +1574,13 @@ func parseRenderModeList(raw string) ([]renderModeSpec, error) {
 		if err != nil {
 			return nil, err
 		}
+		if seen[mode.Name] {
+			continue
+		}
+		if len(modes) >= maxRenderModeEntries {
+			return nil, fmt.Errorf("render-mode list exceeds maximum of %d entries", maxRenderModeEntries)
+		}
+		seen[mode.Name] = true
 		modes = append(modes, mode)
 	}
 	if len(modes) == 0 {

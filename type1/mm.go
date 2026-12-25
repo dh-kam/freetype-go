@@ -10,9 +10,10 @@ import (
 )
 
 const (
-	maxType1MMDesigns  = 16
-	maxType1MMAxes     = 16
-	maxType1ArrayDepth = 8
+	maxType1MMDesigns     = 16
+	maxType1MMAxes        = 16
+	maxType1ArrayDepth    = 8
+	maxType1ArrayElements = 65536
 )
 
 // BlendDesignMapPoint maps a user-space design coordinate to a normalized
@@ -356,6 +357,11 @@ type psArrayNode struct {
 }
 
 func parsePSArrayValue(tokens []Token, start int, depth int) (psArrayNode, int, bool) {
+	remaining := maxType1ArrayElements
+	return parsePSArrayValueBounded(tokens, start, depth, &remaining)
+}
+
+func parsePSArrayValueBounded(tokens []Token, start int, depth int, remaining *int) (psArrayNode, int, bool) {
 	if start >= len(tokens) || depth > maxType1ArrayDepth {
 		return psArrayNode{}, start, false
 	}
@@ -375,8 +381,12 @@ func parsePSArrayValue(tokens []Token, start int, depth int) (psArrayNode, int, 
 		if t.Type == "Delim" && t.Value == closeVal {
 			return node, i + 1, true
 		}
+		if *remaining <= 0 {
+			return psArrayNode{}, start, false
+		}
+		*remaining--
 		if t.Type == "Delim" && (t.Value == "[" || t.Value == "{") {
-			child, next, ok := parsePSArrayValue(tokens, i, depth+1)
+			child, next, ok := parsePSArrayValueBounded(tokens, i, depth+1, remaining)
 			if !ok {
 				return psArrayNode{}, start, false
 			}
@@ -391,9 +401,10 @@ func parsePSArrayValue(tokens []Token, start int, depth int) (psArrayNode, int, 
 }
 
 func findPSArrayNodeAfterName(tokens []Token, name string) (psArrayNode, bool) {
-	for i := 0; i+1 < len(tokens); i++ {
+	remaining := maxType1ArrayElements
+	for i := 0; i+1 < len(tokens) && remaining > 0; i++ {
 		if tokens[i].Type == "Name" && tokens[i].Value == name {
-			if node, _, ok := parsePSArrayValue(tokens, i+1, 0); ok {
+			if node, _, ok := parsePSArrayValueBounded(tokens, i+1, 0, &remaining); ok {
 				return node, true
 			}
 		}
@@ -694,12 +705,13 @@ func parseType1MultipleMastersPrivate(tokens []Token, font *Font) {
 }
 
 func parseType1OtherSubrsCount(tokens []Token) int {
-	for i := 0; i+1 < len(tokens); i++ {
+	remaining := maxType1ArrayElements
+	for i := 0; i+1 < len(tokens) && remaining > 0; i++ {
 		if tokens[i].Type != "Name" || tokens[i].Value != "OtherSubrs" {
 			continue
 		}
 		// Form 1: /OtherSubrs [ {...} {...} ... ]
-		if node, _, ok := parsePSArrayValue(tokens, i+1, 0); ok {
+		if node, _, ok := parsePSArrayValueBounded(tokens, i+1, 0, &remaining); ok {
 			return len(node.children)
 		}
 		// Form 2: /OtherSubrs N array

@@ -65,6 +65,35 @@ func TestFileStreamReadAtAndSize(t *testing.T) {
 	if err != nil || n != 2 || string(buf) != "on" {
 		t.Fatalf("ReadAt = n %d err %v buf %q, want 2 nil on", n, err, string(buf))
 	}
+
+	// Non-regular files (directories) and nil files must be rejected by NewFileStream.
+	if _, err := NewFileStream(nil); err == nil {
+		t.Fatal("NewFileStream(nil) returned nil error")
+	}
+	dirFile, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open temp dir failed: %v", err)
+	}
+	defer dirFile.Close()
+	if _, err := NewFileStream(dirFile); err == nil {
+		t.Fatal("NewFileStream(directory) returned nil error")
+	}
+
+	// Nil receiver guards on MemoryStream and FileStream.
+	var nilMem *MemoryStream
+	if nilMem.Size() != 0 || nilMem.Bytes() != nil {
+		t.Fatal("nil MemoryStream Size/Bytes returned unexpected values")
+	}
+	if _, err := nilMem.ReadAt(buf, 0); !errors.Is(err, ErrInvalidStream) {
+		t.Fatalf("nil MemoryStream.ReadAt err = %v, want ErrInvalidStream", err)
+	}
+	var nilFile *FileStream
+	if nilFile.Size() != 0 || nilFile.Type1FontPath() != "" {
+		t.Fatal("nil FileStream Size/Type1FontPath returned unexpected values")
+	}
+	if _, err := nilFile.ReadAt(buf, 0); !errors.Is(err, ErrInvalidStream) {
+		t.Fatalf("nil FileStream.ReadAt err = %v, want ErrInvalidStream", err)
+	}
 }
 
 func TestOutlineScaleTranslateAndAccessors(t *testing.T) {

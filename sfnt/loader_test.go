@@ -2453,8 +2453,18 @@ func TestLoadGlyphSimple(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadGlyph failed: %v", err)
 	}
-	if got := f.GetGlyphSlot(); got != slot {
-		t.Fatalf("GetGlyphSlot returned %T, want loaded slot %T", got, slot)
+	got := f.GetGlyphSlot()
+	if got == nil || got.GetOutline() == nil {
+		t.Fatalf("GetGlyphSlot returned %T without loaded outline", got)
+	}
+	if gotPts, wantPts := got.GetOutline().GetPoints(), slot.GetOutline().GetPoints(); len(gotPts) != len(wantPts) {
+		t.Fatalf("GetGlyphSlot point count = %d, want %d", len(gotPts), len(wantPts))
+	} else {
+		for i := range wantPts {
+			if gotPts[i] != wantPts[i] {
+				t.Fatalf("GetGlyphSlot point[%d] = %+v, want %+v", i, gotPts[i], wantPts[i])
+			}
+		}
 	}
 
 	outline := slot.GetOutline()
@@ -2712,10 +2722,10 @@ func TestPrepRerunsWhenLoadTargetSwitchesBetweenDefaultAndMono(t *testing.T) {
 	// else 256 if monochrome.
 	prep := []byte{
 		0xB0, 0x20, // selector = 0x20 (grayscale)
-		0x88, // GETINFO
-		0x58, // IF (grayscale)
+		0x88,                   // GETINFO
+		0x58,                   // IF (grayscale)
 		0xB1, 0x00, 0x80, 0x42, // Storage[0] = 128
-		0x1B, // ELSE (mono)
+		0x1B,                               // ELSE (mono)
 		0xB0, 0x00, 0xB8, 0x01, 0x00, 0x42, // Storage[0] = 256
 		0x59, // EIF
 	}

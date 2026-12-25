@@ -1,11 +1,16 @@
 #!/usr/bin/env node
 import http from 'node:http';
+import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { getMimeType, resolveStaticAsset } from '../lib/static_routes.mjs';
+import { getMimeType, isAllowedResolvedAsset, resolveStaticAsset } from '../lib/static_routes.mjs';
+
+const STATIC_OPEN_FLAGS =
+  fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK || 0) | (fsConstants.O_NOFOLLOW || 0);
+const CDP_COMMAND_TIMEOUT_MS = 30_000;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -346,7 +351,6 @@ const HARNESS_HTML = `<!DOCTYPE html>
 
 async function startStaticServer() {
   const rootReal = await fs.realpath(WASM_ROOT);
-  const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
 
   const server = http.createServer(async (req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
@@ -365,30 +369,48 @@ async function startStaticServer() {
       res.end('Forbidden');
       return;
     }
+    let fh = null;
     try {
       const targetReal = await fs.realpath(targetFile);
-      if (targetReal !== rootReal && !targetReal.startsWith(rootPrefix)) {
+      if (!isAllowedResolvedAsset(rootReal, targetReal)) {
         res.writeHead(403);
         res.end('Forbidden');
         return;
       }
-      const stat = await fs.stat(targetReal);
+      fh = await fs.open(targetReal, STATIC_OPEN_FLAGS);
+      const stat = await fh.stat();
       if (!stat.isFile()) {
+        await fh.close();
+        fh = null;
         res.writeHead(404);
         res.end('Not Found');
         return;
       }
-      const data = await fs.readFile(targetReal);
+      const data = await fh.readFile();
+      await fh.close();
+      fh = null;
       res.writeHead(200, {
         'Content-Type': getMimeType(targetReal),
         'Content-Length': data.length,
         'Cache-Control': 'no-store',
       });
       res.end(data);
-    } catch {
+    } catch (err) {
+      if (fh) {
+        await fh.close().catch(() => {});
+      }
       if (!res.headersSent) {
-        res.writeHead(404);
-        res.end('Not Found');
+        const code = err && err.code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          res.writeHead(404);
+          res.end('Not Found');
+        } else if (code === 'ELOOP') {
+          res.writeHead(403);
+          res.end('Forbidden');
+        } else {
+          res.writeHead(500);
+          res.end('Internal Server Error');
+        }
       } else {
         res.destroy();
       }
@@ -423,29 +445,54 @@ async function launchChrome({ noSandbox = false } = {}) {
   let proc = null;
   try {
     proc = spawn(CHROME_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    if (proc.stdout) {
+      proc.stdout.resume();
+    }
 
     const wsBrowserUrl = await new Promise((resolve, reject) => {
       let stderrBuf = '';
+      let settled = false;
+      const cleanupListeners = () => {
+        clearTimeout(timer);
+        proc.stderr.off('data', onStderr);
+        proc.off('error', onError);
+        proc.off('exit', onExit);
+      };
+      const onStderr = (chunk) => {
+        stderrBuf += chunk.toString('utf8');
+        if (stderrBuf.length > 64 * 1024) {
+          stderrBuf = stderrBuf.slice(-32 * 1024);
+        }
+        const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m && !settled) {
+          settled = true;
+          cleanupListeners();
+          proc.stderr.resume();
+          resolve(m[1]);
+        }
+      };
+      const onError = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        reject(new Error(`Failed to spawn Chrome: ${err.message}`));
+      };
+      const onExit = (code) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        reject(new Error(`Chrome exited early with code ${code}. stderr:\n${stderrBuf}`));
+      };
       const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
         reject(new Error(`Timed out waiting for Chrome DevTools WS URL. stderr:\n${stderrBuf}`));
       }, 15000);
 
-      proc.stderr.on('data', (chunk) => {
-        stderrBuf += chunk.toString('utf8');
-        const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-        if (m) {
-          clearTimeout(timer);
-          resolve(m[1]);
-        }
-      });
-      proc.on('error', (err) => {
-        clearTimeout(timer);
-        reject(new Error(`Failed to spawn Chrome: ${err.message}`));
-      });
-      proc.on('exit', (code) => {
-        clearTimeout(timer);
-        reject(new Error(`Chrome exited early with code ${code}. stderr:\n${stderrBuf}`));
-      });
+      proc.stderr.on('data', onStderr);
+      proc.on('error', onError);
+      proc.on('exit', onExit);
     });
 
     const u = new URL(wsBrowserUrl);
@@ -475,8 +522,9 @@ async function launchChrome({ noSandbox = false } = {}) {
 }
 
 class CDPClient {
-  constructor(wsUrl) {
+  constructor(wsUrl, defaultTimeoutMs = CDP_COMMAND_TIMEOUT_MS) {
     this.ws = new WebSocket(wsUrl);
+    this.defaultTimeoutMs = defaultTimeoutMs;
     this.nextId = 1;
     this.pending = new Map();
     this.listeners = new Map();
@@ -489,6 +537,7 @@ class CDPClient {
       this.closedErr = err;
     }
     for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
       entry.reject(err);
     }
     this.pending.clear();
@@ -498,10 +547,34 @@ class CDPClient {
     this.waiters.clear();
   }
 
-  async connect() {
+  async connect(timeoutMs = this.defaultTimeoutMs) {
     await new Promise((resolve, reject) => {
-      this.ws.addEventListener('open', resolve, { once: true });
-      this.ws.addEventListener('error', () => reject(new Error('CDP WebSocket connection error')), { once: true });
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error(`CDP WebSocket connection timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.ws.addEventListener(
+        'open',
+        () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true }
+      );
+      this.ws.addEventListener(
+        'error',
+        () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error('CDP WebSocket connection error'));
+        },
+        { once: true }
+      );
     });
     this.ws.addEventListener('close', (evt) => {
       this.rejectPending(new Error(`CDP WebSocket closed (code=${evt?.code ?? 'unknown'})`));
@@ -510,11 +583,21 @@ class CDPClient {
       this.rejectPending(new Error('CDP WebSocket error'));
     });
     this.ws.addEventListener('message', (evt) => {
-      const msg = JSON.parse(evt.data.toString());
+      let msg;
+      try {
+        msg = JSON.parse(typeof evt.data === 'string' ? evt.data : evt.data.toString());
+      } catch (err) {
+        this.rejectPending(new Error(`CDP malformed JSON frame: ${err && err.message ? err.message : err}`));
+        return;
+      }
+      if (!msg || typeof msg !== 'object') {
+        return;
+      }
       if (msg.id) {
         const entry = this.pending.get(msg.id);
         if (entry) {
           this.pending.delete(msg.id);
+          clearTimeout(entry.timer);
           if (msg.error) {
             entry.reject(new Error(`CDP ${entry.method}: ${msg.error.message}`));
           } else {
@@ -530,23 +613,29 @@ class CDPClient {
     });
   }
 
-  send(method, params = {}) {
+  send(method, params = {}, timeoutMs = this.defaultTimeoutMs) {
     if (this.closedErr || this.ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(this.closedErr || new Error(`CDP WebSocket not open (state=${this.ws.readyState})`));
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) {
+          reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, method, timer });
       try {
         this.ws.send(JSON.stringify({ id, method, params }));
       } catch (err) {
+        clearTimeout(timer);
         this.pending.delete(id);
         reject(err);
       }
     });
   }
 
-  once(eventMethod) {
+  once(eventMethod, timeoutMs = this.defaultTimeoutMs) {
     if (this.closedErr) {
       return Promise.reject(this.closedErr);
     }
@@ -556,12 +645,19 @@ class CDPClient {
         set = new Set();
         this.listeners.set(eventMethod, set);
       }
+      const timer = setTimeout(() => {
+        set.delete(wrapper);
+        this.waiters.delete(onReject);
+        reject(new Error(`CDP event ${eventMethod} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
       const onReject = (err) => {
+        clearTimeout(timer);
         set.delete(wrapper);
         this.waiters.delete(onReject);
         reject(err);
       };
       const wrapper = (params) => {
+        clearTimeout(timer);
         set.delete(wrapper);
         this.waiters.delete(onReject);
         resolve(params);
@@ -674,6 +770,37 @@ async function main() {
   const { server, baseUrl } = await startStaticServer();
   let chrome = null;
   let cdp = null;
+  let cleanupPromise = null;
+
+  const cleanup = () => {
+    if (!cleanupPromise) {
+      cleanupPromise = (async () => {
+        if (cdp) {
+          cdp.close();
+          cdp = null;
+        }
+        if (chrome) {
+          const { proc, userDataDir } = chrome;
+          chrome = null;
+          try {
+            proc.kill('SIGKILL');
+          } catch {}
+          await fs.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+        }
+        try {
+          server.close();
+        } catch {}
+      })();
+    }
+    return cleanupPromise;
+  };
+
+  const onSignal = (sig) => {
+    const code = sig === 'SIGINT' ? 130 : 143;
+    cleanup().finally(() => process.exit(code));
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
 
   try {
     chrome = await launchChrome({ noSandbox: opts.noSandbox });
@@ -851,12 +978,9 @@ async function main() {
       );
     }
   } finally {
-    if (cdp) cdp.close();
-    if (chrome) {
-      chrome.proc.kill('SIGKILL');
-      await fs.rm(chrome.userDataDir, { recursive: true, force: true }).catch(() => {});
-    }
-    server.close();
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+    await cleanup();
   }
 }
 

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -119,14 +118,13 @@ func parseCompareOptions(args []string, output io.Writer) (compareOptions, error
 }
 
 func readDump(path string) (*Dump, error) {
-	file, err := os.Open(path)
+	data, err := readBoundedRegularFile(path, maxConformanceJSONBytes)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
 
 	var dump Dump
-	decoder := json.NewDecoder(file)
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	if err := decoder.Decode(&dump); err != nil {
 		return nil, err
 	}

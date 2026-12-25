@@ -3,6 +3,7 @@
 package main
 
 import (
+	"container/list"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -27,15 +28,63 @@ const (
 	maxTotalLoadedFontBytes      = 256 << 20
 	maxLoadedFonts               = 64
 	maxFallbackFonts             = 32
+	maxFontIDLen                 = 256
+	maxShortOptionLen            = 64
 	maxRenderTextGlyphCacheBytes = 32 << 20
+	maxPlacedGlyphs              = 65536
+	maxRenderTextPixelBlits      = 64_000_000
+	maxRenderTextRasterOps       = 32768
+	maxRenderTextRasterPixels    = 128_000_000
 	maxWASMPixelSize             = 4096
 	maxTextRunes                 = 12000
+	maxRawTextUTF16Units         = maxTextRunes * 2
 	maxCanvasWidth               = 4096
 	maxCanvasHeight              = 8192
 	maxCanvasPixels              = 16_000_000
 	defaultCanvasPadX            = 24
 	defaultCanvasPadY            = 24
 )
+
+func normalizeRenderText(rawText string, maxRunes int) (string, int, bool) {
+	var b strings.Builder
+	growHint := len(rawText)
+	if growHint > maxRunes*4 {
+		growHint = maxRunes * 4
+	}
+	b.Grow(growHint)
+	runeCount := 0
+	prevCR := false
+	for _, r := range rawText {
+		if prevCR {
+			prevCR = false
+			if r == '\n' {
+				continue
+			}
+		}
+		switch r {
+		case '\r':
+			runeCount++
+			if runeCount > maxRunes {
+				return "", 0, false
+			}
+			b.WriteByte('\n')
+			prevCR = true
+		case '\t':
+			runeCount += 4
+			if runeCount > maxRunes {
+				return "", 0, false
+			}
+			b.WriteString("    ")
+		default:
+			runeCount++
+			if runeCount > maxRunes {
+				return "", 0, false
+			}
+			b.WriteRune(r)
+		}
+	}
+	return b.String(), runeCount, true
+}
 
 func isUint8Array(v js.Value) bool {
 	if v.Type() != js.TypeObject {
@@ -138,6 +187,7 @@ func parseCanvas2DCalibration(v js.Value) canvas2DCalibration {
 type loadedFontEntry struct {
 	face           *sfnt.Face
 	meta           fontMetadata
+	decodedBytes   int64
 	pixelSize      int
 	renderProfile  api.RenderProfile
 	subpixelLayout bool
@@ -220,6 +270,10 @@ func setFallbackFonts(this js.Value, args []js.Value) (ret interface{}) {
 	for i := 0; i < n; i++ {
 		v := arr.Index(i)
 		if v.Type() != js.TypeString {
+			continue
+		}
+		vLen := v.Length()
+		if vLen <= 0 || vLen > maxFontIDLen {
 			continue
 		}
 		id := v.String()
@@ -562,6 +616,13 @@ func loadFont(this js.Value, args []js.Value) (ret interface{}) {
 	if args[0].Type() != js.TypeString {
 		return "Error: fontId must be a string"
 	}
+	fontIDLen := args[0].Length()
+	if fontIDLen <= 0 {
+		return "Error: fontId cannot be empty"
+	}
+	if fontIDLen > maxFontIDLen {
+		return fmt.Sprintf("Error: fontId exceeds maximum length of %d characters", maxFontIDLen)
+	}
 	fontID := args[0].String()
 	if fontID == "" {
 		return "Error: fontId cannot be empty"
@@ -580,11 +641,17 @@ func loadFont(this js.Value, args []js.Value) (ret interface{}) {
 		return fmt.Sprintf("Error: maximum loaded font limit (%d) reached; unload a font first", maxLoadedFonts)
 	}
 	var retainedBytes int64
+	var retainedDecodedBytes int64
 	for id, existing := range loadedFonts {
 		if id == fontID || existing == nil {
 			continue
 		}
 		retainedBytes += int64(existing.meta.byteLength)
+		dec := existing.decodedBytes
+		if dec <= 0 {
+			dec = int64(existing.meta.byteLength)
+		}
+		retainedDecodedBytes += dec
 	}
 	if retainedBytes+int64(dataLen) > maxTotalLoadedFontBytes {
 		return fmt.Sprintf("Error: total loaded font memory exceeds limit (%d bytes); unload a font first", maxTotalLoadedFontBytes)
@@ -609,6 +676,13 @@ func loadFont(this js.Value, args []js.Value) (ret interface{}) {
 	stream, err := helper.DecodeWOFFIfNeeded(stream)
 	if err != nil {
 		return fmt.Sprintf("Error: decode WOFF container failed: %v", err)
+	}
+	decodedBytes := stream.Size()
+	if decodedBytes <= 0 || decodedBytes > maxWASMFontBytes {
+		return fmt.Sprintf("Error: decoded font size %d exceeds limit (%d bytes)", decodedBytes, maxWASMFontBytes)
+	}
+	if retainedDecodedBytes+decodedBytes > maxTotalLoadedFontBytes {
+		return fmt.Sprintf("Error: total decoded font memory exceeds limit (%d bytes); unload a font first", maxTotalLoadedFontBytes)
 	}
 
 	numFaces, err := sfnt.NumFaces(stream)
@@ -662,6 +736,7 @@ func loadFont(this js.Value, args []js.Value) (ret interface{}) {
 	loadedFonts[fontID] = &loadedFontEntry{
 		face:           sfntFace,
 		meta:           meta,
+		decodedBytes:   decodedBytes,
 		pixelSize:      0,
 		renderProfile:  api.RenderProfileFreeType,
 		hintingEnabled: true,
@@ -701,6 +776,10 @@ func unloadFont(this js.Value, args []js.Value) interface{} {
 	if len(args) < 1 || args[0].Type() != js.TypeString {
 		return false
 	}
+	idLen := args[0].Length()
+	if idLen <= 0 || idLen > maxFontIDLen {
+		return false
+	}
 	id := args[0].String()
 	_, existed := loadedFonts[id]
 	delete(loadedFonts, id)
@@ -716,10 +795,87 @@ type cachedGlyphBitmap struct {
 	pixels  []byte
 }
 
+type glyphCacheKey struct {
+	faceIdx int
+	gid     int
+	subX26  int32
+}
+
+type glyphLRUEntry struct {
+	key   glyphCacheKey
+	bmp   *cachedGlyphBitmap
+	bytes int64
+}
+
+type glyphLRUCache struct {
+	maxBytes int64
+	curBytes int64
+	items    map[glyphCacheKey]*list.Element
+	order    *list.List
+}
+
+func newGlyphLRUCache(maxBytes int64) *glyphLRUCache {
+	return &glyphLRUCache{
+		maxBytes: maxBytes,
+		items:    make(map[glyphCacheKey]*list.Element, 96),
+		order:    list.New(),
+	}
+}
+
+func (c *glyphLRUCache) Get(key glyphCacheKey) (*cachedGlyphBitmap, bool) {
+	elem, ok := c.items[key]
+	if !ok {
+		return nil, false
+	}
+	c.order.MoveToFront(elem)
+	return elem.Value.(*glyphLRUEntry).bmp, true
+}
+
+func (c *glyphLRUCache) Put(key glyphCacheKey, bmp *cachedGlyphBitmap) {
+	entryBytes := int64(len(bmp.pixels)) + 64
+	if elem, ok := c.items[key]; ok {
+		old := elem.Value.(*glyphLRUEntry)
+		c.curBytes -= old.bytes
+		old.bmp = bmp
+		old.bytes = entryBytes
+		c.curBytes += entryBytes
+		c.order.MoveToFront(elem)
+	} else {
+		if entryBytes > c.maxBytes {
+			return
+		}
+		for c.curBytes+entryBytes > c.maxBytes && c.order.Len() > 0 {
+			oldest := c.order.Back()
+			ent := oldest.Value.(*glyphLRUEntry)
+			delete(c.items, ent.key)
+			c.order.Remove(oldest)
+			c.curBytes -= ent.bytes
+		}
+		elem := c.order.PushFront(&glyphLRUEntry{
+			key:   key,
+			bmp:   bmp,
+			bytes: entryBytes,
+		})
+		c.items[key] = elem
+		c.curBytes += entryBytes
+	}
+	for c.curBytes > c.maxBytes && c.order.Len() > 0 {
+		oldest := c.order.Back()
+		ent := oldest.Value.(*glyphLRUEntry)
+		delete(c.items, ent.key)
+		c.order.Remove(oldest)
+		c.curBytes -= ent.bytes
+	}
+}
+
 type placedGlyph struct {
-	bmp *cachedGlyphBitmap
-	x   int
-	y   int
+	faceIdx int
+	gid     int
+	subX26  int32
+	x       int
+	y       int
+	width   int
+	height  int
 }
 
 func isBreakableCJK(r rune) bool {
@@ -748,12 +904,20 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		return "Error: size must be a number"
 	}
 
+	fontIDLen := args[0].Length()
+	if fontIDLen <= 0 || fontIDLen > maxFontIDLen {
+		return fmt.Sprintf("Error: fontId length %d must be in [1, %d]", fontIDLen, maxFontIDLen)
+	}
 	fontID := args[0].String()
 	entry, ok := loadedFonts[fontID]
 	if !ok || entry == nil || entry.face == nil {
 		return fmt.Sprintf("Error: font %q is not loaded", fontID)
 	}
 
+	rawTextLen := args[1].Length()
+	if rawTextLen < 0 || rawTextLen > maxRawTextUTF16Units {
+		return fmt.Sprintf("Error: text exceeds maximum length of %d characters", maxTextRunes)
+	}
 	rawText := args[1].String()
 	size := args[2].Int()
 	if size <= 0 || size > maxWASMPixelSize {
@@ -781,6 +945,9 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 
 	profile := api.RenderProfileFreeType
 	if len(args) >= 6 && args[5].Type() == js.TypeString {
+		if args[5].Length() > maxShortOptionLen {
+			return fmt.Sprintf("Error: render profile exceeds maximum length of %d characters", maxShortOptionLen)
+		}
 		profile = parseRenderProfile(args[5].String())
 	}
 
@@ -794,6 +961,9 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		case js.TypeBoolean:
 			hintingEnabled = args[7].Bool()
 		case js.TypeString:
+			if args[7].Length() > maxShortOptionLen {
+				return fmt.Sprintf("Error: hinting mode exceeds maximum length of %d characters", maxShortOptionLen)
+			}
 			switch strings.ToLower(strings.TrimSpace(args[7].String())) {
 			case "off", "none", "false", "0":
 				hintingEnabled = false
@@ -805,17 +975,10 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		calibration = parseCanvas2DCalibration(args[8])
 	}
 
-	// Normalize line endings and tabs.
-	normalized := strings.ReplaceAll(rawText, "\r\n", "\n")
-	normalized = strings.ReplaceAll(normalized, "\r", "\n")
-	normalized = strings.ReplaceAll(normalized, "\t", "    ")
-
-	runeCount := 0
-	for range normalized {
-		runeCount++
-		if runeCount > maxTextRunes {
-			return fmt.Sprintf("Error: text exceeds maximum length of %d characters", maxTextRunes)
-		}
+	// Normalize line endings and tabs in a single bounded pass.
+	normalized, runeCount, ok := normalizeRenderText(rawText, maxTextRunes)
+	if !ok {
+		return fmt.Sprintf("Error: text exceeds maximum length of %d characters", maxTextRunes)
 	}
 	if len(normalized) == 0 {
 		return "Error: enter text to render"
@@ -986,18 +1149,15 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		}
 	}
 
-	type glyphCacheKey struct {
-		faceIdx int
-		gid     int
-		subX26  int32
-	}
 	type uniqueGlyphKey struct {
 		faceIdx int
 		gid     int
 	}
-	glyphCache := make(map[glyphCacheKey]*cachedGlyphBitmap, 96)
-	var glyphCacheBytes int64
+	glyphCache := newGlyphLRUCache(maxRenderTextGlyphCacheBytes)
 	uniqueGlyphIDs := make(map[uniqueGlyphKey]struct{}, 96)
+	rasterOps := 0
+	var rasterPixels int64
+	var renderErr string
 	loadFlags := api.LoadDefault | api.LoadRender
 	if !hintingEnabled {
 		loadFlags = api.LoadNoHinting | api.LoadRender
@@ -1005,23 +1165,21 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		// Linux Chromium Skia uses SkFontHinting::kSlight -> FT_LOAD_TARGET_LIGHT.
 		loadFlags = api.LoadTargetLight | api.LoadRender
 	}
-	cacheGlyph := func(key glyphCacheKey, res *cachedGlyphBitmap) {
-		entryBytes := int64(len(res.pixels)) + 64
-		if glyphCacheBytes+entryBytes <= maxRenderTextGlyphCacheBytes {
-			glyphCache[key] = res
-			glyphCacheBytes += entryBytes
-		}
-	}
 	loadRasterGlyph := func(faceIdx int, gid int, subX26 int32) *cachedGlyphBitmap {
 		key := glyphCacheKey{faceIdx: faceIdx, gid: gid, subX26: subX26}
-		if cached, ok := glyphCache[key]; ok {
+		if cached, ok := glyphCache.Get(key); ok {
 			return cached
 		}
+		if rasterOps >= maxRenderTextRasterOps || rasterPixels >= maxRenderTextRasterPixels {
+			renderErr = "Error: render work budget exceeded"
+			return nil
+		}
+		rasterOps++
 		uniqueGlyphIDs[uniqueGlyphKey{faceIdx: faceIdx, gid: gid}] = struct{}{}
 		res := &cachedGlyphBitmap{}
 		slot, err := chainFaces[faceIdx].LoadGlyphWithSubpixel(gid, loadFlags, subX26, 0)
 		if err != nil || slot == nil {
-			cacheGlyph(key, res)
+			glyphCache.Put(key, res)
 			return res
 		}
 		if metrics, ok := api.GetGlyphSlotMetrics(slot); ok {
@@ -1038,6 +1196,7 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 					res.pixels[y*img.Width+x] = img.Pixels[(y*img.Width+x)*4+3]
 				}
 			}
+			rasterPixels += int64(res.width) * int64(res.height)
 		} else if bmp := slot.GetBitmap(); bmp != nil && validCanvasDims(bmp.GetWidth(), bmp.GetRows()) {
 			w := bmp.GetWidth()
 			h := bmp.GetRows()
@@ -1066,13 +1225,18 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 					copy(res.pixels[y*w:(y+1)*w], src[y*pitch:y*pitch+w])
 				}
 			}
+			rasterPixels += int64(res.width) * int64(res.height)
 		}
-		cacheGlyph(key, res)
+		glyphCache.Put(key, res)
 		return res
 	}
 
 	// Shape and position all lines.
-	placed := make([]placedGlyph, 0, runeCount)
+	placedCap := runeCount
+	if placedCap > maxPlacedGlyphs {
+		placedCap = maxPlacedGlyphs
+	}
+	placed := make([]placedGlyph, 0, placedCap)
 	totalGlyphs := 0
 	missingGlyphs := 0
 	fallbackGlyphs := 0
@@ -1105,8 +1269,13 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		return -((-num + half) / den)
 	}
 
+	processedLines := 0
 	for lineIdx, line := range lines {
 		baselineY := ascenderPx + lineIdx*lineStepPx
+		if baselineY-ascenderPx > maxCanvasHeight {
+			break
+		}
+		processedLines = lineIdx + 1
 		lineBottom := baselineY - descenderPx
 		if lineBottom > maxY {
 			maxY = lineBottom
@@ -1135,12 +1304,15 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 			lineDir = lineDirs[lineIdx]
 		}
 		placeSegment := func(seg string) {
-			if seg == "" {
+			if seg == "" || renderErr != "" {
 				return
 			}
 			shaped := sfnt.ShapeWithFallback(chainFaces, seg, sfnt.ShapeOptions{Direction: lineDir})
 			var segPenF32 float32
 			for _, sg := range shaped {
+				if renderErr != "" {
+					return
+				}
 				fi := sg.FaceIndex
 				if fi < 0 || fi >= len(chainEntries) {
 					continue
@@ -1177,6 +1349,9 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 				drawYPx := baselineY - int(clampInt64ToInt32((penY266+int64(pos.YPlacement)+32)>>6))
 
 				gb := loadRasterGlyph(fi, gid, subX26)
+				if gb == nil {
+					return
+				}
 				totalGlyphs++
 
 				if useSubpixelAdvances {
@@ -1206,9 +1381,21 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 				}
 
 				if gb.width > 0 && gb.height > 0 {
+					if len(placed) >= maxPlacedGlyphs {
+						renderErr = fmt.Sprintf("Error: rendered glyph count exceeds limit (%d)", maxPlacedGlyphs)
+						return
+					}
 					gx := drawXPx + gb.left
 					gy := drawYPx - gb.top
-					placed = append(placed, placedGlyph{bmp: gb, x: gx, y: gy})
+					placed = append(placed, placedGlyph{
+						faceIdx: fi,
+						gid:     gid,
+						subX26:  subX26,
+						x:       gx,
+						y:       gy,
+						width:   gb.width,
+						height:  gb.height,
+					})
 					if !hasInk {
 						minX = gx
 						minY = gy
@@ -1255,6 +1442,9 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 				if isUnmappedSpace(r) {
 					if idx > segStart {
 						placeSegment(line[segStart:idx])
+						if renderErr != "" {
+							return renderErr
+						}
 					}
 					penX266 += int64(fallbackSpaceAdv266)
 					penXPx += float32(fallbackSpaceAdv266) / 64.0
@@ -1270,9 +1460,15 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 				if r == ' ' || r == '\u00a0' {
 					if idx > segStart {
 						placeSegment(line[segStart:idx])
+						if renderErr != "" {
+							return renderErr
+						}
 					}
 					rLen := len(string(r))
 					placeSegment(line[idx : idx+rLen])
+					if renderErr != "" {
+						return renderErr
+					}
 					segStart = idx + rLen
 				}
 			}
@@ -1281,6 +1477,9 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 			}
 		} else {
 			placeSegment(line)
+		}
+		if renderErr != "" {
+			return renderErr
 		}
 
 		penEndPx := int(clampInt64ToInt32((penX266 + 32) >> 6))
@@ -1294,6 +1493,12 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		}
 		if penEndPx > maxX {
 			maxX = penEndPx
+		}
+	}
+	if processedLines < len(lines) {
+		lines = lines[:processedLines]
+		if processedLines < len(lineDirs) {
+			lineDirs = lineDirs[:processedLines]
 		}
 	}
 
@@ -1334,26 +1539,53 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 	offsetY := defaultCanvasPadY - minY
 	outPixels := make([]byte, outWidth*outHeight)
 
+	var blitPixels int64
 	for _, pg := range placed {
 		dstX0 := pg.x + offsetX
 		dstY0 := pg.y + offsetY
-		gb := pg.bmp
-		for row := 0; row < gb.height; row++ {
+		if dstX0+pg.width <= 0 || dstX0 >= outWidth || dstY0+pg.height <= 0 || dstY0 >= outHeight {
+			continue
+		}
+		gb := loadRasterGlyph(pg.faceIdx, pg.gid, pg.subX26)
+		if gb == nil {
+			return renderErr
+		}
+		if gb.width <= 0 || gb.height <= 0 || len(gb.pixels) < gb.width*gb.height {
+			continue
+		}
+		rowStart := 0
+		if dstY0 < 0 {
+			rowStart = -dstY0
+		}
+		rowEnd := gb.height
+		if dstY0+rowEnd > outHeight {
+			rowEnd = outHeight - dstY0
+		}
+		colStart := 0
+		if dstX0 < 0 {
+			colStart = -dstX0
+		}
+		colEnd := gb.width
+		if dstX0+colEnd > outWidth {
+			colEnd = outWidth - dstX0
+		}
+		if rowStart >= rowEnd || colStart >= colEnd {
+			continue
+		}
+		blitPixels += int64(rowEnd-rowStart) * int64(colEnd-colStart)
+		if blitPixels > maxRenderTextPixelBlits {
+			return "Error: render pixel blit budget exceeded"
+		}
+		for row := rowStart; row < rowEnd; row++ {
 			dy := dstY0 + row
-			if dy < 0 || dy >= outHeight {
-				continue
-			}
 			srcRowOff := row * gb.width
 			dstRowOff := dy * outWidth
-			for col := 0; col < gb.width; col++ {
-				dx := dstX0 + col
-				if dx < 0 || dx >= outWidth {
-					continue
-				}
+			for col := colStart; col < colEnd; col++ {
 				srcA := gb.pixels[srcRowOff+col]
 				if srcA == 0 {
 					continue
 				}
+				dx := dstX0 + col
 				dstIdx := dstRowOff + dx
 				dstA := outPixels[dstIdx]
 				if dstA == 0 {
@@ -1582,6 +1814,9 @@ func renderGlyph(this js.Value, args []js.Value) (ret interface{}) {
 	stream, err := helper.DecodeWOFFIfNeeded(stream)
 	if err != nil {
 		return fmt.Sprintf("Error: decode WOFF container failed: %v", err)
+	}
+	if decodedBytes := stream.Size(); decodedBytes <= 0 || decodedBytes > maxWASMFontBytes {
+		return fmt.Sprintf("Error: decoded font size %d exceeds limit (%d bytes)", decodedBytes, maxWASMFontBytes)
 	}
 	sys := newConfiguredSystem(api.RenderProfileFreeType)
 	face, err := sfnt.LoadFaceIndex(sys, stream, faceIndex)

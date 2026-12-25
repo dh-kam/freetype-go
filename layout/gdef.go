@@ -21,6 +21,8 @@ const (
 	gdefGlyphClassLigature  = 2
 	gdefGlyphClassMark      = 3
 	gdefGlyphClassComponent = 4
+
+	maxGDEFMarkGlyphSetTotalEntries = 262144
 )
 
 // GDEF represents the parts of the Glyph Definition table needed by lookup flags.
@@ -87,6 +89,7 @@ func parseMarkGlyphSets(data []byte, offset int) ([]CoverageTable, error) {
 
 	sets := make([]CoverageTable, int(count))
 	covCache := make(map[int]CoverageTable)
+	remainingEntries := maxGDEFMarkGlyphSetTotalEntries
 	for i := 0; i < int(count); i++ {
 		rel := binary.BigEndian.Uint32(data[offset+4+i*4 : offset+8+i*4])
 		coverageOffset64 := uint64(offset) + uint64(rel)
@@ -99,7 +102,7 @@ func parseMarkGlyphSets(data []byte, offset int) ([]CoverageTable, error) {
 			sets[i] = cached
 			continue
 		}
-		coverage, err := parseCoverage(data, covOff)
+		coverage, err := parseCoverageWithBudget(data, covOff, &remainingEntries)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse GDEF MarkGlyphSets coverage: %v", err)
 		}
@@ -154,15 +157,26 @@ func lookupGlyphApplies(gdef *GDEF, lookup *LookupTable, glyphs []int, index int
 }
 
 func nextLookupGlyphIndex(gdef *GDEF, lookup *LookupTable, glyphs []int, start int) int {
+	return nextLookupGlyphIndexBudgeted(gdef, lookup, glyphs, start, nil)
+}
+
+func nextLookupGlyphIndexBudgeted(gdef *GDEF, lookup *LookupTable, glyphs []int, start int, opsLeft *int) int {
 	for i := start; i < len(glyphs); i++ {
 		if lookupGlyphApplies(gdef, lookup, glyphs, i) {
 			return i
+		}
+		if !consumeOpPtr(opsLeft) {
+			return -1
 		}
 	}
 	return -1
 }
 
 func prevLookupGlyphIndex(gdef *GDEF, lookup *LookupTable, glyphs []int, start int) int {
+	return prevLookupGlyphIndexBudgeted(gdef, lookup, glyphs, start, nil)
+}
+
+func prevLookupGlyphIndexBudgeted(gdef *GDEF, lookup *LookupTable, glyphs []int, start int, opsLeft *int) int {
 	if start >= len(glyphs) {
 		start = len(glyphs) - 1
 	}
@@ -170,11 +184,18 @@ func prevLookupGlyphIndex(gdef *GDEF, lookup *LookupTable, glyphs []int, start i
 		if lookupGlyphApplies(gdef, lookup, glyphs, i) {
 			return i
 		}
+		if !consumeOpPtr(opsLeft) {
+			return -1
+		}
 	}
 	return -1
 }
 
 func countNonMarkGlyphs(gdef *GDEF, lookup *LookupTable, glyphs []int, start int, end int) int {
+	return countNonMarkGlyphsBudgeted(gdef, lookup, glyphs, start, end, nil)
+}
+
+func countNonMarkGlyphsBudgeted(gdef *GDEF, lookup *LookupTable, glyphs []int, start int, end int, opsLeft *int) int {
 	if start < 0 {
 		start = 0
 	}
@@ -183,6 +204,9 @@ func countNonMarkGlyphs(gdef *GDEF, lookup *LookupTable, glyphs []int, start int
 	}
 	count := 0
 	for i := start; i < end; i++ {
+		if !consumeOpPtr(opsLeft) {
+			break
+		}
 		if lookupIgnoresGlyph(gdef, lookup, glyphs[i]) {
 			continue
 		}

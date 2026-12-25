@@ -593,3 +593,513 @@ func TestRenderer_SurfaceMemoryBudgetPixelBudgetAndRectOverflow(t *testing.T) {
 		t.Fatalf("expected ErrPixelBudgetExceeded for 100x 1024x1024 v0 layers, got %v", err)
 	}
 }
+
+func buildTestIVSStream(axisCount, regionCount, regionIndexCount, itemCount uint16, fillAxis func(region, axis int) (int16, int16, int16)) []byte {
+	var b bytes.Buffer
+	wu16 := func(v uint16) { _ = binary.Write(&b, binary.BigEndian, v) }
+	wi16 := func(v int16) { _ = binary.Write(&b, binary.BigEndian, v) }
+	wu32 := func(v uint32) { _ = binary.Write(&b, binary.BigEndian, v) }
+
+	// Header (8 bytes) + 1 dataOffset (4 bytes) = 12 bytes
+	regionListOff := uint32(12)
+	regionListSize := uint32(4 + int(regionCount)*int(axisCount)*6)
+	dataOff := regionListOff + regionListSize
+
+	wu16(1) // format
+	wu32(regionListOff)
+	wu16(1) // itemVariationDataCount
+	wu32(dataOff)
+
+	// VariationRegionList
+	wu16(axisCount)
+	wu16(regionCount)
+	for r := 0; r < int(regionCount); r++ {
+		for a := 0; a < int(axisCount); a++ {
+			st, pk, en := fillAxis(r, a)
+			wi16(st)
+			wi16(pk)
+			wi16(en)
+		}
+	}
+
+	// ItemVariationData (all 1-byte deltas)
+	wu16(itemCount)
+	wu16(0) // wordDeltaCount = 0
+	wu16(regionIndexCount)
+	for i := 0; i < int(regionIndexCount); i++ {
+		if regionCount > 0 {
+			wu16(uint16(i) % regionCount)
+		} else {
+			wu16(0)
+		}
+	}
+	for i := 0; i < int(itemCount)*int(regionIndexCount); i++ {
+		b.WriteByte(1)
+	}
+	return b.Bytes()
+}
+
+func TestItemVariationStore_C2_AxisCapRegionIndexCapAndScalarCaching(t *testing.T) {
+	// 1. Axis count exceeding maxCOLRVariationAxes is rejected; exact limit succeeds and preserves Axes.
+	t.Run("axis_count_cap_enforced", func(t *testing.T) {
+		over := buildTestIVSStream(maxCOLRVariationAxes+1, 1, 1, 1, func(_, _ int) (int16, int16, int16) {
+			return 0, 0, 0
+		})
+		if _, err := parseItemVariationStore(&mockStream{data: over}, 0); err == nil {
+			t.Fatalf("expected parseItemVariationStore to reject axisCount=%d", maxCOLRVariationAxes+1)
+		}
+
+		// Huge 65535-axis header (even with valid bytes) must be rejected immediately.
+		hugeHdr := make([]byte, 16)
+		binary.BigEndian.PutUint16(hugeHdr[0:2], 1)
+		binary.BigEndian.PutUint32(hugeHdr[2:6], 12)
+		binary.BigEndian.PutUint16(hugeHdr[6:8], 0)
+		binary.BigEndian.PutUint16(hugeHdr[12:14], 65535) // axisCount
+		binary.BigEndian.PutUint16(hugeHdr[14:16], 1)     // regionCount
+		if _, err := parseItemVariationStore(&mockStream{data: hugeHdr}, 0); err == nil {
+			t.Fatal("expected parseItemVariationStore to reject axisCount=65535")
+		}
+
+		// Exact maxCOLRVariationAxes (64) succeeds and keeps all Axes intact.
+		atMax := buildTestIVSStream(maxCOLRVariationAxes, 1, 1, 1, func(_, a int) (int16, int16, int16) {
+			if a == 3 {
+				return 0, 16384, 16384
+			}
+			return 0, 0, 0
+		})
+		store, err := parseItemVariationStore(&mockStream{data: atMax}, 0)
+		if err != nil {
+			t.Fatalf("expected axisCount=%d to succeed, got %v", maxCOLRVariationAxes, err)
+		}
+		if len(store.VariationRegionList.Regions) != 1 || len(store.VariationRegionList.Regions[0].Axes) != maxCOLRVariationAxes {
+			t.Fatalf("expected preserved %d axes, got %d", maxCOLRVariationAxes, len(store.VariationRegionList.Regions[0].Axes))
+		}
+		if got := store.Delta(0, 0, nil); got != 0 {
+			t.Fatalf("expected 0 delta at origin, got %v", got)
+		}
+		if got := store.Delta(0, 0, []float32{0, 0, 0, 0.5}); got != 0.5 {
+			t.Fatalf("expected 0.5 delta on active axis 3, got %v", got)
+		}
+		if got := store.Delta(0, 0, []float32{0, 0, 0, float32(math.NaN())}); got != 0 || math.IsNaN(float64(got)) {
+			t.Fatalf("expected 0 delta for NaN coord, got %v", got)
+		}
+	})
+
+	// 2. RegionIndexCount exceeding maxCOLRVariationRegionIndexes is rejected.
+	t.Run("region_index_count_cap_enforced", func(t *testing.T) {
+		over := buildTestIVSStream(1, 1, maxCOLRVariationRegionIndexes+1, 1, func(_, _ int) (int16, int16, int16) {
+			return 0, 16384, 16384
+		})
+		if _, err := parseItemVariationStore(&mockStream{data: over}, 0); err == nil {
+			t.Fatalf("expected parseItemVariationStore to reject regionIndexCount=%d", maxCOLRVariationRegionIndexes+1)
+		}
+	})
+
+	// 3. All-inactive region (peak==0 on all axes) evaluates to scalar 1 even at origin (coords==nil).
+	t.Run("all_inactive_region_non_zero_at_origin", func(t *testing.T) {
+		data := buildTestIVSStream(8, 1, 1, 1, func(_, _ int) (int16, int16, int16) {
+			return 0, 0, 0
+		})
+		store, err := parseItemVariationStore(&mockStream{data: data}, 0)
+		if err != nil {
+			t.Fatalf("parseItemVariationStore failed: %v", err)
+		}
+		if got := store.Delta(0, 0, nil); got != 1 {
+			t.Fatalf("expected scalar 1 -> delta 1 at origin for all-inactive region, got %v", got)
+		}
+		colr := &COLR{Version: 1, ItemVariationStore: store}
+		box := colr.EvaluateClipBox(&ClipBox{Format: 2, XMin: 10, YMin: 10, XMax: 20, YMax: 20, VarIndexBase: 0}, nil)
+		if box.XMin != 11 {
+			t.Fatalf("expected EvaluateClipBox XMin=11 at origin for all-inactive region, got %d", box.XMin)
+		}
+	})
+
+	// 4. Synthetic 65535x65535 ItemVariationStore (bypassing parser) does not suffer quadratic CPU blowup
+	//    in standalone Delta, EvaluateClipBox, EvaluatePaint, or RenderGlyph diamond DAG.
+	t.Run("synthetic_65535x65535_no_quadratic_blowup", func(t *testing.T) {
+		const n = 65535
+		axes := make([]VariationRegionAxis, n) // all peak == 0 -> scalar == 1
+		regionIndexes := make([]uint16, n)     // all index 0
+		row := make([]int32, n)
+		for i := range row {
+			row[i] = 1
+		}
+		store := &ItemVariationStore{
+			Format: 1,
+			VariationRegionList: VariationRegionList{
+				AxisCount: n,
+				Regions:   []VariationRegion{{Axes: axes}},
+			},
+			ItemVariationData: []ItemVariationData{{
+				ItemCount:        1,
+				RegionIndexCount: n,
+				RegionIndexes:    regionIndexes,
+				Deltas:           [][]int32{row},
+			}},
+		}
+		if got := store.Delta(0, 0, []float32{0.5}); got != float32(n) {
+			t.Fatalf("expected standalone Delta=%d, got %v", n, got)
+		}
+
+		// Build a 12-level diamond DAG (4,096 visits to leaf PaintVarSolid).
+		var dag Paint = &PaintVarSolid{PaletteIndex: 0, Alpha: 0, VarIndexBase: 0}
+		for i := 0; i < 12; i++ {
+			dag = &PaintComposite{SourcePaint: dag, BackdropPaint: dag, CompositeMode: CompositeSrcOver}
+		}
+		colr := &COLR{
+			Version:            1,
+			ItemVariationStore: store,
+			BaseGlyphV1Records: map[uint16]BaseGlyphV1Record{
+				1: {GlyphID: 1, Paint: dag},
+			},
+		}
+		cpal := &CPAL{
+			NumPaletteEntries: 1,
+			NumPalettes:       1,
+			NumColorRecords:   1,
+			ColorRecords:      []RGBA{{R: 255, G: 0, B: 0, A: 255}},
+			PaletteOffsets:    []uint16{0},
+		}
+		if _, err := colr.EvaluatePaint(dag, []float32{0.5}); err != nil {
+			t.Fatalf("EvaluatePaint failed: %v", err)
+		}
+		canvas := Rect{MinX: 0, MinY: 0, MaxX: 1, MaxY: 1}
+		img, err := colr.RenderGlyph(cpal, 1, RenderOptions{Canvas: &canvas, VarCoords: []float32{0.5}})
+		if err != nil {
+			t.Fatalf("RenderGlyph failed: %v", err)
+		}
+		if got := img.At(0, 0); got != (RGBA{R: 255, G: 0, B: 0, A: 255}) {
+			t.Fatalf("expected opaque red pixel after clamped positive alpha delta, got %+v", got)
+		}
+	})
+}
+
+func heavyTestOutline(numPoints int, x0, y0, x1, y1 int32) api.Outline {
+	pts := make([]api.Vector, numPoints)
+	tags := make([]byte, numPoints)
+	for i := 0; i < numPoints; i++ {
+		switch i % 4 {
+		case 0:
+			pts[i] = api.Vector{X: x0, Y: y0}
+		case 1:
+			pts[i] = api.Vector{X: x1, Y: y0}
+		case 2:
+			pts[i] = api.Vector{X: x1, Y: y1}
+		default:
+			pts[i] = api.Vector{X: x0, Y: y1}
+		}
+		tags[i] = 1
+	}
+	return &core.Outline{
+		Points:   pts,
+		Tags:     tags,
+		Contours: []int{numPoints - 1},
+	}
+}
+
+func TestRenderCOLRv0_C3_OutlineCacheLayerCapAndVertexBudget(t *testing.T) {
+	cpal := &CPAL{
+		NumPaletteEntries: 1,
+		NumPalettes:       1,
+		NumColorRecords:   1,
+		ColorRecords:      []RGBA{{R: 255, G: 0, B: 0, A: 255}},
+		PaletteOffsets:    []uint16{0},
+	}
+
+	// 1. NumLayers exceeding maxCOLRV0Layers returns ErrPaintNodeLimitExceeded without loading outlines.
+	t.Run("layer_count_limit_enforced", func(t *testing.T) {
+		const nLayers = maxCOLRV0Layers + 1
+		layers := make([]LayerRecord, nLayers)
+		for i := range layers {
+			layers[i] = LayerRecord{GlyphID: 1, PaletteIndex: 0}
+		}
+		colr := &COLR{
+			Version: 0,
+			BaseGlyphRecords: map[uint16]BaseGlyphRecord{
+				1: {GlyphID: 1, FirstLayerIndex: 0, NumLayers: nLayers},
+			},
+			LayerRecords: layers,
+		}
+		loads := 0
+		loader := OutlineLoaderFunc(func(uint16) (api.Outline, error) {
+			loads++
+			return tinyTestOutline(), nil
+		})
+		if _, err := colr.RenderGlyph(cpal, 1, RenderOptions{
+			OutlineLoader: loader,
+			Rasterizer:    noopRasterizer{},
+		}); !errors.Is(err, ErrPaintNodeLimitExceeded) {
+			t.Fatalf("expected ErrPaintNodeLimitExceeded for %d v0 layers, got %v", nLayers, err)
+		}
+		if loads != 0 {
+			t.Fatalf("expected 0 outline loads when layer cap exceeded, got %d", loads)
+		}
+	})
+
+	// 2. Repeated GlyphID across layers is loaded/cloned only ONCE (both auto-bounds and fixed-canvas).
+	t.Run("repeated_glyph_cached_once", func(t *testing.T) {
+		layers := make([]LayerRecord, 32)
+		for i := range layers {
+			layers[i] = LayerRecord{GlyphID: 7, PaletteIndex: 0}
+		}
+		colr := &COLR{
+			Version: 0,
+			BaseGlyphRecords: map[uint16]BaseGlyphRecord{
+				1: {GlyphID: 1, FirstLayerIndex: 0, NumLayers: uint16(len(layers))},
+			},
+			LayerRecords: layers,
+		}
+
+		loads := 0
+		loader := OutlineLoaderFunc(func(uint16) (api.Outline, error) {
+			loads++
+			return tinyTestOutline(), nil
+		})
+		if _, err := colr.RenderGlyph(cpal, 1, RenderOptions{
+			OutlineLoader: loader,
+			Rasterizer:    noopRasterizer{},
+		}); err != nil {
+			t.Fatalf("auto-bounds v0 render failed: %v", err)
+		}
+		if loads != 1 {
+			t.Fatalf("expected 1 outline load with auto-bounds caching, got %d", loads)
+		}
+
+		loads = 0
+		canvas := Rect{MinX: 0, MinY: 0, MaxX: 16, MaxY: 16}
+		if _, err := colr.RenderGlyph(cpal, 1, RenderOptions{
+			Canvas:        &canvas,
+			OutlineLoader: loader,
+			Rasterizer:    noopRasterizer{},
+		}); err != nil {
+			t.Fatalf("fixed-canvas v0 render failed: %v", err)
+		}
+		if loads != 1 {
+			t.Fatalf("expected 1 outline load with fixed-canvas caching, got %d", loads)
+		}
+	})
+
+	// 3. Repeated 65,535-point outlines on a 1x1 canvas (on-canvas & off-canvas) and distinct glyphs in bounds loop
+	//    all fail fast with ErrPixelBudgetExceeded.
+	t.Run("vertex_budget_enforced", func(t *testing.T) {
+		onCanvasHeavy := heavyTestOutline(65535, 0, 0, 1, 1)
+		offCanvasHeavy := heavyTestOutline(65535, 500, 500, 510, 510)
+		canvas1x1 := Rect{MinX: 0, MinY: 0, MaxX: 1, MaxY: 1}
+
+		layers := make([]LayerRecord, 1000)
+		for i := range layers {
+			layers[i] = LayerRecord{GlyphID: 1, PaletteIndex: 0}
+		}
+		colrRepeated := &COLR{
+			Version: 0,
+			BaseGlyphRecords: map[uint16]BaseGlyphRecord{
+				1: {GlyphID: 1, FirstLayerIndex: 0, NumLayers: uint16(len(layers))},
+			},
+			LayerRecords: layers,
+		}
+
+		for _, tc := range []struct {
+			name string
+			ol   api.Outline
+		}{
+			{"on_canvas_1x1", onCanvasHeavy},
+			{"off_canvas_1x1", offCanvasHeavy},
+		} {
+			loads := 0
+			loader := OutlineLoaderFunc(func(uint16) (api.Outline, error) {
+				loads++
+				return tc.ol, nil
+			})
+			if _, err := colrRepeated.RenderGlyph(cpal, 1, RenderOptions{
+				Canvas:        &canvas1x1,
+				OutlineLoader: loader,
+				Rasterizer:    noopRasterizer{},
+			}); !errors.Is(err, ErrPixelBudgetExceeded) {
+				t.Fatalf("%s: expected ErrPixelBudgetExceeded, got %v", tc.name, err)
+			}
+			if loads != 1 {
+				t.Fatalf("%s: expected repeated glyph to be loaded once, got %d", tc.name, loads)
+			}
+		}
+
+		// Distinct heavy glyphs in auto-bounds loop must fail fast before loading all 200.
+		distinctLayers := make([]LayerRecord, 200)
+		for i := range distinctLayers {
+			distinctLayers[i] = LayerRecord{GlyphID: uint16(i + 1), PaletteIndex: 0}
+		}
+		colrDistinct := &COLR{
+			Version: 0,
+			BaseGlyphRecords: map[uint16]BaseGlyphRecord{
+				1: {GlyphID: 1, FirstLayerIndex: 0, NumLayers: uint16(len(distinctLayers))},
+			},
+			LayerRecords: distinctLayers,
+		}
+		loads := 0
+		loader := OutlineLoaderFunc(func(uint16) (api.Outline, error) {
+			loads++
+			return onCanvasHeavy, nil
+		})
+		if _, err := colrDistinct.RenderGlyph(cpal, 1, RenderOptions{
+			OutlineLoader: loader,
+			Rasterizer:    noopRasterizer{},
+		}); !errors.Is(err, ErrPixelBudgetExceeded) {
+			t.Fatalf("distinct bounds loop: expected ErrPixelBudgetExceeded, got %v", err)
+		}
+		if loads >= 100 {
+			t.Fatalf("expected bounds loop to fail fast well before 100 loads, got %d", loads)
+		}
+	})
+}
+
+func TestRenderCOLRv1_H10_GradientColorLineMemoizationAndPaintGlyphVertexBudget(t *testing.T) {
+	cpal := &CPAL{
+		NumPaletteEntries: 2,
+		NumPalettes:       1,
+		NumColorRecords:   2,
+		ColorRecords: []RGBA{
+			{R: 255, G: 0, B: 0, A: 255},
+			{R: 0, G: 0, B: 255, A: 255},
+		},
+		PaletteOffsets: []uint16{0},
+	}
+	canvas1x1 := Rect{MinX: 0, MinY: 0, MaxX: 1, MaxY: 1}
+
+	makeUnsortedStops := func(n int) []ColorStop {
+		stops := make([]ColorStop, n)
+		for i := 0; i < n; i++ {
+			// Descending stop offsets to force sorting on first prepare.
+			stops[i] = ColorStop{
+				StopOffset:   F2Dot14(float32(n-1-i) / float32(n)),
+				PaletteIndex: uint16(i & 1),
+				Alpha:        1,
+				VarIndexBase: NoVariationIndex,
+			}
+		}
+		return stops
+	}
+
+	wrapDiamond := func(leaf Paint, levels int) Paint {
+		p := leaf
+		for i := 0; i < levels; i++ {
+			p = &PaintComposite{SourcePaint: p, BackdropPaint: p, CompositeMode: CompositeSrcOver}
+		}
+		return p
+	}
+
+	// 1. 13-level diamond DAG (8,192 leaf visits, 16,383 total nodes <= maxGlyphPaintNodes)
+	//    sharing a 65,535-stop unsorted gradient must memoize ColorLine preparation (and sweep reversal)
+	//    so rendering finishes quickly without 536M stop copies/sorts.
+	t.Run("shared_gradient_color_line_memoized_in_diamond_dag", func(t *testing.T) {
+		stops := makeUnsortedStops(65535)
+		cases := []struct {
+			name string
+			leaf Paint
+		}{
+			{
+				name: "linear",
+				leaf: &PaintLinearGradient{
+					ColorLine: ColorLine{Extend: ExtendPad, ColorStops: stops},
+					X0:        0, Y0: 0, X1: 10, Y1: 0, X2: 0, Y2: 10,
+				},
+			},
+			{
+				name: "var_linear",
+				leaf: &PaintVarLinearGradient{
+					ColorLine: ColorLine{Extend: ExtendPad, ColorStops: stops},
+					X0:        0, Y0: 0, X1: 10, Y1: 0, X2: 0, Y2: 10,
+					VarIndexBase: NoVariationIndex,
+				},
+			},
+			{
+				name: "reversed_sweep",
+				leaf: &PaintSweepGradient{
+					ColorLine: ColorLine{Extend: ExtendPad, ColorStops: stops},
+					CenterX:   0, CenterY: 0, StartAngle: 1, EndAngle: 0,
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				colr := &COLR{
+					Version: 1,
+					BaseGlyphV1Records: map[uint16]BaseGlyphV1Record{
+						1: {GlyphID: 1, Paint: wrapDiamond(tc.leaf, 13)},
+					},
+				}
+				img, err := colr.RenderGlyph(cpal, 1, RenderOptions{Canvas: &canvas1x1})
+				if err != nil {
+					t.Fatalf("shared %s gradient diamond DAG failed: %v", tc.name, err)
+				}
+				if got := img.At(0, 0); got.A != 255 {
+					t.Fatalf("expected opaque rendered pixel for %s gradient, got %+v", tc.name, got)
+				}
+			})
+		}
+	})
+
+	// 2. Many DISTINCT 65,535-stop gradients exceed the ColorStop work budget and fail fast.
+	t.Run("distinct_gradient_color_lines_budget_enforced", func(t *testing.T) {
+		const numGradients = 8 // 8 * 65535 = 524,280 > defaultMaxGlyphColorStopOps (262,144)
+		layers := make([]Paint, numGradients)
+		for i := range layers {
+			layers[i] = &PaintLinearGradient{
+				ColorLine: ColorLine{Extend: ExtendPad, ColorStops: makeUnsortedStops(65535)},
+				X0:        0, Y0: 0, X1: 10, Y1: 0, X2: 0, Y2: 10,
+			}
+		}
+		colr := &COLR{
+			Version:   1,
+			LayerList: layers,
+			BaseGlyphV1Records: map[uint16]BaseGlyphV1Record{
+				1: {GlyphID: 1, Paint: &PaintColrLayers{FirstLayerIndex: 0, NumLayers: numGradients}},
+			},
+		}
+		if _, err := colr.RenderGlyph(cpal, 1, RenderOptions{Canvas: &canvas1x1}); !errors.Is(err, ErrPixelBudgetExceeded) {
+			t.Fatalf("expected ErrPixelBudgetExceeded for %d distinct 65535-stop gradients, got %v", numGradients, err)
+		}
+	})
+
+	// 3. 13-level diamond DAG visiting a 65,535-point PaintGlyph fails fast in collectBounds,
+	//    off-clip renderPaintGlyph, and 1x1 on-clip renderPaintGlyph.
+	t.Run("paint_glyph_vertex_budget_enforced", func(t *testing.T) {
+		leaf := &PaintGlyph{
+			GlyphID: 1,
+			Paint:   &PaintSolid{PaletteIndex: 0, Alpha: 1},
+		}
+		colr := &COLR{
+			Version: 1,
+			BaseGlyphV1Records: map[uint16]BaseGlyphV1Record{
+				1: {GlyphID: 1, Paint: wrapDiamond(leaf, 13)},
+			},
+		}
+		onClip := heavyTestOutline(65535, 0, 0, 1, 1)
+		offClip := heavyTestOutline(65535, 500, 500, 510, 510)
+
+		// (a) Auto-bounds (collectBounds) without Canvas or ClipBox
+		if _, err := colr.RenderGlyph(cpal, 1, RenderOptions{
+			OutlineLoader: OutlineLoaderFunc(func(uint16) (api.Outline, error) { return onClip, nil }),
+			Rasterizer:    noopRasterizer{},
+		}); !errors.Is(err, ErrPixelBudgetExceeded) {
+			t.Fatalf("collectBounds diamond PaintGlyph: expected ErrPixelBudgetExceeded, got %v", err)
+		}
+
+		// (b) Off-clip 1x1 Canvas (renderPaintGlyph before outlineCanvasBounds)
+		if _, err := colr.RenderGlyph(cpal, 1, RenderOptions{
+			Canvas:        &canvas1x1,
+			OutlineLoader: OutlineLoaderFunc(func(uint16) (api.Outline, error) { return offClip, nil }),
+			Rasterizer:    noopRasterizer{},
+		}); !errors.Is(err, ErrPixelBudgetExceeded) {
+			t.Fatalf("off-clip diamond PaintGlyph: expected ErrPixelBudgetExceeded, got %v", err)
+		}
+
+		// (c) On-clip 1x1 Canvas (renderPaintGlyph before transformOutlineToCanvas / Rasterizer)
+		if _, err := colr.RenderGlyph(cpal, 1, RenderOptions{
+			Canvas:        &canvas1x1,
+			OutlineLoader: OutlineLoaderFunc(func(uint16) (api.Outline, error) { return onClip, nil }),
+			Rasterizer:    noopRasterizer{},
+		}); !errors.Is(err, ErrPixelBudgetExceeded) {
+			t.Fatalf("on-clip diamond PaintGlyph: expected ErrPixelBudgetExceeded, got %v", err)
+		}
+	})
+}

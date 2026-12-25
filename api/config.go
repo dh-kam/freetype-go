@@ -15,6 +15,7 @@ const (
 	DefaultGammaExponent = 1.8
 
 	maxSubpixelPhases = 64
+	minGammaExponent  = 1.0 / 64.0
 	maxGammaExponent  = 10.0
 	maxStemDarkenPx   = 2.0
 )
@@ -401,8 +402,8 @@ func validateGammaConfig(g GammaConfig) error {
 	if g.Exponent < 0 || g.Exponent > maxGammaExponent {
 		return NewError(FT_Err_Invalid_Argument, fmt.Errorf("config: gamma exponent %v out of range [0, %v]", g.Exponent, maxGammaExponent))
 	}
-	if g.Enabled && g.Exponent <= 0 {
-		return NewError(FT_Err_Invalid_Argument, fmt.Errorf("config: gamma exponent must be positive when gamma is enabled"))
+	if g.Enabled && g.Exponent < minGammaExponent {
+		return NewError(FT_Err_Invalid_Argument, fmt.Errorf("config: gamma exponent %v must be at least %v when gamma is enabled", g.Exponent, minGammaExponent))
 	}
 
 	if math.IsNaN(g.Contrast) || math.IsInf(g.Contrast, 0) {

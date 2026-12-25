@@ -1,7 +1,9 @@
 package stroke
 
 import (
+	"errors"
 	"math"
+	"sync"
 	"testing"
 
 	"github.com/dh-kam/freetype-go/api"
@@ -168,5 +170,118 @@ func TestStroker_NegativeContoursExtremeCoordsAndClipBounds(t *testing.T) {
 	}
 	if len(polyRes.Contours) == 0 || len(polyRes.Points) < polyN {
 		t.Fatalf("expected chained closed contours for 300-edge circle, got contours=%d pts=%d", len(polyRes.Contours), len(polyRes.Points))
+	}
+}
+
+func TestStroker_HardeningNilRaceRadiusClampingBackwardsContoursAndOutputCap(t *testing.T) {
+	// 1. Nil receiver guards must not panic.
+	var nilStroker *Stroker
+	nilStroker.SetRadius(64)
+	nilStroker.SetCaps(LineCapRound)
+	nilStroker.SetJoins(LineJoinRound)
+	if out, err := nilStroker.Stroke(horizontalLine(), 64); err != nil || out == nil || len(out.Points) != 0 {
+		t.Fatalf("nil Stroker.Stroke = (%v, %v), want empty outline & nil err", out, err)
+	}
+	var nilOutline *Outline
+	nilOutline.Scale(1<<16, 1<<16)
+	nilOutline.Translate(10, 10)
+	nilOutline.Transform(&api.Matrix{XX: 1 << 16, YY: 1 << 16})
+
+	// 2. Negative radius rejected; excessive radius clamped without int32 overflow.
+	s := NewStroker()
+	if _, err := s.Stroke(horizontalLine(), -10); !errors.Is(err, ErrInvalidRadius) {
+		t.Fatalf("Stroke(negative radius) err = %v, want ErrInvalidRadius", err)
+	}
+	s.SetRadius(math.MaxInt32)
+	s.SetCaps(LineCapRound)
+	s.SetJoins(LineJoinRound)
+	extreme := &Outline{
+		Points: []api.Vector{
+			{X: math.MaxInt32 - 10, Y: math.MaxInt32 - 10},
+			{X: math.MaxInt32 - 10, Y: math.MaxInt32 - 1000},
+			{X: math.MaxInt32 - 1000, Y: math.MaxInt32 - 1000},
+		},
+		Tags:     []byte{1, 1, 1},
+		Contours: []int{2},
+	}
+	if _, err := s.Stroke(extreme, math.MaxInt32); err != nil {
+		t.Fatalf("Stroke with huge radius failed: %v", err)
+	}
+
+	// Outline Scale/Translate/Transform saturate cleanly instead of wrapping int32.
+	sat := &Outline{Points: []api.Vector{{X: math.MaxInt32 - 10, Y: math.MinInt32 + 10}}}
+	sat.Translate(1000, -1000)
+	if sat.Points[0].X != math.MaxInt32 || sat.Points[0].Y != math.MinInt32 {
+		t.Fatalf("Translate wrapped: %+v", sat.Points[0])
+	}
+	sat.Scale(4<<16, 4<<16)
+	if sat.Points[0].X != math.MaxInt32 || sat.Points[0].Y != math.MinInt32 {
+		t.Fatalf("Scale wrapped: %+v", sat.Points[0])
+	}
+	sat.Transform(&api.Matrix{XX: 4 << 16, YY: 4 << 16})
+	if sat.Points[0].X != math.MaxInt32 || sat.Points[0].Y != math.MinInt32 {
+		t.Fatalf("Transform wrapped: %+v", sat.Points[0])
+	}
+
+	// 3. Concurrent Stroke calls with different explicit radii must not race or mutate s.radius.
+	shared := NewStroker()
+	shared.SetRadius(64)
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		rad := int32((g + 1) * 64)
+		go func(r int32) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				res, err := shared.Stroke(horizontalLine(), r)
+				if err != nil {
+					t.Errorf("concurrent Stroke(%d) failed: %v", r, err)
+					return
+				}
+				_, _, minY, maxY := bounds(res.Points)
+				if minY != -r || maxY != r {
+					t.Errorf("concurrent Stroke(%d) y bounds = [%d,%d], want [%d,%d]", r, minY, maxY, -r, r)
+					return
+				}
+			}
+		}(rad)
+	}
+	wg.Wait()
+	if shared.radius != 64 {
+		t.Fatalf("Stroke mutated s.radius to %d, want 64", shared.radius)
+	}
+
+	// 4. Backwards contour amplification [0, N-1, 0, N-1, ...] does not re-process contours.
+	const n = 500
+	pts := make([]api.Vector, n)
+	tags := make([]byte, n)
+	for i := 0; i < n; i++ {
+		pts[i] = api.Vector{X: int32(i * 64), Y: int32((i % 2) * 64)}
+		tags[i] = 1
+	}
+	backContours := make([]int, 0, 2000)
+	for i := 0; i < 1000; i++ {
+		backContours = append(backContours, 0, n-1)
+	}
+	backRes, err := shared.Stroke(&Outline{Points: pts, Tags: tags, Contours: backContours}, 64)
+	if err != nil {
+		t.Fatalf("Stroke backwards contours failed: %v", err)
+	}
+	// Single contour [1..n-1] produces ~5*n vertices; with backwards-reset amplification
+	// (1000 repeats) it would have blown past maxStrokeOutputPoints (~5,000,000 vertices).
+	if len(backRes.Contours) > 2 || len(backRes.Points) > n*6 {
+		t.Fatalf("backwards contour amplification occurred: contours=%d points=%d", len(backRes.Contours), len(backRes.Points))
+	}
+
+	// 5. Huge outline exceeding maxStrokeOutputPoints returns ErrStrokeOutputLimit cleanly.
+	const hugeN = maxStrokeOutputPoints + 10
+	hugePts := make([]api.Vector, hugeN)
+	hugeTags := make([]byte, hugeN)
+	for i := 0; i < hugeN; i++ {
+		hugePts[i] = api.Vector{X: int32(i * 64), Y: int32((i % 2) * 64)}
+		hugeTags[i] = 1
+	}
+	if _, err := shared.Stroke(&Outline{Points: hugePts, Tags: hugeTags, Contours: []int{hugeN - 1}}, 64); !errors.Is(err, ErrStrokeOutputLimit) {
+		t.Fatalf("expected ErrStrokeOutputLimit, got %v", err)
 	}
 }

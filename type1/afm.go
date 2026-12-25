@@ -4,8 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
+)
+
+const (
+	maxAFMCharMetrics = 65536
+	maxAFMKernPairs   = 262144
 )
 
 // AFM contains the companion metrics parsed from an Adobe Font Metrics file.
@@ -47,6 +53,9 @@ type afmKernKey struct {
 
 // ParseAFM parses the common AFM records needed for Type 1 companion metrics.
 func ParseAFM(data []byte) (*AFM, error) {
+	if int64(len(data)) > maxAFMBytes {
+		return nil, fmt.Errorf("type1: AFM data exceeds maximum size of %d bytes", maxAFMBytes)
+	}
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 0, 1024), 1024*1024)
 
@@ -112,6 +121,9 @@ func ParseAFM(data []byte) (*AFM, error) {
 			if !inCharMetrics {
 				continue
 			}
+			if len(afm.CharMetrics) >= maxAFMCharMetrics {
+				return nil, afmLineError(lineNo, "CharMetrics count exceeds maximum %d", maxAFMCharMetrics)
+			}
 			metric, err := parseAFMCharMetric(line, lineNo)
 			if err != nil {
 				return nil, err
@@ -120,6 +132,9 @@ func ParseAFM(data []byte) (*AFM, error) {
 		case "KPX":
 			if !inKernPairs {
 				continue
+			}
+			if len(afm.KernPairs) >= maxAFMKernPairs {
+				return nil, afmLineError(lineNo, "KernPairs count exceeds maximum %d", maxAFMKernPairs)
 			}
 			pair, err := parseAFMKernPair(fields, lineNo)
 			if err != nil {
@@ -220,9 +235,16 @@ func (afm *AFM) WidthXByCode(code int) (float64, bool) {
 }
 
 func (afm *AFM) buildIndexes() {
-	afm.glyphMetricByName = make(map[string]int, len(afm.CharMetrics))
-	afm.glyphMetricByCode = make(map[int]int, len(afm.CharMetrics))
-	afm.kernPairIndex = make(map[afmKernKey]int, len(afm.KernPairs))
+	const maxInitialMapHint = 1024
+	if n := len(afm.CharMetrics); n > 0 {
+		hint := min(n, maxInitialMapHint)
+		afm.glyphMetricByName = make(map[string]int, hint)
+		afm.glyphMetricByCode = make(map[int]int, hint)
+	}
+	if n := len(afm.KernPairs); n > 0 {
+		hint := min(n, maxInitialMapHint)
+		afm.kernPairIndex = make(map[afmKernKey]int, hint)
+	}
 
 	for i, metric := range afm.CharMetrics {
 		if metric.Name != "" {
@@ -348,7 +370,7 @@ func afmRequiredInt(fields []string, index int, lineNo int, record string) (int,
 
 func afmParseFloat(raw string, lineNo int, record string) (float64, error) {
 	value, err := strconv.ParseFloat(raw, 64)
-	if err != nil {
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
 		return 0, afmLineError(lineNo, "invalid %s number %q", record, raw)
 	}
 	return value, nil

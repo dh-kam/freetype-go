@@ -258,7 +258,7 @@ func skApproxIntersection(l1, r1, l2, r2 int32) int32 {
 	if r2 < hi {
 		hi = r2
 	}
-	return (lo + hi) / 2
+	return int32((int64(lo) + int64(hi)) / 2)
 }
 
 func skComputeAlphaAboveLine(alphas []uint8, l, r, dY int32, fullAlpha uint8) {
@@ -554,23 +554,32 @@ func skInsertEdgeAfter(edge, afterMe *skAnalyticEdge) {
 	afterMe.fNext = edge
 }
 
-func skBackwardInsertEdgeByX(edge *skAnalyticEdge) {
+func skBackwardInsertEdgeByX(edge *skAnalyticEdge, workOps *int) bool {
 	x := edge.fX
 	prev := edge.fPrev
 	for prev.fPrev != nil && prev.fX > x {
+		*workOps++
+		if *workOps > maxSkiaWalkOps {
+			return false
+		}
 		prev = prev.fPrev
 	}
 	if prev.fNext != edge {
 		skRemoveEdge(edge)
 		skInsertEdgeAfter(edge, prev)
 	}
+	return true
 }
 
-func skBackwardInsertStart(prev *skAnalyticEdge, x int32) *skAnalyticEdge {
+func skBackwardInsertStart(prev *skAnalyticEdge, x int32, workOps *int) (*skAnalyticEdge, bool) {
 	for prev.fPrev != nil && prev.fX > x {
+		*workOps++
+		if *workOps > maxSkiaWalkOps {
+			return nil, false
+		}
 		prev = prev.fPrev
 	}
-	return prev
+	return prev, true
 }
 
 func skUpdateNextNextY(y, nextY int32, nextNextY *int32) {
@@ -591,23 +600,34 @@ func skCheckIntersectionFwd(edge *skAnalyticEdge, nextY int32, nextNextY *int32)
 	}
 }
 
-func skInsertNewEdges(newEdge *skAnalyticEdge, y int32, nextNextY *int32) {
+func skInsertNewEdges(newEdge *skAnalyticEdge, y int32, nextNextY *int32, workOps *int) bool {
 	if newEdge.fUpperY > y {
 		skUpdateNextNextY(newEdge.fUpperY, y, nextNextY)
-		return
+		return true
 	}
 	prev := newEdge.fPrev
 	if prev.fX <= newEdge.fX {
 		for newEdge.fUpperY <= y {
+			*workOps++
+			if *workOps > maxSkiaWalkOps {
+				return false
+			}
 			skCheckIntersection(newEdge, y, nextNextY)
 			skUpdateNextNextY(newEdge.fLowerY, y, nextNextY)
 			newEdge = newEdge.fNext
 		}
 		skUpdateNextNextY(newEdge.fUpperY, y, nextNextY)
-		return
+		return true
 	}
-	start := skBackwardInsertStart(prev, newEdge.fX)
+	start, ok := skBackwardInsertStart(prev, newEdge.fX, workOps)
+	if !ok {
+		return false
+	}
 	for {
+		*workOps++
+		if *workOps > maxSkiaWalkOps {
+			return false
+		}
 		next := newEdge.fNext
 		inserted := false
 		for {
@@ -618,6 +638,10 @@ func skInsertNewEdges(newEdge *skAnalyticEdge, y int32, nextNextY *int32) {
 			after := start.fNext
 			if after.fX >= newEdge.fX {
 				break
+			}
+			*workOps++
+			if *workOps > maxSkiaWalkOps {
+				return false
 			}
 			start = after
 		}
@@ -635,6 +659,7 @@ func skInsertNewEdges(newEdge *skAnalyticEdge, y int32, nextNextY *int32) {
 		}
 	}
 	skUpdateNextNextY(newEdge.fUpperY, y, nextNextY)
+	return true
 }
 
 func skEdgesTooClose(prev, next *skAnalyticEdge, lowerY int32) bool {
@@ -653,7 +678,7 @@ func skAAAWalkEdges(
 	startY, stopY int,
 	leftClip, rightClip int32,
 	isUsingMask, skipIntersect bool,
-) {
+) error {
 	prevHead.fX = leftClip
 	prevHead.fUpperX = leftClip
 	nextTail.fX = rightClip
@@ -665,13 +690,18 @@ func skAAAWalkEdges(
 	}
 	stopYFixed := skIntToFixed(stopY)
 	if y >= stopYFixed {
-		return
+		return nil
 	}
 
+	workOps := 0
 	nextNextY := skMaxS32
 	{
 		edge := prevHead.fNext
 		for edge.fUpperY <= y {
+			workOps++
+			if workOps > maxSkiaWalkOps {
+				return ErrSkiaWorkLimit
+			}
 			next := edge.fNext
 			// Advance or remove any edges that end at or before y (can happen if
 			// caller passes an outline extending above y=0).
@@ -697,7 +727,9 @@ func skAAAWalkEdges(
 			} else {
 				edge.goY(y)
 				if edge.fPrev != prevHead && edge.fX < edge.fPrev.fX {
-					skBackwardInsertEdgeByX(edge)
+					if !skBackwardInsertEdgeByX(edge, &workOps) {
+						return ErrSkiaWorkLimit
+					}
 				}
 				skUpdateNextNextY(edge.fLowerY, y, &nextNextY)
 			}
@@ -707,6 +739,10 @@ func skAAAWalkEdges(
 	}
 
 	for {
+		workOps++
+		if workOps > maxSkiaWalkOps {
+			return ErrSkiaWorkLimit
+		}
 		w := 0
 		inInterval := false
 		prevX := prevHead.fX
@@ -737,6 +773,10 @@ func skAAAWalkEdges(
 		}
 
 		for currE.fUpperY <= y {
+			workOps++
+			if workOps > maxSkiaWalkOps {
+				return ErrSkiaWorkLimit
+			}
 			w += int(currE.fWinding)
 			prevInInterval := inInterval
 			inInterval = w != 0
@@ -814,7 +854,9 @@ func skAAAWalkEdges(
 				skUpdateNextNextY(currE.fLowerY, nextY, &nextNextY)
 				newX := currE.fX
 				if newX < prevX {
-					skBackwardInsertEdgeByX(currE)
+					if !skBackwardInsertEdgeByX(currE, &workOps) {
+						return ErrSkiaWorkLimit
+					}
 				} else {
 					prevX = newX
 				}
@@ -852,8 +894,11 @@ func skAAAWalkEdges(
 			break
 		}
 
-		skInsertNewEdges(currE, y, &nextNextY)
+		if !skInsertNewEdges(currE, y, &nextNextY, &workOps) {
+			return ErrSkiaWorkLimit
+		}
 	}
+	return nil
 }
 
 // ============================================================================

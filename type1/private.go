@@ -119,9 +119,12 @@ func stripPSBlendDictTokens(tokens []Token) []Token {
 func type1PrivateTokens(data []byte) []Token {
 	var tokens []Token
 	var previousRaw string
-	for pos := 0; pos < len(data); {
+	for pos := 0; pos < len(data) && len(tokens) < maxType1Tokens; {
 		raw, _, end, ok := readPSToken(data, pos)
 		if !ok {
+			break
+		}
+		if raw == "/CharStrings" {
 			break
 		}
 		if (raw == "<" || raw == ">") && end < len(data) && data[end] == raw[0] {

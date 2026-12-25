@@ -234,3 +234,117 @@ func TestCFFHinter_CapsStemsAndHintMaskSpansDefensively(t *testing.T) {
 		t.Fatalf("buildCF2HintMap16 produced %d edges, exceeding cap", len(hmap))
 	}
 }
+
+func TestAutofit_BackwardsContoursNilReceiversEdgeCapAndNonFiniteCFF(t *testing.T) {
+	// 1. Nil receiver guards must not panic.
+	var nilAuto *AutoHinter
+	if err := nilAuto.Hint(&core.Outline{}, 16); err != nil {
+		t.Fatalf("nil AutoHinter.Hint err = %v", err)
+	}
+	var nilLight *LightHinter
+	if err := nilLight.Hint(&core.Outline{}, 16); err != nil {
+		t.Fatalf("nil LightHinter.Hint err = %v", err)
+	}
+	if err := nilLight.HintWithStdHW(&core.Outline{}, 16, 64); err != nil {
+		t.Fatalf("nil LightHinter.HintWithStdHW err = %v", err)
+	}
+	if err := nilLight.HintWithMetrics(&core.Outline{}, 16, nil); err != nil {
+		t.Fatalf("nil LightHinter.HintWithMetrics err = %v", err)
+	}
+
+	// 2. Backwards-reset contour amplification [0, N-1, 0, N-1, ...] stays O(N + C).
+	const n = 500
+	pts := make([]api.Vector, n)
+	origFU := make([]api.Vector, n)
+	tags := make([]byte, n)
+	for i := 0; i < n; i++ {
+		pts[i] = api.Vector{X: int32((i % 20) * 64), Y: int32((i / 20) * 64)}
+		origFU[i] = api.Vector{X: int32((i % 20) * 50), Y: int32((i / 20) * 50)}
+		tags[i] = 1
+	}
+	contours := make([]int, 0, 2000)
+	for i := 0; i < 1000; i++ {
+		contours = append(contours, 0, n-1)
+	}
+	makeBackOutline := func() *core.Outline {
+		return &core.Outline{
+			Points:   append([]api.Vector(nil), pts...),
+			Tags:     append([]byte(nil), tags...),
+			Contours: append([]int(nil), contours...),
+		}
+	}
+	if err := NewAutoHinter(nil).Hint(makeBackOutline(), 16); err != nil {
+		t.Fatalf("AutoHinter backwards contours failed: %v", err)
+	}
+	lh := NewLightHinter()
+	if err := lh.Hint(makeBackOutline(), 16); err != nil {
+		t.Fatalf("LightHinter backwards contours failed: %v", err)
+	}
+	if err := lh.HintWithMetrics(makeBackOutline(), 16, &LightFontMetrics{
+		BlueZones: []LightBlueZone{{Ref: 0, Shoot: 0, Fitted: 0, IsTop: false}},
+	}); err != nil {
+		t.Fatalf("LightHinter Latin non-FU backwards contours failed: %v", err)
+	}
+	if err := lh.HintWithMetrics(makeBackOutline(), 16, &LightFontMetrics{
+		BlueZones:  []LightBlueZone{{Ref: 0, Shoot: 0, Fitted: 0, RefFU: 0, ShootFU: 0, IsTop: false}},
+		UnitsPerEm: 1000,
+		XScaleFix:  65536,
+		YScaleFix:  65536,
+		OrigFU:     origFU,
+	}); err != nil {
+		t.Fatalf("LightHinter Latin FU backwards contours failed: %v", err)
+	}
+	if err := lh.HintWithMetrics(makeBackOutline(), 16, &LightFontMetrics{
+		UnitsPerEm: 1000,
+		XScaleFix:  65536,
+		YScaleFix:  65536,
+		OrigFU:     origFU,
+	}); err != nil {
+		t.Fatalf("LightHinter CJK FU backwards contours failed: %v", err)
+	}
+
+	// 3. AutoHinter.detectEdges caps total accumulated edge points.
+	ah := NewAutoHinter(nil).(*AutoHinter)
+	const manyPts = maxAutofitEdgePoints + 2000
+	linePts := make([]api.Vector, manyPts)
+	lineTags := make([]byte, manyPts)
+	for i := 0; i < manyPts; i++ {
+		linePts[i] = api.Vector{X: int32((i % 2) * 128), Y: 64}
+		lineTags[i] = 1
+	}
+	edges := ah.detectEdges(linePts, lineTags, []int{manyPts - 1}, false)
+	totalEdgePts := 0
+	for _, e := range edges {
+		totalEdgePts += len(e.Points)
+	}
+	if totalEdgePts > maxAutofitEdgePoints {
+		t.Fatalf("AutoHinter.detectEdges accumulated %d points, exceeds cap %d", totalEdgePts, maxAutofitEdgePoints)
+	}
+
+	// 4. ScaleAndHintCFFOutline rejects non-positive PPEM and sanitizes NaN/Inf Blue params/values/stems.
+	cffOutline := &core.Outline{
+		Points:   []api.Vector{{X: 100 << 6, Y: 200 << 6}, {X: 500 << 6, Y: 700 << 6}},
+		Tags:     []byte{1, 1},
+		Contours: []int{1},
+	}
+	if err := ScaleAndHintCFFOutline(cffOutline, &CFFHintParams{UnitsPerEm: 1000, XPPEM: 0, YPPEM: 16, ApplyHints: true}); err != nil {
+		t.Fatalf("ScaleAndHintCFFOutline(XPPEM=0) err = %v", err)
+	}
+	if cffOutline.Points[0].X != 100<<6 {
+		t.Fatalf("ScaleAndHintCFFOutline mutated points with XPPEM=0: %+v", cffOutline.Points[0])
+	}
+	if err := ScaleAndHintCFFOutline(cffOutline, &CFFHintParams{
+		UnitsPerEm: 1000,
+		XPPEM:      16,
+		YPPEM:      16,
+		BlueScale:  math.NaN(),
+		BlueShift:  math.Inf(1),
+		BlueFuzz:   math.Inf(-1),
+		BlueValues: []float64{math.NaN(), 10, math.Inf(1), 20},
+		OtherBlues: []float64{-10, math.Inf(-1)},
+		HStems:     []CFFHStemFU{{Y: math.NaN(), DY: 50}, {Y: 100, DY: math.Inf(1)}, {Y: 200, DY: 50}},
+		ApplyHints: true,
+	}); err != nil {
+		t.Fatalf("ScaleAndHintCFFOutline with NaN/Inf params failed: %v", err)
+	}
+}

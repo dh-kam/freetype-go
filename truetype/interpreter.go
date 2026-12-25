@@ -170,6 +170,7 @@ func (e *ExecutionEnv) Free() {
 	e.VariationCoords = nil
 	e.DisallowFunctionDefs = false
 	e.pendingErr = nil
+	clear(e.CallStack[:cap(e.CallStack)])
 	e.CallStack = e.CallStack[:0]
 	e.Zones[1] = Zone{}
 
@@ -235,6 +236,7 @@ func (e *ExecutionEnv) Reset(sys api.FreetypeSystem) {
 
 	e.Code = nil
 	e.IP = 0
+	clear(e.CallStack[:cap(e.CallStack)])
 	e.CallStack = e.CallStack[:0]
 	e.Functions = make(map[int32][]byte)
 	e.Instructions = make(map[int32][]byte)

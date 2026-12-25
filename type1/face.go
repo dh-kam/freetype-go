@@ -424,7 +424,13 @@ func (f *Face) getGlyphMetricsLocked(glyphIndex int) (advance int32, lsb int32, 
 		return 0, 0, err
 	}
 	sideBearing, width, _ = f.companionHorizontalMetrics(name, sideBearing, width)
-	return f.scale26Dot6X(width.X), f.scale26Dot6X(sideBearing.X), nil
+	advance = f.scale26Dot6X(width.X)
+	lsb = f.scale26Dot6X(sideBearing.X)
+	f.rememberLoadedMetrics(glyphIndex, type1GlyphMetrics26Dot6{
+		advance: advance,
+		lsb:     lsb,
+	})
+	return advance, lsb, nil
 }
 
 func (f *Face) rememberLoadedMetrics(glyphIndex int, metrics type1GlyphMetrics26Dot6) {

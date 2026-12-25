@@ -61,6 +61,58 @@ func medianInt32(vals []int32) (int32, bool) {
 	return vals[len(vals)/2], true
 }
 
+type afCachedGlyphOutline struct {
+	pts      []api.Vector
+	tags     []byte
+	contours []int
+	valid    bool
+}
+
+type afExtremumKey struct {
+	gid       int
+	isTop     bool
+	isLong    bool
+	isNeutral bool
+}
+
+type afExtremumResult struct {
+	yFU     int32
+	isRound bool
+	ascFU   int32
+	descFU  int32
+	ok      bool
+}
+
+func (f *Face) loadAFGlyphOutlineCachedLocked(gid int, cache map[int]afCachedGlyphOutline) afCachedGlyphOutline {
+	if gid <= 0 || gid >= f.GetNumGlyphs() {
+		return afCachedGlyphOutline{}
+	}
+	if cache != nil {
+		if entry, ok := cache[gid]; ok {
+			return entry
+		}
+	}
+	var entry afCachedGlyphOutline
+	res, err := f.loadGlyphInternal(gid, api.LoadNoScale|api.LoadNoHinting)
+	if err == nil && res.outline != nil && res.realPointCount > 0 && len(res.outline.Contours) > 0 {
+		rawPts := res.outline.Points[:res.realPointCount]
+		pts := make([]api.Vector, len(rawPts))
+		for i, p := range rawPts {
+			pts[i] = api.Vector{X: p.X >> 6, Y: p.Y >> 6}
+		}
+		entry = afCachedGlyphOutline{
+			pts:      pts,
+			tags:     res.outline.Tags[:res.realPointCount],
+			contours: res.outline.Contours,
+			valid:    true,
+		}
+	}
+	if cache != nil {
+		cache[gid] = entry
+	}
+	return entry
+}
+
 // glyphExtremumFUnits matches FreeType 2.13.2's aflatin.c
 // af_latin_metrics_init_blues extremum & flat/round classification (including
 // AF_LATIN_IS_LONG_BLUE and per-zone ascender/descender tracking).
@@ -72,18 +124,17 @@ func (f *Face) glyphExtremumFUnits(ch rune, isTop, isLong, isNeutral bool) (yFU 
 	if gid <= 0 || gid >= f.GetNumGlyphs() {
 		return 0, false, 0, 0, false
 	}
-	res, err := f.loadGlyphInternal(gid, api.LoadNoScale|api.LoadNoHinting)
-	if err != nil || res.outline == nil || res.realPointCount <= 2 || len(res.outline.Contours) == 0 {
+	entry := f.loadAFGlyphOutlineCachedLocked(gid, nil)
+	return f.glyphExtremumFromOutline(entry, isTop, isLong, isNeutral)
+}
+
+func (f *Face) glyphExtremumFromOutline(entry afCachedGlyphOutline, isTop, isLong, isNeutral bool) (yFU int32, isRound bool, ascFU, descFU int32, ok bool) {
+	if !entry.valid || len(entry.pts) <= 2 || len(entry.contours) == 0 {
 		return 0, false, 0, 0, false
 	}
-	rawPts := res.outline.Points[:res.realPointCount]
-	tags := res.outline.Tags[:res.realPointCount]
-	contours := res.outline.Contours
-
-	pts := make([]api.Vector, len(rawPts))
-	for i, p := range rawPts {
-		pts[i] = api.Vector{X: p.X >> 6, Y: p.Y >> 6}
-	}
+	pts := entry.pts
+	tags := entry.tags
+	contours := entry.contours
 
 	bestPoint := -1
 	bestContourFirst := -1
@@ -316,6 +367,10 @@ func (f *Face) glyphExtremumFUnits(ch rune, isTop, isLong, isNeutral bool) (yFU 
 // af_latin_metrics_init_widths for AF_DIMENSION_VERT using the script's
 // standard character list (e.g. "oO0" for Latin, "لحـ" for Arabic, "ם" for Hebrew).
 func (f *Face) computeScriptStdHWFUnitsLocked(standardChars string) (stdHW int32, maxHW int32) {
+	return f.computeScriptStdHWFUnitsWithCacheLocked(standardChars, nil)
+}
+
+func (f *Face) computeScriptStdHWFUnitsWithCacheLocked(standardChars string, glyphCache map[int]afCachedGlyphOutline) (stdHW int32, maxHW int32) {
 	upm := int32(f.GetUnitsPerEm())
 	fallback := (50 * upm) / 2048
 	if f.cmap == nil || upm <= 0 {
@@ -332,16 +387,11 @@ func (f *Face) computeScriptStdHWFUnitsLocked(standardChars string) (stdHW int32
 	if gid <= 0 {
 		return fallback, 0
 	}
-	res, err := f.loadGlyphInternal(gid, api.LoadNoScale|api.LoadNoHinting)
-	if err != nil || res.outline == nil || res.realPointCount <= 0 || len(res.outline.Contours) == 0 {
+	entry := f.loadAFGlyphOutlineCachedLocked(gid, glyphCache)
+	if !entry.valid {
 		return fallback, 0
 	}
-	rawPts := res.outline.Points[:res.realPointCount]
-	fuPts := make([]api.Vector, len(rawPts))
-	for i, p := range rawPts {
-		fuPts[i] = api.Vector{X: p.X >> 6, Y: p.Y >> 6}
-	}
-	return autofit.ComputeStandardHorzWidthsFU(fuPts, res.outline.Tags[:res.realPointCount], res.outline.Contours, upm)
+	return autofit.ComputeStandardHorzWidthsFU(entry.pts, entry.tags, entry.contours, upm)
 }
 
 const (
@@ -600,22 +650,51 @@ type afBlueSpec struct {
 }
 
 func (f *Face) buildScriptBluesLocked(specs []afBlueSpec, fallbackOS2 bool) []latinBlueZoneFU {
+	return f.buildScriptBluesWithCacheLocked(specs, fallbackOS2, make(map[int]afCachedGlyphOutline))
+}
+
+func (f *Face) buildScriptBluesWithCacheLocked(specs []afBlueSpec, fallbackOS2 bool, glyphCache map[int]afCachedGlyphOutline) []latinBlueZoneFU {
+	if glyphCache == nil {
+		glyphCache = make(map[int]afCachedGlyphOutline)
+	}
+	extremumCache := make(map[afExtremumKey]afExtremumResult)
+	numGlyphs := f.GetNumGlyphs()
+
 	var blues []latinBlueZoneFU
 	for _, spec := range specs {
 		var flats, rounds []int32
 		var ascender, descender int32
 		for _, ch := range spec.chars {
-			if y, isRound, asc, desc, ok := f.glyphExtremumFUnits(ch, spec.isTop, spec.isLong, spec.isNeutral); ok {
-				if asc > ascender {
-					ascender = asc
+			if f.cmap == nil {
+				continue
+			}
+			gid := int(f.cmap.Lookup(ch))
+			if gid <= 0 || gid >= numGlyphs {
+				continue
+			}
+			key := afExtremumKey{
+				gid:       gid,
+				isTop:     spec.isTop,
+				isLong:    spec.isLong,
+				isNeutral: spec.isNeutral,
+			}
+			ext, cached := extremumCache[key]
+			if !cached {
+				entry := f.loadAFGlyphOutlineCachedLocked(gid, glyphCache)
+				ext.yFU, ext.isRound, ext.ascFU, ext.descFU, ext.ok = f.glyphExtremumFromOutline(entry, spec.isTop, spec.isLong, spec.isNeutral)
+				extremumCache[key] = ext
+			}
+			if ext.ok {
+				if ext.ascFU > ascender {
+					ascender = ext.ascFU
 				}
-				if desc < descender {
-					descender = desc
+				if ext.descFU < descender {
+					descender = ext.descFU
 				}
-				if isRound {
-					rounds = append(rounds, y)
+				if ext.isRound {
+					rounds = append(rounds, ext.yFU)
 				} else {
-					flats = append(flats, y)
+					flats = append(flats, ext.yFU)
 				}
 			}
 		}
@@ -711,12 +790,13 @@ func (f *Face) ensureArabicBluesLocked() []latinBlueZoneFU {
 		return f.arabicBlues
 	}
 	f.arabicBluesDone = true
-	f.arabicBlues = f.buildScriptBluesLocked([]afBlueSpec{
+	glyphCache := make(map[int]afCachedGlyphOutline)
+	f.arabicBlues = f.buildScriptBluesWithCacheLocked([]afBlueSpec{
 		{chars: "اإلكطظ", isTop: true},
 		{chars: "تثطظك", isTop: false, isBase: true},
 		{chars: "ـ", isTop: false, isNeutral: true},
-	}, false)
-	f.arabicStdHWFU, f.arabicMaxHWFU = f.computeScriptStdHWFUnitsLocked("لحـ")
+	}, false, glyphCache)
+	f.arabicStdHWFU, f.arabicMaxHWFU = f.computeScriptStdHWFUnitsWithCacheLocked("لحـ", glyphCache)
 	return f.arabicBlues
 }
 
@@ -725,14 +805,15 @@ func (f *Face) ensureCyrillicBluesLocked() []latinBlueZoneFU {
 		return f.cyrillicBlues
 	}
 	f.cyrillicBluesDone = true
-	f.cyrillicBlues = f.buildScriptBluesLocked([]afBlueSpec{
+	glyphCache := make(map[int]afCachedGlyphOutline)
+	f.cyrillicBlues = f.buildScriptBluesWithCacheLocked([]afBlueSpec{
 		{chars: "БВЕПЗОСЭ", isTop: true, isCap: true},
 		{chars: "БВЕШЗОСЭ", isTop: false, isBase: true},
 		{chars: "хпншезос", isTop: true, isXHeight: true},
 		{chars: "хпншезос", isTop: false, isBase: true},
 		{chars: "руф", isTop: false},
-	}, false)
-	f.cyrillicStdHWFU, f.cyrillicMaxHWFU = f.computeScriptStdHWFUnitsLocked("оО")
+	}, false, glyphCache)
+	f.cyrillicStdHWFU, f.cyrillicMaxHWFU = f.computeScriptStdHWFUnitsWithCacheLocked("оО", glyphCache)
 	return f.cyrillicBlues
 }
 
@@ -741,15 +822,16 @@ func (f *Face) ensureGreekBluesLocked() []latinBlueZoneFU {
 		return f.greekBlues
 	}
 	f.greekBluesDone = true
-	f.greekBlues = f.buildScriptBluesLocked([]afBlueSpec{
+	glyphCache := make(map[int]afCachedGlyphOutline)
+	f.greekBlues = f.buildScriptBluesWithCacheLocked([]afBlueSpec{
 		{chars: "ΓΒΕΖΘΟΩ", isTop: true, isCap: true},
 		{chars: "ΒΔΖΞΘΟ", isTop: false, isBase: true},
 		{chars: "βθδζλξ", isTop: true},
 		{chars: "αειοπστω", isTop: true, isXHeight: true},
 		{chars: "αειοπστω", isTop: false, isBase: true},
 		{chars: "βγημρφχψ", isTop: false},
-	}, false)
-	f.greekStdHWFU, f.greekMaxHWFU = f.computeScriptStdHWFUnitsLocked("οΟ")
+	}, false, glyphCache)
+	f.greekStdHWFU, f.greekMaxHWFU = f.computeScriptStdHWFUnitsWithCacheLocked("οΟ", glyphCache)
 	return f.greekBlues
 }
 
@@ -758,12 +840,13 @@ func (f *Face) ensureHebrewBluesLocked() []latinBlueZoneFU {
 		return f.hebrewBlues
 	}
 	f.hebrewBluesDone = true
-	f.hebrewBlues = f.buildScriptBluesLocked([]afBlueSpec{
+	glyphCache := make(map[int]afCachedGlyphOutline)
+	f.hebrewBlues = f.buildScriptBluesWithCacheLocked([]afBlueSpec{
 		{chars: "בדהחךכםס", isTop: true, isLong: true},
 		{chars: "בטכםסצ", isTop: false, isBase: true},
 		{chars: "קךןףץ", isTop: false},
-	}, false)
-	f.hebrewStdHWFU, f.hebrewMaxHWFU = f.computeScriptStdHWFUnitsLocked("ם")
+	}, false, glyphCache)
+	f.hebrewStdHWFU, f.hebrewMaxHWFU = f.computeScriptStdHWFUnitsWithCacheLocked("ם", glyphCache)
 	return f.hebrewBlues
 }
 
@@ -781,15 +864,16 @@ func (f *Face) ensureLatinBluesLocked() []latinBlueZoneFU {
 	//   3: SMALL_TOP      ("uvxzoesc") [x-height adjustment zone]
 	//   4: SMALL_BOTTOM   ("nrxzoesc")
 	//   5: SMALL_MINOR    ("pqgjy")    [descender zone]
-	f.latinBlues = f.buildScriptBluesLocked([]afBlueSpec{
+	glyphCache := make(map[int]afCachedGlyphOutline)
+	f.latinBlues = f.buildScriptBluesWithCacheLocked([]afBlueSpec{
 		{chars: "THEZOCQS", isTop: true, isCap: true},
 		{chars: "HEZLOCUS", isTop: false, isBase: true},
 		{chars: "fijkdbh", isTop: true, isAsc: true},
 		{chars: "uvxzoesc", isTop: true, isXHeight: true},
 		{chars: "nrxzoesc", isTop: false, isBase: true},
 		{chars: "pqgjy", isTop: false},
-	}, false)
-	f.latinStdHWFU, f.latinMaxHWFU = f.computeScriptStdHWFUnitsLocked("oO0")
+	}, false, glyphCache)
+	f.latinStdHWFU, f.latinMaxHWFU = f.computeScriptStdHWFUnitsWithCacheLocked("oO0", glyphCache)
 	f.latinHasMaxHW = true
 	return f.latinBlues
 }

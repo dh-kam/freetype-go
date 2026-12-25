@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sort"
 	"sync"
 
 	"github.com/dh-kam/freetype-go/api"
@@ -243,7 +244,10 @@ func ParseCFF(stream api.Stream, offset int64) (*CFF, error) {
 	}
 	cff.OffSize = offSize
 
-	curr := offset + int64(hdrSize)
+	curr, err := addOffset(offset, int64(hdrSize))
+	if err != nil {
+		return nil, err
+	}
 
 	// Name INDEX
 	nameIndex, next, err := parseIndex(stream, curr)
@@ -295,7 +299,11 @@ func ParseCFF(stream api.Stream, offset int64) (*CFF, error) {
 			if err != nil {
 				return nil, err
 			}
-			csIdx, _, err := parseIndex(stream, offset+charStringsOffset)
+			charStringsAbs, err := addOffset(offset, charStringsOffset)
+			if err != nil {
+				return nil, err
+			}
+			csIdx, _, err := parseIndex(stream, charStringsAbs)
 			if err != nil {
 				return nil, fmt.Errorf("failed to parse CharStrings INDEX: %v", err)
 			}
@@ -352,7 +360,7 @@ func (c *CFF) parseCFF1FDArrayAndSelect(stream api.Stream, offset int64, topDict
 		if err != nil {
 			return fmt.Errorf("failed to get CFF Font DICT %d: %v", i, err)
 		}
-		fdDict, err := ParseDict(fdData)
+		fdDict, err := parseDictWithBudget(fdData, nil, nil, &cache.dictOps)
 		if err != nil {
 			return fmt.Errorf("failed to parse CFF Font DICT %d: %v", i, err)
 		}
@@ -372,7 +380,11 @@ func (c *CFF) parseCFF1FDArrayAndSelect(stream api.Stream, offset int64, topDict
 		if err != nil {
 			return err
 		}
-		fdSelect, err := parseFDSelect(stream, offset+fdSelectOffset, int(c.CharStringsIndex.Count), int(c.FDArrayIndex.Count))
+		fdSelectAbs, err := addOffset(offset, fdSelectOffset)
+		if err != nil {
+			return err
+		}
+		fdSelect, err := parseFDSelect(stream, fdSelectAbs, int(c.CharStringsIndex.Count), int(c.FDArrayIndex.Count))
 		if err != nil {
 			return fmt.Errorf("failed to parse CFF FDSelect: %v", err)
 		}
@@ -394,7 +406,11 @@ func parseCFF2(stream api.Stream, offset int64, cff *CFF) (*CFF, error) {
 	}
 	cff.TopDictSize = topDictSize
 
-	topDictData, err := readData(stream, offset+int64(cff.HdrSize), int64(topDictSize))
+	topDictOff, err := addOffset(offset, int64(cff.HdrSize))
+	if err != nil {
+		return nil, err
+	}
+	topDictData, err := readData(stream, topDictOff, int64(topDictSize))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read CFF2 Top DICT: %v", err)
 	}
@@ -404,7 +420,10 @@ func parseCFF2(stream api.Stream, offset int64, cff *CFF) (*CFF, error) {
 	}
 	cff.TopDict = topDict
 
-	globalSubrOffset := offset + int64(cff.HdrSize) + int64(topDictSize)
+	globalSubrOffset, err := addOffset(topDictOff, int64(topDictSize))
+	if err != nil {
+		return nil, err
+	}
 	globalSubrs, _, err := parseIndex32(stream, globalSubrOffset)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse CFF2 Global Subr INDEX: %v", err)
@@ -415,7 +434,11 @@ func parseCFF2(stream api.Stream, offset int64, cff *CFF) (*CFF, error) {
 	if err != nil {
 		return nil, err
 	}
-	charStrings, _, err := parseIndex32(stream, offset+charStringsOffset)
+	charStringsAbs, err := addOffset(offset, charStringsOffset)
+	if err != nil {
+		return nil, err
+	}
+	charStrings, _, err := parseIndex32(stream, charStringsAbs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse CFF2 CharStrings INDEX: %v", err)
 	}
@@ -426,7 +449,11 @@ func parseCFF2(stream api.Stream, offset int64, cff *CFF) (*CFF, error) {
 		if err != nil {
 			return nil, err
 		}
-		variationStore, err := parseVariationStore(stream, offset+vstoreOffset)
+		vstoreAbs, err := addOffset(offset, vstoreOffset)
+		if err != nil {
+			return nil, err
+		}
+		variationStore, err := parseVariationStore(stream, vstoreAbs)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse CFF2 VariationStore: %v", err)
 		}
@@ -460,7 +487,7 @@ func parseCFF2(stream api.Stream, offset int64, cff *CFF) (*CFF, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to get CFF2 Font DICT %d: %v", i, err)
 		}
-		fdDict, err := ParseDict(fdData)
+		fdDict, err := parseDictWithBudget(fdData, nil, nil, &cache.dictOps)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse CFF2 Font DICT %d: %v", i, err)
 		}
@@ -483,7 +510,11 @@ func parseCFF2(stream api.Stream, offset int64, cff *CFF) (*CFF, error) {
 		if err != nil {
 			return nil, err
 		}
-		fdSelect, err := parseFDSelect(stream, offset+fdSelectOffset, int(cff.CharStringsIndex.Count), int(cff.FDArrayIndex.Count))
+		fdSelectAbs, err := addOffset(offset, fdSelectOffset)
+		if err != nil {
+			return nil, err
+		}
+		fdSelect, err := parseFDSelect(stream, fdSelectAbs, int(cff.CharStringsIndex.Count), int(cff.FDArrayIndex.Count))
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse CFF2 FDSelect: %v", err)
 		}
@@ -500,16 +531,24 @@ type privateDictKey struct {
 	size   int64
 }
 
+type privateDictRange struct {
+	start int64
+	end   int64
+}
+
 type privateDictCache struct {
 	privateDicts map[privateDictKey]PrivateDict
+	ranges       []privateDictRange
 	localSubrs   map[int64]Index
 	totalBytes   int64
+	dictOps      int
 }
 
 func newPrivateDictCache() *privateDictCache {
 	return &privateDictCache{
 		privateDicts: make(map[privateDictKey]PrivateDict),
 		localSubrs:   make(map[int64]Index),
+		dictOps:      maxCFFDictOps,
 	}
 }
 
@@ -519,6 +558,27 @@ func (pc *privateDictCache) reserve(n int64) error {
 	}
 	pc.totalBytes += n
 	return nil
+}
+
+func (pc *privateDictCache) checkAndAddRange(start, end int64) error {
+	idx := sort.Search(len(pc.ranges), func(i int) bool {
+		return pc.ranges[i].end > start
+	})
+	if idx < len(pc.ranges) && pc.ranges[idx].start < end {
+		return fmt.Errorf("overlapping CFF Private DICT ranges [%d, %d) and [%d, %d)", start, end, pc.ranges[idx].start, pc.ranges[idx].end)
+	}
+	pc.ranges = append(pc.ranges, privateDictRange{})
+	copy(pc.ranges[idx+1:], pc.ranges[idx:])
+	pc.ranges[idx] = privateDictRange{start: start, end: end}
+	return nil
+}
+
+func dictHeapBytes(dict map[int][]float64) int64 {
+	var total int64
+	for _, vals := range dict {
+		total += 32 + int64(len(vals))*8
+	}
+	return total
 }
 
 func addOffset(base, delta int64) (int64, error) {
@@ -550,23 +610,37 @@ func parsePrivateDictCached(stream api.Stream, tableOffset int64, operands []flo
 	if err != nil {
 		return PrivateDict{}, err
 	}
+	absPrivEnd, err := addOffset(absPrivOff, privSize)
+	if err != nil {
+		return PrivateDict{}, err
+	}
 	key := privateDictKey{offset: absPrivOff, size: privSize}
+	var opsBudget *int
 	if cache != nil {
 		if cached, ok := cache.privateDicts[key]; ok {
 			return cached, nil
 		}
+		if err := cache.checkAndAddRange(absPrivOff, absPrivEnd); err != nil {
+			return PrivateDict{}, err
+		}
 		if err := cache.reserve(privSize); err != nil {
 			return PrivateDict{}, err
 		}
+		opsBudget = &cache.dictOps
 	}
 
 	privData, err := readData(stream, absPrivOff, privSize)
 	if err != nil {
 		return PrivateDict{}, fmt.Errorf("failed to read Private DICT: %v", err)
 	}
-	privDict, err := parseDict(privData, varStore, nil)
+	privDict, err := parseDictWithBudget(privData, varStore, nil, opsBudget)
 	if err != nil {
 		return PrivateDict{}, fmt.Errorf("failed to parse Private DICT: %v", err)
+	}
+	if cache != nil {
+		if err := cache.reserve(dictHeapBytes(privDict)); err != nil {
+			return PrivateDict{}, err
+		}
 	}
 	privateDict.Dict = privDict
 	if varStore != nil {
@@ -594,7 +668,8 @@ func parsePrivateDictCached(stream api.Stream, tableOffset int64, operands []flo
 			if cachedSubrs, ok := cache.localSubrs[subrAbsOff]; ok {
 				privateDict.LocalSubrIndex = cachedSubrs
 			} else {
-				lsIdx, _, err := parseIndexWithCountSize(stream, subrAbsOff, indexCountSize)
+				remainingBytes := maxCFFPrivateTotalBytes - cache.totalBytes
+				lsIdx, _, err := parseIndexWithCountSizeMaxBytes(stream, subrAbsOff, indexCountSize, remainingBytes)
 				if err != nil {
 					return PrivateDict{}, fmt.Errorf("failed to parse Local Subr INDEX: %v", err)
 				}
@@ -606,7 +681,7 @@ func parsePrivateDictCached(stream api.Stream, tableOffset int64, operands []flo
 				privateDict.LocalSubrIndex = *lsIdx
 			}
 		} else {
-			lsIdx, _, err := parseIndexWithCountSize(stream, subrAbsOff, indexCountSize)
+			lsIdx, _, err := parseIndexWithCountSizeMaxBytes(stream, subrAbsOff, indexCountSize, maxCFFPrivateTotalBytes)
 			if err != nil {
 				return PrivateDict{}, fmt.Errorf("failed to parse Local Subr INDEX: %v", err)
 			}
@@ -639,6 +714,7 @@ func (c *CFF) SetVariationCoordinates(coords []float64) {
 		if len(c.FontDicts) > 1 {
 			reparsed = make(map[rawSliceKey]map[int][]float64)
 		}
+		opsBudget := maxCFFDictOps
 		for i := range c.FontDicts {
 			raw := c.FontDicts[i].PrivateDict.rawData
 			if len(raw) == 0 {
@@ -651,11 +727,13 @@ func (c *CFF) SetVariationCoordinates(coords []float64) {
 					continue
 				}
 			}
-			if updated, err := parseDict(raw, c.VariationStore, nextCoords); err == nil {
+			if updated, err := parseDictWithBudget(raw, c.VariationStore, nextCoords, &opsBudget); err == nil {
 				c.FontDicts[i].PrivateDict.Dict = updated
 				if reparsed != nil {
 					reparsed[key] = updated
 				}
+			} else if opsBudget == 0 {
+				break
 			}
 		}
 	}
@@ -754,6 +832,10 @@ func parseIndex32(stream api.Stream, offset int64) (*Index, int64, error) {
 }
 
 func parseIndexWithCountSize(stream api.Stream, offset int64, countSize int) (*Index, int64, error) {
+	return parseIndexWithCountSizeMaxBytes(stream, offset, countSize, -1)
+}
+
+func parseIndexWithCountSizeMaxBytes(stream api.Stream, offset int64, countSize int, maxBytes int64) (*Index, int64, error) {
 	var count uint32
 	var err error
 	switch countSize {
@@ -771,13 +853,21 @@ func parseIndexWithCountSize(stream api.Stream, offset int64, countSize int) (*I
 	}
 
 	if count == 0 {
-		return &Index{Count: 0}, offset + int64(countSize), nil
+		next, err := addOffset(offset, int64(countSize))
+		if err != nil {
+			return nil, 0, err
+		}
+		return &Index{Count: 0}, next, nil
 	}
 	if count > uint32(^uint16(0)) {
 		return nil, 0, fmt.Errorf("INDEX count %d exceeds supported maximum", count)
 	}
 
-	offSize, err := readByte(stream, offset+int64(countSize))
+	offSizeOff, err := addOffset(offset, int64(countSize))
+	if err != nil {
+		return nil, 0, err
+	}
+	offSize, err := readByte(stream, offSizeOff)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -786,9 +876,26 @@ func parseIndexWithCountSize(stream api.Stream, offset int64, countSize int) (*I
 		return nil, 0, fmt.Errorf("invalid offSize %d in INDEX", offSize)
 	}
 
+	offsetsStart, err := addOffset(offSizeOff, 1)
+	if err != nil {
+		return nil, 0, err
+	}
+	offsetsTableBytes := int64(count+1) * int64(offSize)
+	dataOffset, err := addOffset(offsetsStart, offsetsTableBytes)
+	if err != nil {
+		return nil, 0, err
+	}
+	if dataOffset > stream.Size() {
+		return nil, 0, io.ErrUnexpectedEOF
+	}
+	offsetsMemBytes := int64(count+1) * 4
+	if maxBytes >= 0 && offsetsMemBytes > maxBytes {
+		return nil, 0, fmt.Errorf("CFF INDEX offsets size %d exceeds maximum size %d", offsetsMemBytes, maxBytes)
+	}
+
 	offsets := make([]uint32, int(count)+1)
 	for i := 0; i <= int(count); i++ {
-		off, err := readOffset(stream, offset+int64(countSize)+1+int64(i)*int64(offSize), offSize)
+		off, err := readOffset(stream, offsetsStart+int64(i)*int64(offSize), offSize)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -801,9 +908,15 @@ func parseIndexWithCountSize(stream api.Stream, offset int64, countSize int) (*I
 		offsets[i] = off
 	}
 
-	dataSize := offsets[count] - 1
-	dataOffset := offset + int64(countSize) + 1 + int64(count+1)*int64(offSize)
-	data, err := readData(stream, dataOffset, int64(dataSize))
+	dataSize := int64(offsets[count] - 1)
+	if maxBytes >= 0 && (dataSize > maxBytes || offsetsMemBytes > maxBytes-dataSize) {
+		return nil, 0, fmt.Errorf("CFF INDEX size exceeds maximum size %d", maxBytes)
+	}
+	nextOffset, err := addOffset(dataOffset, dataSize)
+	if err != nil {
+		return nil, 0, err
+	}
+	data, err := readData(stream, dataOffset, dataSize)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -813,7 +926,7 @@ func parseIndexWithCountSize(stream api.Stream, offset int64, countSize int) (*I
 		OffSize: offSize,
 		Offsets: offsets,
 		Data:    data,
-	}, dataOffset + int64(dataSize), nil
+	}, nextOffset, nil
 }
 
 func requiredDictUint(dict map[int][]float64, op int, name string) (int64, error) {
@@ -829,8 +942,8 @@ func dictUint(operands []float64, index int, name string) (int64, error) {
 		return 0, fmt.Errorf("%s operand %d missing", name, index)
 	}
 	v := operands[index]
-	if v < 0 {
-		return 0, fmt.Errorf("%s is negative", name)
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v >= float64(math.MaxInt64) {
+		return 0, fmt.Errorf("%s out of range", name)
 	}
 	iv := int64(v)
 	if float64(iv) != v {

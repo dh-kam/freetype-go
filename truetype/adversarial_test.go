@@ -259,3 +259,55 @@ func TestStep_PropagatesPendingStackOverflow(t *testing.T) {
 		t.Fatalf("Step(DUP) err = %v, want ErrStackOverflow", err)
 	}
 }
+
+func TestExecutionContext_FreeClearsCallStackBackingReferences(t *testing.T) {
+	sys := core.NewSystem()
+	ctx := NewContext(sys)
+	sentinel := []byte{0x18, 0x2D}
+	ctx.CallStack = append(ctx.CallStack,
+		CallRecord{ReturnIP: 1, ReturnCode: sentinel, Repeat: 1},
+		CallRecord{ReturnIP: 2, ReturnCode: sentinel, Repeat: 1},
+	)
+	// Also test ENDF popping clears the popped slot.
+	ctx.Code = []byte{0x2D}
+	ctx.IP = 0
+	if err := ctx.Step(0x2D); err != nil {
+		t.Fatalf("ENDF step failed: %v", err)
+	}
+	if ctx.CallStack[:cap(ctx.CallStack)][1].ReturnCode != nil {
+		t.Fatal("expected ENDF to clear popped CallRecord ReturnCode")
+	}
+
+	ctx.Free()
+	for i, rec := range ctx.CallStack[:cap(ctx.CallStack)] {
+		if rec.ReturnCode != nil || rec.ReturnIP != 0 || rec.Repeat != 0 {
+			t.Fatalf("CallStack backing slot %d not cleared by Free(): %+v", i, rec)
+		}
+	}
+}
+
+func TestNormalizeLineVector_ExtremeInt32CoordinatesNoOverflow(t *testing.T) {
+	v, err := normalizeLineVector(api.Vector{X: -2000000000, Y: 0}, api.Vector{X: 2000000000, Y: 0}, false)
+	if err != nil {
+		t.Fatalf("normalizeLineVector failed: %v", err)
+	}
+	if v != (api.Vector{X: 0x4000, Y: 0}) {
+		t.Fatalf("normalizeLineVector horizontal = %+v, want {X:16384 Y:0}", v)
+	}
+
+	perp, err := normalizeLineVector(api.Vector{X: -2000000000, Y: 0}, api.Vector{X: 2000000000, Y: 0}, true)
+	if err != nil {
+		t.Fatalf("normalizeLineVector perpendicular failed: %v", err)
+	}
+	if perp != (api.Vector{X: 0, Y: 0x4000}) {
+		t.Fatalf("normalizeLineVector perpendicular = %+v, want {X:0 Y:16384}", perp)
+	}
+
+	vert, err := normalizeLineVector(api.Vector{X: 0, Y: 2000000000}, api.Vector{X: 0, Y: -2000000000}, false)
+	if err != nil {
+		t.Fatalf("normalizeLineVector vertical failed: %v", err)
+	}
+	if vert != (api.Vector{X: 0, Y: -0x4000}) {
+		t.Fatalf("normalizeLineVector vertical = %+v, want {X:0 Y:-16384}", vert)
+	}
+}

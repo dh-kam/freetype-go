@@ -211,9 +211,6 @@ func afOutlineIsCW(points []api.Vector, contours []int) bool {
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= nPts {
-			if end >= 0 && end < nPts {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
@@ -246,9 +243,6 @@ func afReloadPointsFU(points []api.Vector, tags []byte, contours []int, upm int3
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= nPts {
-			if end >= 0 && end < nPts {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
@@ -423,9 +417,6 @@ func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, 
 	start = 0
 	for _, end := range contours {
 		if end < start || end >= nPts {
-			if end >= 0 && end < nPts {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
@@ -599,9 +590,6 @@ func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, 
 		start = 0
 		for _, end := range contours {
 			if end < start || end >= nPts {
-				if end >= 0 && end < nPts {
-					start = end + 1
-				}
 				continue
 			}
 			n := end - start + 1
@@ -665,9 +653,6 @@ func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, 
 	start = 0
 	for _, end := range contours {
 		if end < start || end >= nPts {
-			if end >= 0 && end < nPts {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
@@ -769,9 +754,6 @@ func hintLightOutlineFreeTypeFU(points []api.Vector, origY []int32, origFU []api
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= nPts {
-			if end >= 0 && end < nPts {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
@@ -802,9 +784,6 @@ func detectAFHorizontalSegmentsFU(points []api.Vector, tags []byte, contours []i
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= len(points) {
-			if end >= 0 && end < len(points) {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
@@ -1544,9 +1523,6 @@ func detectAFHorizontalSegments(points []api.Vector, tags []byte, contours []int
 	start := 0
 	for _, end := range contours {
 		if end < start || end >= len(points) {
-			if end >= 0 && end < len(points) {
-				start = end + 1
-			}
 			continue
 		}
 		n := end - start + 1
