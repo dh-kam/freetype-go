@@ -32,7 +32,8 @@ areas.
   reconstruction, real TTF/OTF/TTC roundtrip tests, and malformed-stream
   rejection guards.
 - **Bitmap Fonts**: Standalone BDF, PCF (with `PCF_BDF_ENCODINGS`), and Windows
-  FNT parsers exposed through `bitmap.NewLoader` (`api.Driver`/`api.Face`,
+  FNT v2.0/v3.0 (including 148-byte v3 headers and column-major pixel bit
+  unpacking) exposed through `bitmap.NewLoader` (`api.Driver`/`api.Face`,
   enabled via `api.DriversConfig.EnableBitmap`), plus PPEM-aware `sbix`,
   `CBLC`/`CBDT`, and `EBLC`/`EBDT` embedded bitmap strike selection and payload
   extraction.

@@ -11,7 +11,7 @@
 - **Type 1 (.pfa/.pfb)**: PFA/PFB 파싱, eexec 복호화, `.notdef` index 0 정렬, Standard/ISOLatin1/Expert 인코딩 및 AGL Unicode 매핑, CharString outline/metric/Subrs/flex/SEAC/확장 `OtherSubrs`, Adobe `cf2` blue-zone/hstem 힌팅(시스템 `.pfb` 12종에서 `no-hinting` 및 `default` 힌팅 0 diff), Multiple Masters(`type1/mm.go`), AFM/PFM companion metric(명시적 연결 및 `FontPathStream`/`core.FileStream` 경로 기반 discovery)을 지원합니다.
 - **TrueType/OpenType 컬렉션(.ttc/.otc)**: SFNT 로더가 기본적으로 첫 face를 열거나 `sfnt.LoadFaceIndex`로 지정한 face를 열 수 있습니다.
 - **WOFF/WOFF2 컨테이너**: WOFF 및 WOFF2 스트림을 SFNT 또는 TTC로 디코딩하며, 변환된 `glyf`/`loca`, 변환된 `hmtx`, collection directory 재구성, 실제 TTF/OTF/TTC 라운드트립 테스트, 손상 입력 거부 가드를 포함합니다.
-- **비트맵 폰트**: `bitmap.NewLoader`(`api.Driver`/`api.Face`, `api.DriversConfig.EnableBitmap` 연동)를 통한 독립형 BDF, PCF(`PCF_BDF_ENCODINGS` 포함), Windows FNT 지원 및 PPEM 기반 `sbix`, `CBLC`/`CBDT`, `EBLC`/`EBDT` 내장 비트맵 스트라이크 선택·페이로드 추출을 다룹니다.
+- **비트맵 폰트**: `bitmap.NewLoader`(`api.Driver`/`api.Face`, `api.DriversConfig.EnableBitmap` 연동)를 통한 독립형 BDF, PCF(`PCF_BDF_ENCODINGS` 포함), Windows FNT v2.0/v3.0(148바이트 v3 확장 헤더 및 column-major 픽셀 비트 언패킹 포함) 지원 및 PPEM 기반 `sbix`, `CBLC`/`CBDT`, `EBLC`/`EBDT` 내장 비트맵 스트라이크 선택·페이로드 추출을 다룹니다.
 - **컬러 폰트**: Paint format 1–32(단색, 선형/방사형/스윕 그라디언트, 2D 변환, `ClipBox`, 28개 Porter-Duff 및 W3C 블렌드 모드, 순환/깊이/크기 가드)를 지원하는 순수 Go COLR v0/v1 픽셀 렌더러(`color/renderer.go`, `sfnt/color_render.go`)와 `CPAL`/`sbix` 헬퍼를 제공합니다.
 
 ### 2. 렌더링 엔진 (Rendering Engine)

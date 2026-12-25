@@ -113,19 +113,35 @@ func buildTestPCFWithEncodingsBytes() []byte {
 }
 
 func buildTestFNTBytes() []byte {
+	// Standard Windows 3.0 FNT (148-byte header) with two real glyphs:
+	//   'A' (65): 8x4 checkerboard-border pattern
+	//   'B' (66): 6x4 stripe pattern
+	const height = 4
+	bitsOff := uint32(fntV3HeaderBytes + 2*6)
+	glyphA := []byte{0xFF, 0x81, 0x81, 0xFF}
+	glyphB := []byte{0xFC, 0x84, 0x84, 0xFC}
+
 	header := FNTHeader{
-		Version:   0x300,
-		FirstChar: 65,
-		LastChar:  66,
-		PixHeight: 12,
-		Ascent:    10,
+		Version:     0x0300,
+		Size:        bitsOff + uint32(len(glyphA)+len(glyphB)),
+		FirstChar:   65,
+		LastChar:    66,
+		DefaultChar: 0, // relative to FirstChar -> 'A'
+		PixHeight:   height,
+		Ascent:      3,
+		BitsOffset:  bitsOff,
 	}
+	var v3Ext FNTHeaderV3Ext
+
 	buf := new(bytes.Buffer)
 	binary.Write(buf, binary.LittleEndian, header)
+	binary.Write(buf, binary.LittleEndian, v3Ext)
 	binary.Write(buf, binary.LittleEndian, uint16(8))
-	binary.Write(buf, binary.LittleEndian, uint32(0))
+	binary.Write(buf, binary.LittleEndian, bitsOff)
 	binary.Write(buf, binary.LittleEndian, uint16(6))
-	binary.Write(buf, binary.LittleEndian, uint32(0))
+	binary.Write(buf, binary.LittleEndian, bitsOff+uint32(len(glyphA)))
+	buf.Write(glyphA)
+	buf.Write(glyphB)
 	return buf.Bytes()
 }
 
@@ -270,8 +286,26 @@ func TestBitmapDriverHandlesAndLoadsFNT(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadGlyph('A') failed: %v", err)
 	}
-	if bm := slot.GetBitmap(); bm == nil || bm.GetWidth() != 8 || bm.GetRows() != 12 {
-		t.Fatalf("FNT bitmap = %v, want 8x12", bm)
+	bm := slot.GetBitmap()
+	if bm == nil || bm.GetWidth() != 8 || bm.GetRows() != 4 {
+		t.Fatalf("FNT bitmap = %v, want 8x4", bm)
+	}
+	wantA := []byte{
+		255, 255, 255, 255, 255, 255, 255, 255,
+		255, 0, 0, 0, 0, 0, 0, 255,
+		255, 0, 0, 0, 0, 0, 0, 255,
+		255, 255, 255, 255, 255, 255, 255, 255,
+	}
+	if got := bm.GetBuffer(); !bytes.Equal(got, wantA) {
+		t.Fatalf("FNT 'A' unpacked pixels = %v, want %v", got, wantA)
+	}
+	// .notdef (gid 0) inherits DefaultChar ('A') bitmap.
+	slotNotdef, err := face.LoadGlyph(0, api.LoadDefault)
+	if err != nil {
+		t.Fatalf("LoadGlyph(0) failed: %v", err)
+	}
+	if slotNotdef.GetBitmap() == nil || !bytes.Equal(slotNotdef.GetBitmap().GetBuffer(), wantA) {
+		t.Fatalf("FNT .notdef bitmap did not match DefaultChar 'A'")
 	}
 }
 

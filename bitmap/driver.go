@@ -452,11 +452,29 @@ func NewFaceFromFNT(fnt *FNT) (*Face, error) {
 	glyphs = append(glyphs, bitmapGlyphEntry{name: ".notdef"})
 	charMap := make(map[rune]int, len(fnt.Chars))
 
+	var totalBitmapBytes uint64
 	first := int(fnt.Header.FirstChar)
 	for i, ch := range fnt.Chars {
 		code := first + i
 		var bm *core.Bitmap
-		if raw, err := fnt.GetBitmap(code); err == nil {
+		if ch.Width > 0 && fnt.Header.PixHeight > 0 {
+			w := uint64(ch.Width)
+			h := uint64(fnt.Header.PixHeight)
+			if w > maxBitmapFontGlyphDim || h > maxBitmapFontGlyphDim {
+				return nil, fmt.Errorf("FNT glyph %d bitmap dimensions %dx%d exceed limits", code, w, h)
+			}
+			glyphBytes := w * h
+			if glyphBytes > maxBitmapFontGlyphBytes {
+				return nil, fmt.Errorf("FNT glyph %d bitmap size %d exceeds per-glyph limit %d", code, glyphBytes, maxBitmapFontGlyphBytes)
+			}
+			if glyphBytes > maxBitmapFontTotalBytes || totalBitmapBytes > maxBitmapFontTotalBytes-glyphBytes {
+				return nil, fmt.Errorf("FNT cumulative bitmap allocation exceeds limit %d", maxBitmapFontTotalBytes)
+			}
+			raw, err := fnt.GetBitmap(code)
+			if err != nil {
+				return nil, err
+			}
+			totalBitmapBytes += glyphBytes
 			bm = cloneAsCoreBitmap(raw)
 			if bm != nil {
 				bm.SetPlacement(0, int(ascent))
@@ -473,6 +491,17 @@ func NewFaceFromFNT(fnt *FNT) (*Face, error) {
 			heightPx:  int32(pixelHeight),
 		})
 		charMap[rune(code)] = gid
+	}
+
+	// Populate .notdef from DefaultChar when present in the glyph range.
+	defaultCode := first + int(fnt.Header.DefaultChar)
+	if defGID, ok := charMap[rune(defaultCode)]; ok && defGID > 0 && defGID < len(glyphs) {
+		def := glyphs[defGID]
+		if def.bitmap != nil {
+			def.bitmap = def.bitmap.Clone()
+		}
+		def.name = ".notdef"
+		glyphs[0] = def
 	}
 
 	return &Face{

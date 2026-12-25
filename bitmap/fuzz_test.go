@@ -48,6 +48,8 @@ func fuzzMinimalFNT() []byte {
 	// Char table entry at 118 (v2: 4 bytes -> width:2, offset:2)
 	binary.LittleEndian.PutUint16(buf[118:120], 8)
 	binary.LittleEndian.PutUint16(buf[120:122], 130)
+	// Actual 8x8 bitmap strip at offset 130
+	copy(buf[130:138], []byte{0x18, 0x24, 0x42, 0x7E, 0x42, 0x42, 0x42, 0x00})
 	return buf
 }
 
@@ -56,6 +58,7 @@ func FuzzParseBitmapFonts(f *testing.F) {
 	f.Add(fuzzMinimalBDF())
 	f.Add(fuzzMinimalPCFHeader())
 	f.Add(fuzzMinimalFNT())
+	f.Add(buildTestFNTBytes())
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) > 256<<10 {

@@ -202,3 +202,143 @@ func TestParseFNT_Basic(t *testing.T) {
 		t.Errorf("Expected 8x16 bitmap, got %dx%d", bm.GetWidth(), bm.GetRows())
 	}
 }
+
+func TestFNT_UnpacksV2SingleAndMultiColumnColumnMajor(t *testing.T) {
+	// Windows FNT v2.0 with 2 glyphs:
+	//   char 65 ('A'): width=5, height=3 (1 column, trailing 3 padding bits must be ignored)
+	//   char 66 ('B'): width=10, height=3 (2 columns stored column-major: col0[0..2], col1[0..2])
+	const height = 3
+	charTableOff := uint32(fntV2HeaderBytes)
+	bitsOff := charTableOff + 2*4 // 2 entries * 4 bytes
+
+	// Glyph 'A' (5x3): col0 bytes = [0b10101_111, 0b01010_111, 0b11111_000]
+	glyphABytes := []byte{0xAF, 0x57, 0xF8}
+	// Glyph 'B' (10x3):
+	//   col0 (x=0..7): y0=0xA1 (10100001), y1=0x42 (01000010), y2=0xFF
+	//   col1 (x=8..9, lower 6 bits are padding): y0=0xBF (10_111111), y1=0x40 (01_000000), y2=0xC0 (11_000000)
+	glyphBBytes := []byte{0xA1, 0x42, 0xFF, 0xBF, 0x40, 0xC0}
+
+	glyphAOff := bitsOff
+	glyphBOff := glyphAOff + uint32(len(glyphABytes))
+	totalSize := glyphBOff + uint32(len(glyphBBytes))
+
+	header := FNTHeader{
+		Version:    0x0200,
+		Size:       totalSize,
+		PixHeight:  height,
+		Ascent:     height,
+		FirstChar:  65,
+		LastChar:   66,
+		BitsOffset: bitsOff,
+	}
+
+	buf := new(bytes.Buffer)
+	binary.Write(buf, binary.LittleEndian, header)
+	// v2 char table: uint16 width, uint16 offset
+	binary.Write(buf, binary.LittleEndian, uint16(5))
+	binary.Write(buf, binary.LittleEndian, uint16(glyphAOff))
+	binary.Write(buf, binary.LittleEndian, uint16(10))
+	binary.Write(buf, binary.LittleEndian, uint16(glyphBOff))
+	buf.Write(glyphABytes)
+	buf.Write(glyphBBytes)
+
+	fnt, err := ParseFNT(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("ParseFNT(v2) failed: %v", err)
+	}
+	if fnt.HasV3Ext {
+		t.Fatal("v2.0 FNT must not set HasV3Ext")
+	}
+
+	bmA, err := fnt.GetBitmap('A')
+	if err != nil {
+		t.Fatalf("GetBitmap('A') failed: %v", err)
+	}
+	wantA := []byte{
+		255, 0, 255, 0, 255, // 10101
+		0, 255, 0, 255, 0, // 01010
+		255, 255, 255, 255, 255, // 11111
+	}
+	if got := bmA.GetBuffer(); !bytes.Equal(got, wantA) {
+		t.Fatalf("glyph 'A' pixels = %v, want %v", got, wantA)
+	}
+
+	bmB, err := fnt.GetBitmap('B')
+	if err != nil {
+		t.Fatalf("GetBitmap('B') failed: %v", err)
+	}
+	wantB := []byte{
+		255, 0, 255, 0, 0, 0, 0, 255, 255, 0, // row 0: 10100001 + 10
+		0, 255, 0, 0, 0, 0, 255, 0, 0, 255, // row 1: 01000010 + 01
+		255, 255, 255, 255, 255, 255, 255, 255, 255, 255, // row 2: 11111111 + 11
+	}
+	if got := bmB.GetBuffer(); !bytes.Equal(got, wantB) {
+		t.Fatalf("glyph 'B' pixels = %v, want %v", got, wantB)
+	}
+}
+
+func TestFNT_UnpacksStandardV3HeaderAndThreeColumns(t *testing.T) {
+	// Standard Windows 3.0 FNT (148-byte header with 30-byte FNTHeaderV3Ext)
+	// with a 17x2 glyph spanning 3 column strips (8 + 8 + 1 pixels).
+	const width = 17
+	const height = 2
+	bitsOff := uint32(fntV3HeaderBytes + 6)
+	// col0: y0=0x80 (x=0), y1=0x01 (x=7)
+	// col1: y0=0x00,       y1=0x81 (x=8, x=15)
+	// col2: y0=0x80 (x=16), y1=0x7F (bit7=0, padding bits 6..0 set -> ignored)
+	glyphBytes := []byte{0x80, 0x01, 0x00, 0x81, 0x80, 0x7F}
+
+	header := FNTHeader{
+		Version:    0x0300,
+		Size:       bitsOff + uint32(len(glyphBytes)),
+		PixHeight:  height,
+		Ascent:     height,
+		FirstChar:  65,
+		LastChar:   65,
+		BitsOffset: bitsOff,
+	}
+	v3Ext := FNTHeaderV3Ext{
+		Flags:  0x0001,
+		ASpace: 1,
+		BSpace: width,
+		CSpace: 2,
+	}
+
+	buf := new(bytes.Buffer)
+	binary.Write(buf, binary.LittleEndian, header)
+	binary.Write(buf, binary.LittleEndian, v3Ext)
+	binary.Write(buf, binary.LittleEndian, uint16(width))
+	binary.Write(buf, binary.LittleEndian, bitsOff)
+	buf.Write(glyphBytes)
+
+	fnt, err := ParseFNT(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("ParseFNT(v3 standard) failed: %v", err)
+	}
+	if !fnt.HasV3Ext {
+		t.Fatal("standard v3.0 FNT must set HasV3Ext = true")
+	}
+	if fnt.V3Ext.Flags != 0x0001 || fnt.V3Ext.BSpace != width {
+		t.Fatalf("unexpected V3Ext: %+v", fnt.V3Ext)
+	}
+
+	bm, err := fnt.GetBitmap('A')
+	if err != nil {
+		t.Fatalf("GetBitmap('A') failed: %v", err)
+	}
+	if bm.GetWidth() != width || bm.GetRows() != height {
+		t.Fatalf("bitmap size = %dx%d, want %dx%d", bm.GetWidth(), bm.GetRows(), width, height)
+	}
+
+	want := make([]byte, width*height)
+	// row 0: x=0, x=16
+	want[0] = 255
+	want[16] = 255
+	// row 1: x=7, x=8, x=15 (x=16 must remain 0 despite 0x7F padding bits)
+	want[width+7] = 255
+	want[width+8] = 255
+	want[width+15] = 255
+	if got := bm.GetBuffer(); !bytes.Equal(got, want) {
+		t.Fatalf("v3 17x2 pixels = %v, want %v", got, want)
+	}
+}

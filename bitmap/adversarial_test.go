@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -255,5 +256,120 @@ func TestPCF_HighBitGlyphCountAndFNTBoundsCheck(t *testing.T) {
 		if _, err := fnt.GetBitmap(65); err == nil {
 			t.Fatal("expected GetBitmap to return error when Chars slice is shorter than header range")
 		}
+	})
+}
+
+func TestFNT_RejectsTruncatedOffsetsUnsupportedVersionsAndCumulativeOOM(t *testing.T) {
+	t.Run("truncated_glyph_offset", func(t *testing.T) {
+		bitsOff := uint32(fntV3HeaderBytes + 6)
+		header := FNTHeader{
+			Version:    0x0300,
+			Size:       bitsOff + 2, // too short for 8x8 (needs 8 bytes)
+			FirstChar:  65,
+			LastChar:   65,
+			PixHeight:  8,
+			BitsOffset: bitsOff,
+		}
+		buf := new(bytes.Buffer)
+		binary.Write(buf, binary.LittleEndian, header)
+		binary.Write(buf, binary.LittleEndian, FNTHeaderV3Ext{})
+		binary.Write(buf, binary.LittleEndian, uint16(8))
+		binary.Write(buf, binary.LittleEndian, bitsOff)
+		buf.Write([]byte{0xFF, 0x81}) // only 2 of 8 bytes present
+
+		fnt, err := ParseFNT(bytes.NewReader(buf.Bytes()))
+		if err != nil {
+			t.Fatalf("ParseFNT failed: %v", err)
+		}
+		if _, err := fnt.GetBitmap('A'); err == nil {
+			t.Fatal("expected GetBitmap to reject truncated bitmap payload")
+		}
+		if _, err := NewFaceFromFNT(fnt); err == nil {
+			t.Fatal("expected NewFaceFromFNT to reject truncated glyph bitmap")
+		}
+	})
+
+	t.Run("unsupported_version_and_vector_flag", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			version uint16
+			typ     uint16
+		}{
+			{"v1", 0x0100, 0},
+			{"v4", 0x0400, 0},
+			{"vector", 0x0300, 1},
+		} {
+			header := FNTHeader{
+				Version:   tc.version,
+				Type:      tc.typ,
+				FirstChar: 65,
+				LastChar:  65,
+				PixHeight: 8,
+			}
+			buf := new(bytes.Buffer)
+			binary.Write(buf, binary.LittleEndian, header)
+			binary.Write(buf, binary.LittleEndian, uint16(8))
+			binary.Write(buf, binary.LittleEndian, uint32(0))
+			if _, err := ParseFNT(bytes.NewReader(buf.Bytes())); err == nil {
+				t.Errorf("%s: expected ParseFNT to reject invalid header", tc.name)
+			}
+		}
+	})
+
+	t.Run("cumulative_bitmap_oom_via_aliased_offsets", func(t *testing.T) {
+		// 40 glyphs all pointing to the same 125KB packed bitmap strip,
+		// each 1000x1000 (1MB unpacked) -> 40MB > 32MB cumulative cap.
+		const numChars = 40
+		const w, h = 1000, 1000
+		packedBytes := ((w + 7) >> 3) * h
+		bitsOff := uint32(fntV3HeaderBytes + numChars*6)
+
+		header := FNTHeader{
+			Version:    0x0300,
+			Size:       bitsOff + uint32(packedBytes),
+			FirstChar:  32,
+			LastChar:   32 + numChars - 1,
+			PixHeight:  h,
+			BitsOffset: bitsOff,
+		}
+		buf := new(bytes.Buffer)
+		binary.Write(buf, binary.LittleEndian, header)
+		binary.Write(buf, binary.LittleEndian, FNTHeaderV3Ext{})
+		for i := 0; i < numChars; i++ {
+			binary.Write(buf, binary.LittleEndian, uint16(w))
+			binary.Write(buf, binary.LittleEndian, bitsOff)
+		}
+		buf.Write(make([]byte, packedBytes))
+
+		fnt, err := ParseFNT(bytes.NewReader(buf.Bytes()))
+		if err != nil {
+			t.Fatalf("ParseFNT failed: %v", err)
+		}
+		if _, err := NewFaceFromFNT(fnt); err == nil {
+			t.Fatal("expected NewFaceFromFNT to reject cumulative bitmap allocation exceeding 32MB")
+		}
+	})
+
+	t.Run("concurrent_getbitmap", func(t *testing.T) {
+		fnt, err := ParseFNT(bytes.NewReader(buildTestFNTBytes()))
+		if err != nil {
+			t.Fatalf("ParseFNT failed: %v", err)
+		}
+		var wg sync.WaitGroup
+		for g := 0; g < 6; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 30; i++ {
+					ch := 65 + (id+i)%2
+					bm, err := fnt.GetBitmap(ch)
+					if err != nil || bm == nil || bm.GetRows() != 4 {
+						t.Errorf("concurrent GetBitmap(%d) failed: (%v, %v)", ch, bm, err)
+						return
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
 	})
 }
