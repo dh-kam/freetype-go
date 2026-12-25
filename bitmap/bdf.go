@@ -14,15 +14,19 @@ import (
 
 // BDFGlyph represents a single glyph in a BDF font.
 type BDFGlyph struct {
-	Name     string
-	Encoding int
-	BBX      [4]int // width, height, xoff, yoff
-	Bitmap   api.Bitmap
+	Name      string
+	Encoding  int
+	DWidth    [2]int // device width (dx, dy) in pixels
+	HasDWidth bool
+	BBX       [4]int // width, height, xoff, yoff
+	Bitmap    api.Bitmap
 }
 
 // BDF represents a parsed BDF font.
 type BDF struct {
 	Name       string
+	PixelSize  int
+	FontBBX    [4]int // width, height, xoff, yoff
 	Properties map[string]string
 	Glyphs     map[int]*BDFGlyph
 }
@@ -124,6 +128,28 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 		switch fields[0] {
 		case "STARTFONT":
 			// skip
+		case "SIZE":
+			if len(fields) >= 2 && bdf.PixelSize == 0 {
+				if sz, err := strconv.Atoi(fields[1]); err == nil && sz > 0 && sz <= maxBDFBitmapDimension {
+					bdf.PixelSize = sz
+				}
+			}
+		case "FONTBOUNDINGBOX":
+			if len(fields) >= 5 {
+				var fbbx [4]int
+				ok := true
+				for i := 0; i < 4; i++ {
+					val, err := strconv.Atoi(fields[i+1])
+					if err != nil {
+						ok = false
+						break
+					}
+					fbbx[i] = val
+				}
+				if ok {
+					bdf.FontBBX = fbbx
+				}
+			}
 		case "FONT":
 			if len(fields) > 1 {
 				name := strings.Join(fields[1:], " ")
@@ -167,6 +193,15 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 					return nil, fmt.Errorf("invalid BDF ENCODING %q: %w", fields[1], err)
 				}
 				currentGlyph.Encoding = enc
+			}
+		case "DWIDTH":
+			if currentGlyph != nil && len(fields) >= 3 {
+				dx, errX := strconv.Atoi(fields[1])
+				dy, errY := strconv.Atoi(fields[2])
+				if errX == nil && errY == nil {
+					currentGlyph.DWidth = [2]int{dx, dy}
+					currentGlyph.HasDWidth = true
+				}
 			}
 		case "BBX":
 			if currentGlyph == nil {

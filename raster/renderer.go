@@ -140,6 +140,7 @@ type Canvas2DRenderer struct {
 	customHint          api.Hinter
 	gammaLUT            *[256]byte
 	subpixelPositioning bool
+	subpixelPhases      int
 	hintingDisabled     bool
 	stemDarkenX         float64
 	stemDarkenY         float64
@@ -147,14 +148,15 @@ type Canvas2DRenderer struct {
 
 // NewCanvas2DRenderer constructs a Canvas2D-compatible polymorphic glyph renderer.
 // Subpixel horizontal positioning defaults to false to match integer glyph
-// placement callers; call SetSubpixelPositioning(true) to enable 4-phase
-// (1/4-pixel) horizontal subpixel quantization.
+// placement callers; call SetSubpixelPositioning(true) to enable discrete
+// horizontal subpixel quantization (defaulting to 4 phases / 1/4 pixel).
 func NewCanvas2DRenderer() *Canvas2DRenderer {
 	lut := SkiaLinuxBlackMaskLUT()
 	return &Canvas2DRenderer{
-		rasterizer:  NewSkiaSuperScanRasterizer(),
-		lightHinter: autofit.NewLightHinter(),
-		gammaLUT:    &lut,
+		rasterizer:     NewSkiaSuperScanRasterizer(),
+		lightHinter:    autofit.NewLightHinter(),
+		gammaLUT:       &lut,
+		subpixelPhases: api.DefaultSubpixelPhases,
 	}
 }
 
@@ -166,10 +168,11 @@ func NewCanvas2DRendererWithServices(rasterizer api.Rasterizer, hinter api.Hinte
 	}
 	lut := SkiaLinuxBlackMaskLUT()
 	return &Canvas2DRenderer{
-		rasterizer:  rasterizer,
-		lightHinter: autofit.NewLightHinter(),
-		customHint:  hinter,
-		gammaLUT:    &lut,
+		rasterizer:     rasterizer,
+		lightHinter:    autofit.NewLightHinter(),
+		customHint:     hinter,
+		gammaLUT:       &lut,
+		subpixelPhases: api.DefaultSubpixelPhases,
 	}
 }
 
@@ -214,9 +217,11 @@ func (r *Canvas2DRenderer) activeGammaLUT() *[256]byte {
 	return lut
 }
 
-// SetSubpixelPositioning toggles 4-phase (1/4-pixel) horizontal subpixel glyph
-// positioning phases. When false, glyph origins snap to nearest whole pixels
-// matching Skia's Linux Canvas2D default.
+const maxCanvas2DSubpixelPhases = 64
+
+// SetSubpixelPositioning toggles discrete horizontal subpixel glyph positioning
+// phases. When false, glyph origins snap to nearest whole pixels matching
+// Skia's Linux Canvas2D default.
 func (r *Canvas2DRenderer) SetSubpixelPositioning(enabled bool) {
 	if r == nil {
 		return
@@ -224,6 +229,37 @@ func (r *Canvas2DRenderer) SetSubpixelPositioning(enabled bool) {
 	r.mu.Lock()
 	r.subpixelPositioning = enabled
 	r.mu.Unlock()
+}
+
+// SetSubpixelPhases configures the number of discrete horizontal subpixel
+// phases used when subpixel positioning is enabled. Values <= 0 reset to
+// api.DefaultSubpixelPhases (4); values above 64 are clamped to 64.
+func (r *Canvas2DRenderer) SetSubpixelPhases(phases int) {
+	if r == nil {
+		return
+	}
+	if phases <= 0 {
+		phases = api.DefaultSubpixelPhases
+	} else if phases > maxCanvas2DSubpixelPhases {
+		phases = maxCanvas2DSubpixelPhases
+	}
+	r.mu.Lock()
+	r.subpixelPhases = phases
+	r.mu.Unlock()
+}
+
+// SubpixelPhases returns the configured number of horizontal subpixel phases.
+func (r *Canvas2DRenderer) SubpixelPhases() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.RLock()
+	phases := r.subpixelPhases
+	r.mu.RUnlock()
+	if phases <= 0 {
+		return api.DefaultSubpixelPhases
+	}
+	return phases
 }
 
 // SetStemDarkening configures optional subpixel outline stem darkening in
@@ -517,20 +553,41 @@ func (r *Canvas2DRenderer) SupportsSubpixelPositioning() bool {
 }
 
 // QuantizeSubpixelOffset decomposes a 26.6 pen coordinate into a whole-pixel
-// origin and optional 4-phase (1/4-pixel = 16 units in 26.6) subpixel phase
-// when subpixel positioning is enabled.
+// origin and an optional discrete subpixel phase (defaulting to 4 phases /
+// 1/4-pixel = 16 units in 26.6) when subpixel positioning is enabled.
 func (r *Canvas2DRenderer) QuantizeSubpixelOffset(pos26Dot6 int32) (wholePx int, subpixel26Dot6 int32) {
-	if !r.SupportsSubpixelPositioning() {
+	if r == nil {
 		if pos26Dot6 >= 0 {
 			return int((pos26Dot6 + 32) >> 6), 0
 		}
 		return -int((-pos26Dot6 + 32) >> 6), 0
 	}
-	// Round to nearest 1/4 pixel (16 units in 26.6) using floor-half arithmetic.
-	q := floorDiv16(pos26Dot6+8) << 4
-	whole := q >> 6
-	sub := q & 63
-	return int(whole), sub
+	r.mu.RLock()
+	enabled := r.subpixelPositioning
+	phases := r.subpixelPhases
+	r.mu.RUnlock()
+	if phases <= 0 {
+		phases = api.DefaultSubpixelPhases
+	}
+	if !enabled || phases <= 1 {
+		if pos26Dot6 >= 0 {
+			return int((pos26Dot6 + 32) >> 6), 0
+		}
+		return -int((-pos26Dot6 + 32) >> 6), 0
+	}
+	if phases == 4 {
+		// Round to nearest 1/4 pixel (16 units in 26.6) using floor-half arithmetic.
+		q := floorDiv16(pos26Dot6+8) << 4
+		whole := q >> 6
+		sub := q & 63
+		return int(whole), sub
+	}
+	num := int64(pos26Dot6)*int64(phases) + 32
+	p := floorDiv64(num, 64)
+	whole := floorDiv64(p, int64(phases))
+	rem := p - whole*int64(phases)
+	sub := (rem*64 + int64(phases)/2) / int64(phases)
+	return int(whole), int32(sub)
 }
 
 func floorDiv16(v int32) int32 {
@@ -538,6 +595,15 @@ func floorDiv16(v int32) int32 {
 		return v >> 4
 	}
 	return -((-v + 15) >> 4)
+}
+
+func floorDiv64(a, b int64) int64 {
+	q := a / b
+	r := a % b
+	if r < 0 {
+		q--
+	}
+	return q
 }
 
 // cloneOutlineWithF26Dot6MidpointsAndShift materializes implied TrueType

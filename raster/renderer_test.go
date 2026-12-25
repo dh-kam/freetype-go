@@ -76,6 +76,68 @@ func TestQuantizeSubpixelOffset(t *testing.T) {
 	}
 }
 
+func TestQuantizeSubpixelOffsetCustomPhases(t *testing.T) {
+	c2d := NewCanvas2DRenderer()
+	c2d.SetSubpixelPositioning(true)
+
+	if got := c2d.SubpixelPhases(); got != api.DefaultSubpixelPhases {
+		t.Fatalf("default SubpixelPhases() = %d, want %d", got, api.DefaultSubpixelPhases)
+	}
+
+	// Out-of-range normalization/clamping.
+	c2d.SetSubpixelPhases(0)
+	if got := c2d.SubpixelPhases(); got != api.DefaultSubpixelPhases {
+		t.Fatalf("SetSubpixelPhases(0) -> %d, want %d", got, api.DefaultSubpixelPhases)
+	}
+	c2d.SetSubpixelPhases(128)
+	if got := c2d.SubpixelPhases(); got != 64 {
+		t.Fatalf("SetSubpixelPhases(128) -> %d, want 64", got)
+	}
+
+	cases := []struct {
+		phases int
+		pos    int32
+		whole  int
+		sub    int32
+	}{
+		// 1 phase: integer snap
+		{1, 32, 1, 0},
+		{1, -32, -1, 0},
+		// 2 phases: half-pixel steps (0, 32)
+		{2, 15, 0, 0},
+		{2, 16, 0, 32},
+		{2, 47, 0, 32},
+		{2, 48, 1, 0},
+		{2, -16, 0, 0},
+		{2, -17, -1, 32},
+		// 8 phases: 1/8-pixel steps (0, 8, 16, ..., 56)
+		{8, 4, 0, 8},
+		{8, 3, 0, 0},
+		{8, 60, 1, 0},
+		{8, -5, -1, 56},
+		{8, -64, -1, 0},
+		// 64 phases: exact 26.6 subpixel units
+		{64, 19, 0, 19},
+		{64, -1, -1, 63},
+		// Non-power-of-two (3 phases -> 0, 21, 43)
+		{3, 0, 0, 0},
+		{3, 21, 0, 21},
+		{3, 43, 0, 43},
+		{3, 60, 1, 0},
+	}
+
+	for _, tc := range cases {
+		c2d.SetSubpixelPhases(tc.phases)
+		w, s := c2d.QuantizeSubpixelOffset(tc.pos)
+		if w != tc.whole || s != tc.sub {
+			t.Errorf("phases=%d pos=%d: got (%d, %d), want (%d, %d)", tc.phases, tc.pos, w, s, tc.whole, tc.sub)
+		}
+		if s < 0 || s >= 64 {
+			t.Errorf("phases=%d pos=%d: subpixel %d out of [0,63]", tc.phases, tc.pos, s)
+		}
+	}
+}
+
 func TestCanvas2DRendererSubpixelPhaseShiftsCoverageWithoutMutatingOutline(t *testing.T) {
 	// 2x4px solid vertical bar at X in [0, 128], Y in [0, 256]
 	outline := &core.Outline{

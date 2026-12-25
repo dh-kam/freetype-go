@@ -59,11 +59,44 @@ const (
 	maxPCFBitmapPixels    = maxBitmapFontGlyphBytes
 )
 
+// PCFEncoding maps character codes to glyph indices from PCF_BDF_ENCODINGS.
+type PCFEncoding struct {
+	MinCharOrByte2 uint16
+	MaxCharOrByte2 uint16
+	MinByte1       uint16
+	MaxByte1       uint16
+	DefaultChar    uint16
+	GlyphIndices   []uint16
+}
+
+// Lookup returns the glyph index for character code r, or (-1, false) if unmapped.
+func (e *PCFEncoding) Lookup(r rune) (int, bool) {
+	if e == nil || r < 0 || r > 0xFFFF {
+		return -1, false
+	}
+	b1 := uint16(r >> 8)
+	b2 := uint16(r & 0xFF)
+	if b1 < e.MinByte1 || b1 > e.MaxByte1 || b2 < e.MinCharOrByte2 || b2 > e.MaxCharOrByte2 {
+		return -1, false
+	}
+	cols := int(e.MaxCharOrByte2) - int(e.MinCharOrByte2) + 1
+	idx := int(b1-e.MinByte1)*cols + int(b2-e.MinCharOrByte2)
+	if idx < 0 || idx >= len(e.GlyphIndices) {
+		return -1, false
+	}
+	gid := e.GlyphIndices[idx]
+	if gid == 0xFFFF {
+		return -1, false
+	}
+	return int(gid), true
+}
+
 type PCF struct {
-	Tables   map[uint32]PCFTable
-	Metrics  []PCFMetrics
-	reader   io.ReadSeeker
-	fileSize int64
+	Tables    map[uint32]PCFTable
+	Metrics   []PCFMetrics
+	Encodings *PCFEncoding
+	reader    io.ReadSeeker
+	fileSize  int64
 }
 
 func (p *PCF) streamSize() (int64, error) {
@@ -145,8 +178,77 @@ func ParsePCF(r io.ReadSeeker) (*PCF, error) {
 	if err := pcf.parseMetrics(); err != nil {
 		return nil, err
 	}
+	if _, hasEnc := pcf.Tables[PCF_BDF_ENCODINGS]; hasEnc {
+		// Best-effort optional encoding table parsing; malformed encoding tables
+		// do not break low-level ParsePCF metric/bitmap callers.
+		_ = pcf.parseEncodings()
+	}
 
 	return pcf, nil
+}
+
+func (p *PCF) parseEncodings() error {
+	table, ok := p.Tables[PCF_BDF_ENCODINGS]
+	if !ok {
+		return nil
+	}
+	fileSize, err := p.streamSize()
+	if err != nil {
+		return err
+	}
+	if uint64(table.Offset) > uint64(fileSize) {
+		return fmt.Errorf("PCF encodings offset %d exceeds file size %d", table.Offset, fileSize)
+	}
+	avail := uint64(fileSize) - uint64(table.Offset)
+	if avail < 14 {
+		return fmt.Errorf("PCF encodings table too short: %d", avail)
+	}
+	if _, err := p.reader.Seek(int64(table.Offset), io.SeekStart); err != nil {
+		return err
+	}
+
+	var format uint32
+	if err := binary.Read(p.reader, binary.LittleEndian, &format); err != nil {
+		return err
+	}
+	var order binary.ByteOrder = binary.LittleEndian
+	if (format & PCF_BYTE_MASK) != 0 {
+		order = binary.BigEndian
+	}
+
+	var hdr struct {
+		MinCharOrByte2 uint16
+		MaxCharOrByte2 uint16
+		MinByte1       uint16
+		MaxByte1       uint16
+		DefaultChar    uint16
+	}
+	if err := binary.Read(p.reader, order, &hdr); err != nil {
+		return err
+	}
+	if hdr.MaxCharOrByte2 < hdr.MinCharOrByte2 || hdr.MaxByte1 < hdr.MinByte1 {
+		return fmt.Errorf("invalid PCF encoding ranges")
+	}
+	cols := uint64(hdr.MaxCharOrByte2) - uint64(hdr.MinCharOrByte2) + 1
+	rows := uint64(hdr.MaxByte1) - uint64(hdr.MinByte1) + 1
+	count := cols * rows
+	if count > maxPCFGlyphs || count*2 > avail-14 {
+		return fmt.Errorf("PCF encodings count %d exceeds bounds", count)
+	}
+
+	indices := make([]uint16, int(count))
+	if err := binary.Read(p.reader, order, indices); err != nil {
+		return err
+	}
+	p.Encodings = &PCFEncoding{
+		MinCharOrByte2: hdr.MinCharOrByte2,
+		MaxCharOrByte2: hdr.MaxCharOrByte2,
+		MinByte1:       hdr.MinByte1,
+		MaxByte1:       hdr.MaxByte1,
+		DefaultChar:    hdr.DefaultChar,
+		GlyphIndices:   indices,
+	}
+	return nil
 }
 
 func (p *PCF) parseMetrics() error {

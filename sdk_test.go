@@ -31,8 +31,8 @@ func TestSDKBuiltInConstructorsAndProfiles(t *testing.T) {
 	if ftEngine.System() == nil || api.GetGlyphRenderer(ftEngine.System()) != ftEngine.Renderer() {
 		t.Fatal("FreeType system does not expose engine renderer")
 	}
-	if ftEngine.Library() == nil || len(ftEngine.Library().Drivers()) != 2 {
-		t.Fatalf("FreeType library drivers = %d, want 2 (SFNT + Type1)", len(ftEngine.Library().Drivers()))
+	if ftEngine.Library() == nil || len(ftEngine.Library().Drivers()) != 3 {
+		t.Fatalf("FreeType library drivers = %d, want 3 (SFNT + Type1 + Bitmap)", len(ftEngine.Library().Drivers()))
 	}
 
 	c2dEngine, err := freetype.NewCanvas2D()
@@ -49,12 +49,18 @@ func TestSDKBuiltInConstructorsAndProfiles(t *testing.T) {
 		t.Fatal("Canvas2D default subpixel positioning = true, want false")
 	}
 
-	c2dSub, err := freetype.New(api.Canvas2DConfig().With(api.WithSubpixelPositioning(true, 4)))
+	c2dSub, err := freetype.New(api.Canvas2DConfig().With(api.WithSubpixelPositioning(true, 8)))
 	if err != nil {
 		t.Fatalf("New(Canvas2D + subpixel) failed: %v", err)
 	}
 	if !c2dSub.Renderer().SupportsSubpixelPositioning() {
 		t.Fatal("Canvas2D subpixel positioning = false, want true")
+	}
+	if c2dRend, ok := c2dSub.Renderer().(*raster.Canvas2DRenderer); !ok || c2dRend.SubpixelPhases() != 8 {
+		t.Fatalf("Canvas2D SubpixelPhases() = %v, want 8", c2dSub.Renderer())
+	}
+	if whole, sub := c2dSub.Renderer().QuantizeSubpixelOffset(8); whole != 0 || sub != 8 {
+		t.Fatalf("QuantizeSubpixelOffset(8) with 8 phases = (%d, %d), want (0, 8)", whole, sub)
 	}
 
 	zeroEngine, err := freetype.New(api.Config{})
@@ -782,5 +788,48 @@ func TestSDKCanvas2DMacOSPresetWiresStemDarkeningAndUnhintedMode(t *testing.T) {
 	lut := c2d.GammaLUT()
 	if lut == nil || lut[128] <= 128 {
 		t.Fatalf("expected darkening gamma LUT for macOS preset, got lut[128]=%v", lut)
+	}
+}
+
+func TestSDKEnableBitmapDriverWiring(t *testing.T) {
+	bdfBytes := []byte("STARTFONT 2.1\nFONT -test-sdk\nSIZE 8 75 75\nCHARS 1\nSTARTCHAR A\nENCODING 65\nDWIDTH 8 0\nBBX 8 8 0 0\nBITMAP\nFF\n81\n81\n81\n81\n81\n81\nFF\nENDCHAR\nENDFONT\n")
+
+	// Default config enables the bitmap driver.
+	eng, err := freetype.NewFreeType()
+	if err != nil {
+		t.Fatalf("NewFreeType() failed: %v", err)
+	}
+	face, err := eng.LoadFaceFromBytes(bdfBytes)
+	if err != nil {
+		t.Fatalf("LoadFaceFromBytes(BDF) failed: %v", err)
+	}
+	gid, err := face.GetGlyphIndex('A')
+	if err != nil || gid == 0 {
+		t.Fatalf("GetGlyphIndex('A') = (%d, %v), want non-zero", gid, err)
+	}
+	slot, err := face.LoadGlyph(gid, api.LoadDefault|api.LoadRender)
+	if err != nil {
+		t.Fatalf("LoadGlyph('A') failed: %v", err)
+	}
+	if bm := slot.GetBitmap(); bm == nil || bm.GetWidth() != 8 || bm.GetRows() != 8 {
+		t.Fatalf("BDF bitmap = %v, want 8x8", bm)
+	}
+
+	// Disabling EnableBitmap must remove the bitmap driver and reject BDF streams.
+	noBitmapCfg := api.FreeTypeConfig().With(api.WithDrivers(api.DriversConfig{
+		EnableSFNT:     true,
+		EnableType1:    true,
+		EnableBitmap:   false,
+		AutoDecodeWOFF: true,
+	}))
+	noBitmapEng, err := freetype.New(noBitmapCfg)
+	if err != nil {
+		t.Fatalf("New(noBitmap) failed: %v", err)
+	}
+	if got := len(noBitmapEng.Library().Drivers()); got != 2 {
+		t.Fatalf("drivers count with EnableBitmap=false = %d, want 2", got)
+	}
+	if _, err := noBitmapEng.LoadFaceFromBytes(bdfBytes); !errors.Is(err, core.ErrUnknownFontFormat) {
+		t.Fatalf("LoadFaceFromBytes(BDF) with EnableBitmap=false err = %v, want core.ErrUnknownFontFormat", err)
 	}
 }

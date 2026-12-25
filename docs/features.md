@@ -31,8 +31,11 @@ areas.
   transformed `glyf`/`loca`, transformed `hmtx`, collection directory
   reconstruction, real TTF/OTF/TTC roundtrip tests, and malformed-stream
   rejection guards.
-- **Bitmap Fonts**: BDF, PCF, FNT, and PPEM-aware `sbix`, `CBLC`/`CBDT`, and
-  `EBLC`/`EBDT` embedded bitmap strike selection and payload extraction.
+- **Bitmap Fonts**: Standalone BDF, PCF (with `PCF_BDF_ENCODINGS`), and Windows
+  FNT parsers exposed through `bitmap.NewLoader` (`api.Driver`/`api.Face`,
+  enabled via `api.DriversConfig.EnableBitmap`), plus PPEM-aware `sbix`,
+  `CBLC`/`CBDT`, and `EBLC`/`EBDT` embedded bitmap strike selection and payload
+  extraction.
 - **Color Fonts**: Full pure-Go COLR v0 & v1 pixel renderer
   (`color/renderer.go`, `sfnt/color_render.go`) supporting Paint formats 1–32
   (solid, linear/radial/sweep gradients, transforms, `ClipBox`, all 28
@@ -52,16 +55,24 @@ areas.
 - **LCD / LCD-V Subpixel Rendering**: Horizontal (`MODE_LCD`) and vertical
   (`MODE_LCD_V`) subpixel rendering with exact FreeType FIR filter quantization
   (0 diffs on `render-lcd` and `render-lcd-v` slices).
+- **Canvas2D / Skia Analytic Renderer**: Skia-compatible `SkiaSuperScanRasterizer`
+  (`raster/skia_edges.go`, `raster/skia_aaa.go`), `SkMaskGamma` LUT
+  (`raster/skia_gamma.go`), configurable horizontal subpixel phases
+  (`api.HintingConfig.SubpixelPhases`), and optional subpixel stem darkening
+  (`api.Canvas2DMacOSConfig()`).
 - **Outline Stroker**: Vector path stroking support.
 
 ### 3. Typography & Layout
 - **TrueType VM & Autohinter**: TrueType bytecode VM (`default`, `target-lcd`,
-  `target-mono`) plus light autohinter (`autofit`, still converging on
-  `target-light` parity).
-- **Variation Engine**: OpenType variable font tables including `fvar`, `gvar`,
-  `cvar`, and CFF2 Private DICT `blend`/`vsindex`.
-- **OpenType Layout**: GSUB/GPOS parsing and selected application helpers for
-  ligatures, contextual substitution, kerning, and mark positioning.
+  `target-mono`) plus vertical-only `LightHinter` (`autofit/light_hinter.go`,
+  `light_latin.go`, `light_cjk.go`) and Adobe CFF `cf2` hinter
+  (`autofit/cff_hinter.go`).
+- **Variation Engine**: OpenType variable font tables including `fvar`, `avar`,
+  `gvar`, `cvar`, `HVAR`, `VVAR`, `MVAR`, and CFF2 Private DICT `blend`/`vsindex`.
+- **OpenType Layout & BiDi/RTL**: GSUB/GPOS/GDEF parsing and shaping helpers,
+  full UAX #9 BiDi itemization and mirroring (`layout/bidi.go`), Arabic joining
+  (`layout/arabic.go`), Hebrew mark reordering, and multi-face fallback chains
+  (`sfnt/shape_rtl.go`).
 
 ### 4. System Utilities & Tooling
 - **Bounded LRU Glyph Cache**: Thread-safe per-face/shareable LRU glyph cache

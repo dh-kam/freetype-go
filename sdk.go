@@ -7,6 +7,7 @@ import (
 
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/autofit"
+	"github.com/dh-kam/freetype-go/bitmap"
 	"github.com/dh-kam/freetype-go/core"
 	"github.com/dh-kam/freetype-go/helper"
 	"github.com/dh-kam/freetype-go/raster"
@@ -80,6 +81,7 @@ func newDefaultEngine(cfg api.Config) (Engine, error) {
 		}
 		c2d := raster.NewCanvas2DRendererWithServices(nil, hinter)
 		c2d.SetSubpixelPositioning(norm.Hinting.SubpixelPositioning)
+		c2d.SetSubpixelPhases(norm.Hinting.SubpixelPhases)
 		c2d.SetHintingEnabled(norm.Hinting.Mode != api.HintingNone)
 		c2d.SetStemDarkening(norm.Raster.StemDarkenX, norm.Raster.StemDarkenY)
 		if norm.Raster.Gamma.Enabled {
@@ -118,6 +120,9 @@ func newDefaultEngine(cfg api.Config) (Engine, error) {
 	}
 	if norm.Drivers.EnableType1 {
 		lib.AddDriver(type1.NewLoader(sys))
+	}
+	if norm.Drivers.EnableBitmap {
+		lib.AddDriver(bitmap.NewLoader(sys))
 	}
 
 	return &defaultEngine{

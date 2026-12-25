@@ -67,6 +67,17 @@ Lookups are never keyed by `glyphIndex` alone. Each key combines:
 - Distinct `loadFlags` produce distinct keys rather than mutating cached slots.
 - Entries store immutable snapshots and return deep copies on every cache hit.
 
+## Relationship with `package cache`
+
+FreeType-Go intentionally separates two cache layers:
+
+- **`sfnt.GlyphCache` (`sfnt/glyph_cache.go`)**: Built-in, generation-keyed,
+  byte-and-entry-bounded LRU glyph slot cache enabled by default on every
+  `sfnt.Face` (controlled by `api.CacheConfig`).
+- **`package cache` (`cache/cache.go`)**: Optional standalone `FTC_Manager`-style
+  face/size/glyph LRU manager for callers that want external lifecycle caching
+  across multiple faces or font drivers (`sfnt`, `type1`, `bitmap`).
+
 ## Integration Status
 
 1. [x] Add a stable per-face `faceID` and generation counter (`sizeGen`,

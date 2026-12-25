@@ -1,3 +1,11 @@
+// Package cache provides an optional, standalone FreeType-style cache manager
+// (modeled after FTC_Manager) for callers that want to cache faces, sizes, and
+// glyphs externally across multiple api.Face instances.
+//
+// Note: sfnt.Face also includes an integrated, generation-keyed per-face LRU
+// glyph cache (sfnt.GlyphCache in sfnt/glyph_cache.go) enabled by default via
+// api.CacheConfig. Use package cache when you need cross-face or multi-driver
+// face/size lifecycle caching outside SFNT's built-in glyph slot cache.
 package cache
 
 import (

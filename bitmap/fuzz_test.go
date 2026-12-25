@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"testing"
+
+	"github.com/dh-kam/freetype-go/api"
+	"github.com/dh-kam/freetype-go/core"
 )
 
 func fuzzMinimalBDF() []byte {
@@ -69,6 +72,16 @@ func FuzzParseBitmapFonts(f *testing.F) {
 			_, _ = fnt.GetBitmap(0)
 			if len(fnt.Chars) > 1 {
 				_, _ = fnt.GetBitmap(len(fnt.Chars) - 1)
+			}
+		}
+
+		drv := NewLoader(nil)
+		stream := core.NewMemoryStream(data)
+		if drv.Handles(stream) {
+			if face, err := drv.LoadFace(stream); err == nil && face != nil {
+				if face.GetNumGlyphs() > 0 {
+					_, _ = face.LoadGlyph(0, api.LoadDefault)
+				}
 			}
 		}
 	})

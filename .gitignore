@@ -1,0 +1,18 @@
+# Build & release artifacts
+/dist/
+/_ci_dist/
+
+# Test, coverage & conformance outputs
+/coverage.out
+/conformance-out/
+/conformance-smoke/
+/conformance-go.json
+/conformance-freetype.json
+
+# Node dependencies (if installed locally)
+/node_modules/
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo
