@@ -86,6 +86,21 @@ func normalizeRenderText(rawText string, maxRunes int) (string, int, bool) {
 	return b.String(), runeCount, true
 }
 
+func jsStringLength(v js.Value) int {
+	if v.Type() != js.TypeString {
+		return -1
+	}
+	objCtor := js.Global().Get("Object")
+	if !objCtor.Truthy() {
+		return len(v.String())
+	}
+	boxed := objCtor.Invoke(v)
+	if boxed.Type() != js.TypeObject {
+		return -1
+	}
+	return boxed.Length()
+}
+
 func isUint8Array(v js.Value) bool {
 	if v.Type() != js.TypeObject {
 		return false
@@ -272,7 +287,7 @@ func setFallbackFonts(this js.Value, args []js.Value) (ret interface{}) {
 		if v.Type() != js.TypeString {
 			continue
 		}
-		vLen := v.Length()
+		vLen := jsStringLength(v)
 		if vLen <= 0 || vLen > maxFontIDLen {
 			continue
 		}
@@ -616,7 +631,7 @@ func loadFont(this js.Value, args []js.Value) (ret interface{}) {
 	if args[0].Type() != js.TypeString {
 		return "Error: fontId must be a string"
 	}
-	fontIDLen := args[0].Length()
+	fontIDLen := jsStringLength(args[0])
 	if fontIDLen <= 0 {
 		return "Error: fontId cannot be empty"
 	}
@@ -772,11 +787,16 @@ func loadFont(this js.Value, args []js.Value) (ret interface{}) {
 	}
 }
 
-func unloadFont(this js.Value, args []js.Value) interface{} {
+func unloadFont(this js.Value, args []js.Value) (ret interface{}) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = false
+		}
+	}()
 	if len(args) < 1 || args[0].Type() != js.TypeString {
 		return false
 	}
-	idLen := args[0].Length()
+	idLen := jsStringLength(args[0])
 	if idLen <= 0 || idLen > maxFontIDLen {
 		return false
 	}
@@ -904,7 +924,7 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		return "Error: size must be a number"
 	}
 
-	fontIDLen := args[0].Length()
+	fontIDLen := jsStringLength(args[0])
 	if fontIDLen <= 0 || fontIDLen > maxFontIDLen {
 		return fmt.Sprintf("Error: fontId length %d must be in [1, %d]", fontIDLen, maxFontIDLen)
 	}
@@ -914,7 +934,7 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		return fmt.Sprintf("Error: font %q is not loaded", fontID)
 	}
 
-	rawTextLen := args[1].Length()
+	rawTextLen := jsStringLength(args[1])
 	if rawTextLen < 0 || rawTextLen > maxRawTextUTF16Units {
 		return fmt.Sprintf("Error: text exceeds maximum length of %d characters", maxTextRunes)
 	}
@@ -945,7 +965,7 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 
 	profile := api.RenderProfileFreeType
 	if len(args) >= 6 && args[5].Type() == js.TypeString {
-		if args[5].Length() > maxShortOptionLen {
+		if jsStringLength(args[5]) > maxShortOptionLen {
 			return fmt.Sprintf("Error: render profile exceeds maximum length of %d characters", maxShortOptionLen)
 		}
 		profile = parseRenderProfile(args[5].String())
@@ -961,7 +981,7 @@ func renderText(this js.Value, args []js.Value) (ret interface{}) {
 		case js.TypeBoolean:
 			hintingEnabled = args[7].Bool()
 		case js.TypeString:
-			if args[7].Length() > maxShortOptionLen {
+			if jsStringLength(args[7]) > maxShortOptionLen {
 				return fmt.Sprintf("Error: hinting mode exceeds maximum length of %d characters", maxShortOptionLen)
 			}
 			switch strings.ToLower(strings.TrimSpace(args[7].String())) {

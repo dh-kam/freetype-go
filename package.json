@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "node server.mjs",
     "start": "node server.mjs",
-    "build": "node --check server.mjs && node --check wasm/diff_engine.mjs && node --check wasm/app.mjs && node --test lib/static_routes.test.mjs lib/diff_engine.test.mjs",
-    "lint": "node --check server.mjs && node --check lib/static_routes.mjs && node --check lib/static_routes.test.mjs && node --check wasm/diff_engine.mjs && node --check wasm/app.mjs && node --check lib/diff_engine.test.mjs"
+    "build": "node --check server.mjs && node --check wasm/diff_engine.mjs && node --check wasm/app.mjs && node --test lib/static_routes.test.mjs lib/diff_engine.test.mjs lib/wasm_runtime.test.mjs",
+    "lint": "node --check server.mjs && node --check lib/static_routes.mjs && node --check lib/static_routes.test.mjs && node --check wasm/diff_engine.mjs && node --check wasm/app.mjs && node --check lib/diff_engine.test.mjs && node --check lib/wasm_runtime.test.mjs"
   }
 }
