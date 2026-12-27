@@ -251,8 +251,24 @@ func GetCBLCImageAtPPEM(cblc CBLCTable, cbdt CBDTTable, glyphIndex int, ppem uin
 	var subTableOffset int64
 	hasSubTable := false
 	var firstGlyph uint16
-	for i := uint32(0); i < numberOfIndexSubTables; i++ {
-		offset := int64(indexSubTableArrayOffset) + int64(i)*8
+	// OpenType CBLC/EBLC indexSubTableArray records are sorted by ascending firstGlyphIndex.
+	// Binary-search for the rightmost entry with firstGlyphIndex <= glyphIndex in O(log N).
+	lo, hi := uint32(0), numberOfIndexSubTables
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		offset := int64(indexSubTableArrayOffset) + int64(mid)*8
+		midFirstGlyph, err := readUint16(cblc.Stream, offset)
+		if err != nil {
+			return nil, err
+		}
+		if int(midFirstGlyph) <= glyphIndex {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo > 0 {
+		offset := int64(indexSubTableArrayOffset) + int64(lo-1)*8
 		currentFirstGlyph, err := readUint16(cblc.Stream, offset)
 		if err != nil {
 			return nil, err
@@ -261,7 +277,6 @@ func GetCBLCImageAtPPEM(cblc CBLCTable, cbdt CBDTTable, glyphIndex int, ppem uin
 		if err != nil {
 			return nil, err
 		}
-
 		if glyphIndex >= int(currentFirstGlyph) && glyphIndex <= int(lastGlyph) {
 			addOffset, err := readUint32(cblc.Stream, offset+4)
 			if err != nil {
@@ -270,7 +285,6 @@ func GetCBLCImageAtPPEM(cblc CBLCTable, cbdt CBDTTable, glyphIndex int, ppem uin
 			subTableOffset = int64(indexSubTableArrayOffset) + int64(addOffset)
 			firstGlyph = currentFirstGlyph
 			hasSubTable = true
-			break
 		}
 	}
 

@@ -3,8 +3,11 @@ package ftvar
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"math"
+	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/dh-kam/freetype-go/api"
 )
@@ -551,4 +554,480 @@ func (s *oversizedFakeStream) ReadAt(p []byte, off int64) (int, error) {
 
 func (s *oversizedFakeStream) Size() int64 {
 	return s.size
+}
+
+func buildCustomIVSStream(axisCount, regionCount, regionIndexCount, itemCount int, regionFn func(r, a int) (int16, int16, int16)) []byte {
+	buf := &bytes.Buffer{}
+	rlOff := uint32(12)
+	rlSize := 4 + regionCount*axisCount*6
+	dataOff := rlOff + uint32(rlSize)
+	writeUint16(buf, 1)       // format
+	writeUint32(buf, rlOff)   // regionListOffset
+	writeUint16(buf, 1)       // itemVariationDataCount
+	writeUint32(buf, dataOff) // itemVariationDataOffsets[0]
+
+	writeUint16(buf, uint16(axisCount))
+	writeUint16(buf, uint16(regionCount))
+	for r := 0; r < regionCount; r++ {
+		for a := 0; a < axisCount; a++ {
+			s, p, e := regionFn(r, a)
+			writeInt16(buf, s)
+			writeInt16(buf, p)
+			writeInt16(buf, e)
+		}
+	}
+
+	writeUint16(buf, uint16(itemCount))
+	writeUint16(buf, 0) // wordDeltaCount = 0 (all int8 deltas)
+	writeUint16(buf, uint16(regionIndexCount))
+	for i := 0; i < regionIndexCount; i++ {
+		writeUint16(buf, uint16(i%regionCount))
+	}
+	for it := 0; it < itemCount; it++ {
+		for k := 0; k < regionIndexCount; k++ {
+			buf.WriteByte(1)
+		}
+	}
+	return buf.Bytes()
+}
+
+func TestVar_C2_AxisCapRegionIndexCapAndScalarCaching(t *testing.T) {
+	t.Run("axis_count_cap_enforced_across_parsers", func(t *testing.T) {
+		over := uint16(maxVariationAxes + 1)
+
+		// fvar
+		fvarHdr := make([]byte, 16)
+		binary.BigEndian.PutUint16(fvarHdr[0:2], 1)
+		binary.BigEndian.PutUint16(fvarHdr[4:6], 16)
+		binary.BigEndian.PutUint16(fvarHdr[8:10], over)
+		binary.BigEndian.PutUint16(fvarHdr[10:12], 20)
+		if _, err := ParseFvar(&oversizedFakeStream{size: 1 << 20, prefix: fvarHdr}); err == nil {
+			t.Fatalf("expected ParseFvar to reject axisCount=%d", over)
+		}
+
+		// avar
+		avarHdr := make([]byte, 8)
+		binary.BigEndian.PutUint16(avarHdr[0:2], 1)
+		binary.BigEndian.PutUint16(avarHdr[6:8], over)
+		if _, err := ParseAvar(&oversizedFakeStream{size: 1 << 20, prefix: avarHdr}); err == nil {
+			t.Fatalf("expected ParseAvar to reject axisCount=%d", over)
+		}
+
+		// gvar
+		gvarHdr := make([]byte, 24)
+		binary.BigEndian.PutUint16(gvarHdr[0:2], 1)
+		binary.BigEndian.PutUint16(gvarHdr[4:6], over)
+		binary.BigEndian.PutUint32(gvarHdr[16:20], 24)
+		if _, err := ParseGvar(&oversizedFakeStream{size: 1 << 20, prefix: gvarHdr}); err == nil {
+			t.Fatalf("expected ParseGvar to reject axisCount=%d", over)
+		}
+
+		// cvar
+		cvarHdr := []byte{0, 1, 0, 0, 0, 0, 0, 8}
+		if _, err := ParseCvar(&memStream{data: cvarHdr}, int(over)); err == nil {
+			t.Fatalf("expected ParseCvar to reject axisCount=%d", over)
+		}
+
+		// ItemVariationStore over cap and at exact cap
+		overIVS := buildCustomIVSStream(int(over), 1, 1, 1, func(_, _ int) (int16, int16, int16) {
+			return 0, 0, 0
+		})
+		if _, err := ParseItemVariationStore(&memStream{data: overIVS}, 0); err == nil {
+			t.Fatalf("expected ParseItemVariationStore to reject axisCount=%d", over)
+		}
+
+		atMaxIVS := buildCustomIVSStream(maxVariationAxes, 1, 1, 1, func(_, a int) (int16, int16, int16) {
+			if a == maxVariationAxes-1 {
+				return 0, 16384, 16384
+			}
+			return 0, 0, 0
+		})
+		ivs, err := ParseItemVariationStore(&memStream{data: atMaxIVS}, 0)
+		if err != nil {
+			t.Fatalf("ParseItemVariationStore at maxVariationAxes=%d failed: %v", maxVariationAxes, err)
+		}
+		coords := make([]float32, maxVariationAxes)
+		if got := ivs.GetDelta(0, 0, coords); got != 0 {
+			t.Fatalf("GetDelta at origin = %v, want 0", got)
+		}
+		coords[maxVariationAxes-1] = 0.5
+		if got := ivs.GetDelta(0, 0, coords); got != 0.5 {
+			t.Fatalf("GetDelta at active axis = %v, want 0.5", got)
+		}
+		coords[maxVariationAxes-1] = float32(math.NaN())
+		if got := ivs.GetDelta(0, 0, coords); got != 0 || math.IsNaN(float64(got)) {
+			t.Fatalf("GetDelta with NaN coord = %v, want 0", got)
+		}
+	})
+
+	t.Run("ivs_region_index_count_cap", func(t *testing.T) {
+		over := buildCustomIVSStream(1, 1, maxIVSRegionIndices+1, 1, func(_, _ int) (int16, int16, int16) {
+			return 0, 16384, 16384
+		})
+		if _, err := ParseItemVariationStore(&memStream{data: over}, 0); err == nil {
+			t.Fatalf("expected ParseItemVariationStore to reject regionIndexCount=%d", maxIVSRegionIndices+1)
+		}
+	})
+
+	t.Run("ivs_all_inactive_region_non_zero_at_origin", func(t *testing.T) {
+		data := buildCustomIVSStream(4, 1, 1, 1, func(_, _ int) (int16, int16, int16) {
+			return 0, 0, 0
+		})
+		ivs, err := ParseItemVariationStore(&memStream{data: data}, 0)
+		if err != nil {
+			t.Fatalf("ParseItemVariationStore failed: %v", err)
+		}
+		if got := ivs.GetDelta(0, 0, nil); got != 1 {
+			t.Fatalf("all-inactive region GetDelta(nil) = %v, want 1", got)
+		}
+		if got := ivs.GetDelta(0, 0, []float32{0, 0, 0, 0}); got != 1 {
+			t.Fatalf("all-inactive region GetDelta(zeros) = %v, want 1", got)
+		}
+	})
+
+	t.Run("synthetic_65535x65535_cached_and_concurrent_safe", func(t *testing.T) {
+		const n = 65535
+		region := make([]VariationRegion, n)
+		region[0] = VariationRegion{StartCoord: 0, PeakCoord: 1, EndCoord: 1}
+		indices := make([]uint16, n) // all index 0
+		row := make([]int32, n)
+		for i := range row {
+			row[i] = 1
+		}
+		ivs := &ItemVariationStore{
+			RegionList: VariationRegionList{
+				AxisCount: n,
+				Regions:   [][]VariationRegion{region},
+			},
+			Data: []VariationData{{
+				ItemCount:     1,
+				RegionIndices: indices,
+				Deltas:        [][]int32{row},
+			}},
+		}
+
+		if got := ivs.GetDelta(0, 0, []float32{0.5}); got != float32(n)*0.5 {
+			t.Fatalf("synthetic 65535x65535 GetDelta(0.5) = %v, want %v", got, float32(n)*0.5)
+		}
+
+		// Concurrent access with identical and varying coordinates must be race-free.
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				coord := float32(id+1) / 8.0
+				want := float32(n) * coord
+				for i := 0; i < 10; i++ {
+					if got := ivs.GetDelta(0, 0, []float32{coord}); math.Abs(float64(got-want)) > 1e-2 {
+						t.Errorf("concurrent GetDelta(%v) = %v, want %v", coord, got, want)
+						return
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+	})
+}
+
+type failOnReadStream struct {
+	size  int64
+	reads int
+}
+
+func (s *failOnReadStream) ReadAt(p []byte, off int64) (int, error) {
+	s.reads++
+	return 0, io.ErrUnexpectedEOF
+}
+
+func (s *failOnReadStream) Size() int64 {
+	return s.size
+}
+
+func TestVar_C3_GvarZeroScalarBudgetAndAllZeroFastPath(t *testing.T) {
+	t.Run("all_zero_coords_fast_path_skips_stream_reads", func(t *testing.T) {
+		stream := &failOnReadStream{size: 4096}
+		ve := &VariationEngine{
+			Coords: []float32{0, 0},
+			Gvar: &GvarTable{
+				Stream:           stream,
+				GlyphDataOffsets: []uint32{0, 100},
+				AxisCount:        2,
+			},
+		}
+		deltas, err := ve.GetGlyphDeltas(0, []api.Vector{{X: 10, Y: 20}}, []int{0})
+		if err != nil {
+			t.Fatalf("GetGlyphDeltas at origin failed: %v", err)
+		}
+		if stream.reads != 0 {
+			t.Fatalf("expected 0 stream reads at all-zero coords, got %d", stream.reads)
+		}
+		if deltas[0].X != 0 || deltas[0].Y != 0 {
+			t.Fatalf("expected zero deltas at origin, got %+v", deltas[0])
+		}
+	})
+
+	t.Run("zero_scalar_tuples_consume_budget", func(t *testing.T) {
+		// 100 tuples x 64 axes with intermediate regions, all with scalar == 0 at coords[0] = -0.5
+		// (since peak = +1.0, start = 0, end = +1.0). Cost = 100 * (64 * 3) = 19,200 ops.
+		const (
+			axisCount = 64
+			numTuples = 100
+		)
+		tupleHeaderBytes := 4 + axisCount*6 // 4 header + peak + start + end
+		headerSize := 4 + numTuples*tupleHeaderBytes
+		buf := &bytes.Buffer{}
+		writeUint16(buf, numTuples)
+		writeUint16(buf, uint16(headerSize))
+		for i := 0; i < numTuples; i++ {
+			writeUint16(buf, 0) // variationDataSize = 0
+			writeUint16(buf, tupleEmbeddedPeak|tupleIntermediateRegion)
+			// peak: axis 0 = +1.0, rest 0
+			writeF2Dot14(buf, 1.0)
+			for a := 1; a < axisCount; a++ {
+				writeF2Dot14(buf, 0)
+			}
+			// start: all 0
+			for a := 0; a < axisCount; a++ {
+				writeF2Dot14(buf, 0)
+			}
+			// end: axis 0 = +1.0, rest 0
+			writeF2Dot14(buf, 1.0)
+			for a := 1; a < axisCount; a++ {
+				writeF2Dot14(buf, 0)
+			}
+		}
+		raw := buf.Bytes()
+		coords := make([]float32, axisCount)
+		coords[0] = -0.5
+		ve := &VariationEngine{
+			Coords: coords,
+			Gvar: &GvarTable{
+				Stream:           &memStream{data: raw},
+				GlyphDataOffsets: []uint32{0, uint32(len(raw))},
+				AxisCount:        axisCount,
+			},
+		}
+
+		// Tight budget < 19,200 must fail even though every tuple has scalar == 0.
+		smallBudget := int64(5000)
+		if _, err := ve.GetGlyphDeltasWithBudget(0, []api.Vector{{X: 0, Y: 0}}, []int{0}, &smallBudget); err == nil {
+			t.Fatal("expected zero-scalar gvar tuples to exceed small budget")
+		}
+		if smallBudget != 0 {
+			t.Fatalf("expected exhausted budget clamped to 0, got %d", smallBudget)
+		}
+
+		// Sufficient budget succeeds and deducts exact 19,200 ops.
+		okBudget := int64(30000)
+		if _, err := ve.GetGlyphDeltasWithBudget(0, []api.Vector{{X: 0, Y: 0}}, []int{0}, &okBudget); err != nil {
+			t.Fatalf("GetGlyphDeltasWithBudget with sufficient budget failed: %v", err)
+		}
+		if want := int64(30000 - numTuples*axisCount*3); okBudget != want {
+			t.Fatalf("remaining budget = %d, want %d", okBudget, want)
+		}
+	})
+}
+
+func TestVar_H3_IVSOverlapRejectionAndFlattenedDeltas(t *testing.T) {
+	t.Run("distinct_overlapping_subtables_rejected_even_when_small", func(t *testing.T) {
+		// 2 distinct ItemVariationData offsets (d0 and d1 = d0+6) where d0 occupies 12 bytes
+		// (6 header + 2 regionIndex + 4 delta bytes) -> d1 overlaps d0's body!
+		rlOff := 16 // 8 header + 2*4 offsets
+		d0 := rlOff + 4 + 6
+		d1 := d0 + 6
+		buf := make([]byte, d1+12)
+		binary.BigEndian.PutUint16(buf[0:2], 1)
+		binary.BigEndian.PutUint32(buf[2:6], uint32(rlOff))
+		binary.BigEndian.PutUint16(buf[6:8], 2)
+		binary.BigEndian.PutUint32(buf[8:12], uint32(d0))
+		binary.BigEndian.PutUint32(buf[12:16], uint32(d1))
+
+		// RegionList: 1 axis, 1 region [0, 1, 1]
+		binary.BigEndian.PutUint16(buf[rlOff:rlOff+2], 1)
+		binary.BigEndian.PutUint16(buf[rlOff+2:rlOff+4], 1)
+		binary.BigEndian.PutUint16(buf[rlOff+6:rlOff+8], 0x4000)
+		binary.BigEndian.PutUint16(buf[rlOff+8:rlOff+10], 0x4000)
+
+		// Subtable 0 at d0: itemCount=4, wordDeltaCount=0, regionIndexCount=1 -> ends at d0+12 > d1
+		binary.BigEndian.PutUint16(buf[d0:d0+2], 4)
+		binary.BigEndian.PutUint16(buf[d0+2:d0+4], 0)
+		binary.BigEndian.PutUint16(buf[d0+4:d0+6], 1)
+		// Subtable 1 at d1: itemCount=1, wordDeltaCount=0, regionIndexCount=1
+		binary.BigEndian.PutUint16(buf[d1:d1+2], 1)
+		binary.BigEndian.PutUint16(buf[d1+2:d1+4], 0)
+		binary.BigEndian.PutUint16(buf[d1+4:d1+6], 1)
+
+		if _, err := ParseItemVariationStore(&memStream{data: buf}, 0); err == nil {
+			t.Fatal("expected ParseItemVariationStore to reject small overlapping subtables")
+		}
+	})
+
+	t.Run("flattened_deltas_contiguous_backing_and_tight_cap", func(t *testing.T) {
+		data := buildCustomIVSStream(2, 4, 4, 10, func(r, a int) (int16, int16, int16) {
+			return 0, 16384, 16384
+		})
+		ivs, err := ParseItemVariationStore(&memStream{data: data}, 0)
+		if err != nil {
+			t.Fatalf("ParseItemVariationStore failed: %v", err)
+		}
+		deltas := ivs.Data[0].Deltas
+		if len(deltas) != 10 {
+			t.Fatalf("len(Deltas) = %d, want 10", len(deltas))
+		}
+		basePtr := uintptr(unsafe.Pointer(&deltas[0][0]))
+		for j := 0; j < len(deltas); j++ {
+			if cap(deltas[j]) != 4 {
+				t.Fatalf("cap(Deltas[%d]) = %d, want 4", j, cap(deltas[j]))
+			}
+			gotPtr := uintptr(unsafe.Pointer(&deltas[j][0]))
+			wantPtr := basePtr + uintptr(j*4)*unsafe.Sizeof(int32(0))
+			if gotPtr != wantPtr {
+				t.Fatalf("Deltas[%d] not contiguous in flattened backing slice", j)
+			}
+		}
+	})
+}
+
+func TestVar_2A1_GvarContourBudgetAndMonotonicInterpolation(t *testing.T) {
+	t.Run("non_monotonic_contours_never_backtrack_or_reinterpolate", func(t *testing.T) {
+		pts := []api.Vector{
+			{X: 0, Y: 0},
+			{X: 50, Y: 0},
+			{X: 100, Y: 0},
+			{X: 150, Y: 0},
+		}
+		dx := []float32{10, 0, 30, 0}
+		dy := []float32{0, 0, 0, 0}
+		touched := []bool{true, false, true, false}
+
+		// Pathological contours: negative entry, valid [0..2], then backtracking [0, 2, 0, 2...], then valid [3..3].
+		contours := make([]int, 0, 10004)
+		contours = append(contours, -1, 2)
+		for i := 0; i < 5000; i++ {
+			contours = append(contours, 0, 2)
+		}
+		contours = append(contours, 3)
+
+		interpolateUntouchedDeltas(pts, contours, dx, dy, touched)
+		// Point 1 (between 0 and 2) must be interpolated to 20 once and not overwritten;
+		// Point 3 is in contour [3..3] with no touched points so its delta remains 0.
+		if dx[1] != 20 {
+			t.Fatalf("dx[1] = %v, want 20", dx[1])
+		}
+		if dx[3] != 0 {
+			t.Fatalf("dx[3] = %v, want 0", dx[3])
+		}
+	})
+
+	t.Run("active_tuple_charges_contours_against_budget", func(t *testing.T) {
+		// Single active tuple with 1 point delta (X=+10, Y=0) at coords=[1.0].
+		tupleData := []byte{
+			0x00, 10, // X delta: 1-byte run (count=1), value=10
+			0x00, 0, // Y delta: 1-byte run (count=1), value=0
+		}
+		buf := &bytes.Buffer{}
+		writeUint16(buf, 1)  // 1 tuple
+		writeUint16(buf, 10) // dataOffset = 4 header + 6 tuple header (4 + 1 axis*2)
+		writeUint16(buf, uint16(len(tupleData)))
+		writeUint16(buf, tupleEmbeddedPeak)
+		writeF2Dot14(buf, 1.0)
+		buf.Write(tupleData)
+		raw := buf.Bytes()
+
+		ve := &VariationEngine{
+			Coords: []float32{1.0},
+			Gvar: &GvarTable{
+				Stream:           &memStream{data: raw},
+				GlyphDataOffsets: []uint32{0, uint32(len(raw))},
+				AxisCount:        1,
+			},
+		}
+
+		// 5000 contours with only 1 point: must consume len(contours) from remainingOps.
+		contours := make([]int, 5000)
+		budget := int64(1000)
+		if _, err := ve.GetGlyphDeltasWithBudget(0, []api.Vector{{X: 0, Y: 0}}, contours, &budget); err == nil {
+			t.Fatal("expected huge contours slice to exceed remainingOps budget")
+		}
+		if budget != 0 {
+			t.Fatalf("expected budget clamped to 0 on exhaustion, got %d", budget)
+		}
+
+		// With sufficient budget, succeeds and deducts axisCost(1) + tupleWork(1) + contourCost(5000).
+		okBudget := int64(6000)
+		if _, err := ve.GetGlyphDeltasWithBudget(0, []api.Vector{{X: 0, Y: 0}}, contours, &okBudget); err != nil {
+			t.Fatalf("GetGlyphDeltasWithBudget with sufficient budget failed: %v", err)
+		}
+		if want := int64(6000 - 1 - 1 - 5000); okBudget != want {
+			t.Fatalf("remaining budget = %d, want %d", okBudget, want)
+		}
+	})
+}
+
+func TestVar_2A6_MVARFindValueRecordBinarySearch(t *testing.T) {
+	t.Run("parsed_sorted_table_uses_binary_search", func(t *testing.T) {
+		const n = 4096
+		// Header (12 bytes) + n records (8 bytes each), ivsOff = 0? No, valueRecordCount > 0 requires ivsOff != 0.
+		ivsOff := 12 + n*8
+		ivsData := buildCustomIVSStream(1, 1, 1, 1, func(r, a int) (int16, int16, int16) {
+			return 0, 16384, 16384
+		})
+		buf := make([]byte, ivsOff+len(ivsData))
+		binary.BigEndian.PutUint16(buf[0:2], 1) // major
+		binary.BigEndian.PutUint16(buf[2:4], 0) // minor
+		binary.BigEndian.PutUint16(buf[6:8], 8) // valueRecordSize
+		binary.BigEndian.PutUint16(buf[8:10], n)
+		binary.BigEndian.PutUint16(buf[10:12], uint16(ivsOff))
+		for i := 0; i < n; i++ {
+			off := 12 + i*8
+			// Even strictly ascending tags so odd tags test miss paths.
+			binary.BigEndian.PutUint32(buf[off:off+4], uint32(0x10000000+i*2))
+			binary.BigEndian.PutUint16(buf[off+4:off+6], 0)
+			binary.BigEndian.PutUint16(buf[off+6:off+8], uint16(i))
+		}
+		copy(buf[ivsOff:], ivsData)
+
+		mvar, err := ParseMVAR(&memStream{data: buf})
+		if err != nil {
+			t.Fatalf("ParseMVAR failed: %v", err)
+		}
+		if !mvar.sorted {
+			t.Fatal("expected ParseMVAR to mark MVARTable.sorted = true")
+		}
+		for _, idx := range []int{0, 1, n / 2, n - 2, n - 1} {
+			tag := uint32(0x10000000 + idx*2)
+			rec := mvar.FindValueRecord(tag)
+			if rec == nil || rec.DeltaSetInnerIndex != uint16(idx) {
+				t.Fatalf("FindValueRecord(0x%x) = %+v, want inner=%d", tag, rec, idx)
+			}
+		}
+		for _, miss := range []uint32{0x0FFFFFFE, 0x10000001, 0x10000000 + n - 1, 0x20000000} {
+			if rec := mvar.FindValueRecord(miss); rec != nil {
+				t.Fatalf("FindValueRecord(miss 0x%x) = %+v, want nil", miss, rec)
+			}
+		}
+		allocs := testing.AllocsPerRun(50, func() {
+			_ = mvar.FindValueRecord(uint32(0x10000000 + (n-1)*2))
+		})
+		if allocs != 0 {
+			t.Fatalf("FindValueRecord allocated %v times, want 0", allocs)
+		}
+	})
+
+	t.Run("hand_constructed_unsorted_table_falls_back_to_linear_scan", func(t *testing.T) {
+		mvar := &MVARTable{
+			ValueRecords: []MVARValueRecord{
+				{ValueTag: 0x3000, DeltaSetInnerIndex: 3},
+				{ValueTag: 0x1000, DeltaSetInnerIndex: 1},
+				{ValueTag: 0x2000, DeltaSetInnerIndex: 2},
+			},
+		}
+		if rec := mvar.FindValueRecord(0x1000); rec == nil || rec.DeltaSetInnerIndex != 1 {
+			t.Fatalf("FindValueRecord(0x1000) on unsorted MVARTable = %+v, want inner=1", rec)
+		}
+		if rec := mvar.FindValueRecord(0x9999); rec != nil {
+			t.Fatalf("FindValueRecord(0x9999) = %+v, want nil", rec)
+		}
+	})
 }

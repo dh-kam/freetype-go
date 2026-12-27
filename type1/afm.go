@@ -26,9 +26,11 @@ type AFM struct {
 	CharMetrics  []AFMCharMetric
 	KernPairs    []AFMKernPair
 
-	glyphMetricByName map[string]int
-	glyphMetricByCode map[int]int
-	kernPairIndex     map[afmKernKey]int
+	glyphMetricByName     map[string]int
+	glyphMetricByCode     map[int]int
+	kernPairIndex         map[afmKernKey]int
+	indexedCharMetricsLen int
+	indexedKernPairsLen   int
 }
 
 // AFMCharMetric contains one StartCharMetrics character metric entry.
@@ -157,8 +159,12 @@ func (afm *AFM) GlyphMetricByName(name string) (AFMCharMetric, bool) {
 	if afm == nil || name == "" {
 		return AFMCharMetric{}, false
 	}
-	if afm.glyphMetricByName != nil {
-		if index, ok := afm.glyphMetricByName[name]; ok && index >= 0 && index < len(afm.CharMetrics) {
+	if afm.glyphMetricByName != nil && len(afm.CharMetrics) == afm.indexedCharMetricsLen {
+		index, ok := afm.glyphMetricByName[name]
+		if !ok {
+			return AFMCharMetric{}, false
+		}
+		if index >= 0 && index < len(afm.CharMetrics) {
 			metric := afm.CharMetrics[index]
 			if metric.Name == name {
 				return metric, true
@@ -178,8 +184,12 @@ func (afm *AFM) GlyphMetricByCode(code int) (AFMCharMetric, bool) {
 	if afm == nil {
 		return AFMCharMetric{}, false
 	}
-	if afm.glyphMetricByCode != nil {
-		if index, ok := afm.glyphMetricByCode[code]; ok && index >= 0 && index < len(afm.CharMetrics) {
+	if afm.glyphMetricByCode != nil && len(afm.CharMetrics) == afm.indexedCharMetricsLen {
+		index, ok := afm.glyphMetricByCode[code]
+		if !ok {
+			return AFMCharMetric{}, false
+		}
+		if index >= 0 && index < len(afm.CharMetrics) {
 			metric := afm.CharMetrics[index]
 			if metric.Code == code {
 				return metric, true
@@ -200,8 +210,12 @@ func (afm *AFM) KernX(left, right string) (float64, bool) {
 		return 0, false
 	}
 	key := afmKernKey{left: left, right: right}
-	if afm.kernPairIndex != nil {
-		if index, ok := afm.kernPairIndex[key]; ok && index >= 0 && index < len(afm.KernPairs) {
+	if afm.kernPairIndex != nil && len(afm.KernPairs) == afm.indexedKernPairsLen {
+		index, ok := afm.kernPairIndex[key]
+		if !ok {
+			return 0, false
+		}
+		if index >= 0 && index < len(afm.KernPairs) {
 			pair := afm.KernPairs[index]
 			if pair.Left == left && pair.Right == right {
 				return pair.X, true
@@ -236,6 +250,11 @@ func (afm *AFM) WidthXByCode(code int) (float64, bool) {
 
 func (afm *AFM) buildIndexes() {
 	const maxInitialMapHint = 1024
+	afm.indexedCharMetricsLen = len(afm.CharMetrics)
+	afm.indexedKernPairsLen = len(afm.KernPairs)
+	afm.glyphMetricByName = nil
+	afm.glyphMetricByCode = nil
+	afm.kernPairIndex = nil
 	if n := len(afm.CharMetrics); n > 0 {
 		hint := min(n, maxInitialMapHint)
 		afm.glyphMetricByName = make(map[string]int, hint)

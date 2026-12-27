@@ -682,3 +682,246 @@ func TestLoadFace_DotfilePathSkipsCompanionDiscovery(t *testing.T) {
 		t.Fatal("expected valid face loaded from .pfb path")
 	}
 }
+
+func TestAFM_IndexMissShortCircuitsAndFallbackPreserved(t *testing.T) {
+	t.Run("parsed_afm_miss_is_o1_and_append_triggers_fallback", func(t *testing.T) {
+		const numMetrics = 10000
+		const numKerns = 50000
+		var sb strings.Builder
+		sb.Grow(numMetrics*30 + numKerns*20)
+		sb.WriteString("StartFontMetrics 4.1\n")
+		fmt.Fprintf(&sb, "StartCharMetrics %d\n", numMetrics)
+		for i := 0; i < numMetrics; i++ {
+			fmt.Fprintf(&sb, "C %d ; WX 500 ; N g%d\n", i+100, i)
+		}
+		sb.WriteString("EndCharMetrics\n")
+		fmt.Fprintf(&sb, "StartKernPairs %d\n", numKerns)
+		for i := 0; i < numKerns; i++ {
+			fmt.Fprintf(&sb, "KPX g%d g%d -10\n", i%numMetrics, (i/numMetrics)+1)
+		}
+		sb.WriteString("EndKernPairs\nEndFontMetrics\n")
+
+		afm, err := ParseAFM([]byte(sb.String()))
+		if err != nil {
+			t.Fatalf("ParseAFM failed: %v", err)
+		}
+		if afm.indexedCharMetricsLen != numMetrics || afm.indexedKernPairsLen != numKerns {
+			t.Fatalf("indexed lengths = (%d, %d), want (%d, %d)",
+				afm.indexedCharMetricsLen, afm.indexedKernPairsLen, numMetrics, numKerns)
+		}
+
+		// Verify hits work.
+		if m, ok := afm.GlyphMetricByName("g42"); !ok || m.Code != 142 {
+			t.Fatalf("GlyphMetricByName(g42) = (%+v, %v)", m, ok)
+		}
+		if m, ok := afm.GlyphMetricByCode(142); !ok || m.Name != "g42" {
+			t.Fatalf("GlyphMetricByCode(142) = (%+v, %v)", m, ok)
+		}
+		if x, ok := afm.KernX("g0", "g1"); !ok || x != -10 {
+			t.Fatalf("KernX(g0, g1) = (%v, %v), want (-10, true)", x, ok)
+		}
+
+		// Verify misses short-circuit in O(1) without scanning all 50,000 entries per call.
+		for i := 0; i < 10000; i++ {
+			if _, ok := afm.GlyphMetricByName("missing"); ok {
+				t.Fatal("unexpected hit for missing glyph name")
+			}
+			if _, ok := afm.GlyphMetricByCode(999999); ok {
+				t.Fatal("unexpected hit for missing glyph code")
+			}
+			if _, ok := afm.KernX("g0", "missing"); ok {
+				t.Fatal("unexpected hit for missing kern pair")
+			}
+		}
+
+		// Verify direct mutation of slices after ParseAFM falls back to linear scan.
+		afm.CharMetrics = append(afm.CharMetrics, AFMCharMetric{Code: 999999, Name: "appended", WidthX: 420})
+		afm.KernPairs = append(afm.KernPairs, AFMKernPair{Left: "g0", Right: "appended", X: -35})
+		if m, ok := afm.GlyphMetricByName("appended"); !ok || m.WidthX != 420 {
+			t.Fatalf("GlyphMetricByName after append = (%+v, %v), want width 420", m, ok)
+		}
+		if m, ok := afm.GlyphMetricByCode(999999); !ok || m.Name != "appended" {
+			t.Fatalf("GlyphMetricByCode after append = (%+v, %v), want appended", m, ok)
+		}
+		if x, ok := afm.KernX("g0", "appended"); !ok || x != -35 {
+			t.Fatalf("KernX after append = (%v, %v), want (-35, true)", x, ok)
+		}
+	})
+
+	t.Run("hand_constructed_afm_linear_fallback", func(t *testing.T) {
+		afm := &AFM{
+			CharMetrics: []AFMCharMetric{{Code: 65, Name: "A", WidthX: 700}},
+			KernPairs:   []AFMKernPair{{Left: "A", Right: "V", X: -80}},
+		}
+		if m, ok := afm.GlyphMetricByName("A"); !ok || m.WidthX != 700 {
+			t.Fatalf("GlyphMetricByName(A) = (%+v, %v)", m, ok)
+		}
+		if m, ok := afm.GlyphMetricByCode(65); !ok || m.Name != "A" {
+			t.Fatalf("GlyphMetricByCode(65) = (%+v, %v)", m, ok)
+		}
+		if x, ok := afm.KernX("A", "V"); !ok || x != -80 {
+			t.Fatalf("KernX(A, V) = (%v, %v)", x, ok)
+		}
+		if _, ok := afm.GlyphMetricByName("B"); ok {
+			t.Fatal("expected miss for B")
+		}
+		if _, ok := afm.GlyphMetricByCode(66); ok {
+			t.Fatal("expected miss for code 66")
+		}
+		if _, ok := afm.KernX("A", "W"); ok {
+			t.Fatal("expected miss for A/W")
+		}
+	})
+
+	t.Run("parsed_afm_with_unnamed_metrics", func(t *testing.T) {
+		afm, err := ParseAFM([]byte("StartFontMetrics 4.1\nStartCharMetrics 1\nC 65 ; WX 500\nEndCharMetrics\nEndFontMetrics\n"))
+		if err != nil {
+			t.Fatalf("ParseAFM failed: %v", err)
+		}
+		if _, ok := afm.GlyphMetricByName("A"); ok {
+			t.Fatal("expected GlyphMetricByName(A) to miss")
+		}
+		if m, ok := afm.GlyphMetricByCode(65); !ok || m.WidthX != 500 {
+			t.Fatalf("GlyphMetricByCode(65) = (%+v, %v)", m, ok)
+		}
+	})
+}
+
+func TestType1Face_ShapeCachesFailedCharStringMetricDecodes(t *testing.T) {
+	// Build a Type 1 font whose glyph "A" triggers the 65,536-step subroutine bomb
+	// while glyph "B" decodes cleanly.
+	var priv bytes.Buffer
+	priv.WriteString("/Private 8 dict dup begin\n/lenIV 4 def\n/Subrs 10 array\n")
+	for i := 0; i < 9; i++ {
+		var body []byte
+		for k := 0; k < 8; k++ {
+			body = append(body, byte(139+i+1), 10) // callsubr i+1
+		}
+		body = append(body, 11) // return
+		enc := encryptedTestCharString(body, 4)
+		fmt.Fprintf(&priv, "dup %d %d RD ", i, len(enc))
+		priv.Write(enc)
+		priv.WriteString(" NP\n")
+	}
+	leaf := encryptedTestCharString([]byte{139, 139, 21, 11}, 4)
+	fmt.Fprintf(&priv, "dup 9 %d RD ", len(leaf))
+	priv.Write(leaf)
+	priv.WriteString(" NP\n")
+
+	notdef := encryptedTestCharString(t1prog(t1nums(0, 500), t1ops(13, 14)), 4)
+	bombA := encryptedTestCharString([]byte{139, 10, 14}, 4) // 0 callsubr, endchar
+	validB := encryptedTestCharString(t1prog(t1nums(0, 600), t1ops(13, 14)), 4)
+
+	priv.WriteString("/CharStrings 3 dict dup begin\n")
+	privBytes := appendType1SEACCharString(priv.Bytes(), ".notdef", notdef)
+	privBytes = appendType1SEACCharString(privBytes, "A", bombA)
+	privBytes = appendType1SEACCharString(privBytes, "B", validB)
+	privBytes = append(privBytes, []byte("end\nend\n")...)
+
+	pfa := []byte("%!PS-AdobeFont-1.0: BombMetrics 1.0\n/FontName /BombMetrics def\n/FontMatrix [0.001 0 0 0.001 0 0] readonly def\n/Encoding StandardEncoding def\ncurrentfile eexec\n")
+	pfa = append(pfa, []byte(hex.EncodeToString(encryptedEexecForTest(privBytes)))...)
+	pfa = append(pfa, []byte("\n0000000000000000\ncleartomark\n")...)
+
+	loaded, err := NewLoader(nil).LoadFace(type1TestStream{data: pfa})
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	face := loaded.(*Face)
+
+	gidA, ok := face.GetGlyphIndexByName("A")
+	if !ok {
+		t.Fatal("missing glyph A")
+	}
+	gidB, ok := face.GetGlyphIndexByName("B")
+	if !ok {
+		t.Fatal("missing glyph B")
+	}
+
+	// Shape 5,000 repeated 'A' runes; without caching failed decodes this would run
+	// 5,000 * 65,536 = 327M steps.
+	glyphs, positions := face.Shape(strings.Repeat("A", 5000))
+	if len(glyphs) != 5000 || len(positions) != 5000 {
+		t.Fatalf("Shape len = (%d, %d), want (5000, 5000)", len(glyphs), len(positions))
+	}
+	cached, ok := face.loadedMetrics[gidA]
+	if !ok || cached.err == nil {
+		t.Fatalf("expected failed decode error to be cached for glyph A, got (%+v, %v)", cached, ok)
+	}
+
+	// Repeated GetGlyphMetrics calls hit cache with zero allocations and return the cached error.
+	_, _, err1 := face.GetGlyphMetrics(gidA)
+	_, _, err2 := face.GetGlyphMetrics(gidA)
+	if err1 == nil || err1 != err2 {
+		t.Fatalf("GetGlyphMetrics cached errors = (%v, %v), want identical non-nil error", err1, err2)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		_, _, _ = face.GetGlyphMetrics(gidA)
+	})
+	if allocs != 0 {
+		t.Fatalf("cached failing GetGlyphMetrics allocated %v times, want 0", allocs)
+	}
+
+	// Valid glyph still returns metrics normally.
+	if adv, _, err := face.GetGlyphMetrics(gidB); err != nil || adv != 600*64 {
+		t.Fatalf("GetGlyphMetrics(B) = (%d, %v), want (%d, nil)", adv, err, 600*64)
+	}
+
+	// Out-of-range glyph index must not pollute loadedMetrics cache.
+	if _, _, err := face.GetGlyphMetrics(-1); err == nil {
+		t.Fatal("expected error for glyph index -1")
+	}
+	if _, ok := face.loadedMetrics[-1]; ok {
+		t.Fatal("out-of-range glyph index should not be cached")
+	}
+
+	// Cache invalidations clear cached failure entries.
+	if err := face.SetPixelSizes(500, 500); err != nil {
+		t.Fatalf("SetPixelSizes failed: %v", err)
+	}
+	if len(face.loadedMetrics) != 0 {
+		t.Fatal("expected SetPixelSizes to clear cached error metrics")
+	}
+	_, _, _ = face.GetGlyphMetrics(gidA)
+	face.SetAFM(nil)
+	if len(face.loadedMetrics) != 0 {
+		t.Fatal("expected SetAFM to clear cached error metrics")
+	}
+	_, _, _ = face.GetGlyphMetrics(gidA)
+	face.SetPFM(nil)
+	if len(face.loadedMetrics) != 0 {
+		t.Fatal("expected SetPFM to clear cached error metrics")
+	}
+	_, _, _ = face.GetGlyphMetrics(gidA)
+	face.SetCompanionMetrics(nil)
+	if len(face.loadedMetrics) != 0 {
+		t.Fatal("expected SetCompanionMetrics to clear cached error metrics")
+	}
+
+	// Verify MM coordinate/weight setters also invalidate cached error metrics.
+	mmLoaded, err := NewLoader(nil).LoadFace(type1TestStream{data: testMultipleMastersTwoAxisPFA()})
+	if err != nil {
+		t.Fatalf("LoadFace MM failed: %v", err)
+	}
+	mmFace := mmLoaded.(*Face)
+	mmFace.rememberLoadedMetrics(0, type1GlyphMetrics26Dot6{err: io.ErrUnexpectedEOF})
+	if err := mmFace.SetWeightVector([]float64{1, 0, 0, 0}); err != nil {
+		t.Fatalf("SetWeightVector failed: %v", err)
+	}
+	if len(mmFace.loadedMetrics) != 0 {
+		t.Fatal("expected SetWeightVector to clear cached error metrics")
+	}
+	mmFace.rememberLoadedMetrics(0, type1GlyphMetrics26Dot6{err: io.ErrUnexpectedEOF})
+	if err := mmFace.SetBlendCoordinates([]float64{0.5, 0.5}); err != nil {
+		t.Fatalf("SetBlendCoordinates failed: %v", err)
+	}
+	if len(mmFace.loadedMetrics) != 0 {
+		t.Fatal("expected SetBlendCoordinates to clear cached error metrics")
+	}
+	mmFace.rememberLoadedMetrics(0, type1GlyphMetrics26Dot6{err: io.ErrUnexpectedEOF})
+	if err := mmFace.SetDesignCoordinates([]float64{400, 50}); err != nil {
+		t.Fatalf("SetDesignCoordinates failed: %v", err)
+	}
+	if len(mmFace.loadedMetrics) != 0 {
+		t.Fatal("expected SetDesignCoordinates to clear cached error metrics")
+	}
+}

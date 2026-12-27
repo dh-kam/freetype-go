@@ -348,3 +348,340 @@ func TestAutofit_BackwardsContoursNilReceiversEdgeCapAndNonFiniteCFF(t *testing.
 		t.Fatalf("ScaleAndHintCFFOutline with NaN/Inf params failed: %v", err)
 	}
 }
+
+func TestAutofit_DetectEdgesSpatialBucketBlueZonesCapAndIntOverflowGuards(t *testing.T) {
+	// 1. M-7: AutoHinter.detectEdges stays O(N) via spatial buckets even after hitting
+	// maxAutofitEdges with tens of thousands of distinct-coordinate segments.
+	ah := NewAutoHinter(nil).(*AutoHinter)
+	const distinctSegs = 25000
+	pts := make([]api.Vector, 0, distinctSegs*2)
+	tags := make([]byte, 0, distinctSegs*2)
+	for i := 0; i < distinctSegs; i++ {
+		y := int32((i - 5000) * 64) // distinct positions >= 64 apart, spanning negative & positive
+		pts = append(pts,
+			api.Vector{X: 0, Y: y},
+			api.Vector{X: 128, Y: y},
+		)
+		tags = append(tags, 1, 1)
+	}
+	edges := ah.detectEdges(pts, tags, []int{len(pts) - 1}, false)
+	if len(edges) != maxAutofitEdges {
+		t.Fatalf("detectEdges len = %d, want %d", len(edges), maxAutofitEdges)
+	}
+
+	// Verify spatial bucket merging matches exact earliest-edge linear-scan precedence
+	// across negative, zero, and boundary (+/-31, +/-32) positions.
+	testPositions := []int32{-33, -2, 0, -1, 30, 31, 32, 63, -65, -64, -34, 15, -17}
+	var bucketPts []api.Vector
+	var bucketTags []byte
+	for _, y := range testPositions {
+		bucketPts = append(bucketPts,
+			api.Vector{X: 0, Y: y},
+			api.Vector{X: 128, Y: y},
+			api.Vector{X: 128, Y: y}, // off-curve separator prevents connecting edges
+		)
+		bucketTags = append(bucketTags, 1, 1, 0)
+	}
+	bucketEdges := ah.detectEdges(bucketPts, bucketTags, []int{len(bucketPts) - 1}, false)
+	// Reference linear-scan oracle.
+	var wantEdges []Edge
+	for idx, pos := range testPositions {
+		p1, p2 := idx*3, idx*3+1
+		merged := false
+		for j := range wantEdges {
+			if absDiff32(wantEdges[j].Pos, pos) < 32 {
+				wantEdges[j].Points = append(wantEdges[j].Points, p1, p2)
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			wantEdges = append(wantEdges, Edge{Pos: pos, Points: []int{p1, p2}})
+		}
+	}
+	if len(bucketEdges) != len(wantEdges) {
+		t.Fatalf("spatial bucket edges len = %d, want %d", len(bucketEdges), len(wantEdges))
+	}
+	for i := range wantEdges {
+		if bucketEdges[i].Pos != wantEdges[i].Pos || len(bucketEdges[i].Points) != len(wantEdges[i].Points) {
+			t.Fatalf("edge[%d] = %+v, want %+v", i, bucketEdges[i], wantEdges[i])
+		}
+		for k := range wantEdges[i].Points {
+			if bucketEdges[i].Points[k] != wantEdges[i].Points[k] {
+				t.Fatalf("edge[%d].Points[%d] = %d, want %d", i, k, bucketEdges[i].Points[k], wantEdges[i].Points[k])
+			}
+		}
+	}
+
+	// 2. L-2: AutoHinter.detectStems must not wrap int32 difference on extreme edge positions.
+	extremeStems := ah.detectStems([]Edge{
+		{Pos: math.MaxInt32, Points: []int{0, 1}},
+		{Pos: math.MinInt32 + 100, Points: []int{2, 3}},
+	})
+	if len(extremeStems) != 0 {
+		t.Fatalf("detectStems falsely detected wrapped stem on extreme positions: %+v", extremeStems)
+	}
+
+	// 3. L-2: AutoHinter.applySnapping handles extreme MinInt32/MaxInt32 coordinates without overflow.
+	extremeSnap := &core.Outline{
+		Points: []api.Vector{
+			{X: 0, Y: math.MinInt32 + 100},
+			{X: 256, Y: math.MinInt32 + 100},
+			{X: 256, Y: 0}, // untouched interior point interpolated across huge span
+			{X: 256, Y: math.MaxInt32 - 100},
+			{X: 0, Y: math.MaxInt32 - 100},
+		},
+		Tags:     []byte{1, 1, 0, 1, 1},
+		Contours: []int{4},
+	}
+	if err := ah.Hint(extremeSnap, 16); err != nil {
+		t.Fatalf("AutoHinter.Hint extreme interpolation failed: %v", err)
+	}
+
+	// 4. L-2: BlueZones capped at maxLightBlueZones (64) across all light hinter entrypoints.
+	manyBlues := make([]LightBlueZone, 2000)
+	for i := range manyBlues {
+		manyBlues[i] = LightBlueZone{
+			Ref:    int32(i * 64),
+			Shoot:  int32(i * 64),
+			Fitted: int32(i * 64),
+			RefFU:  int32(i * 50),
+			IsTop:  i%2 == 1,
+		}
+	}
+	adjZones, _, _, _ := adjustLightMetricsForFreeType(&LightFontMetrics{BlueZones: manyBlues})
+	if len(adjZones) > maxLightBlueZones {
+		t.Fatalf("adjustLightMetricsForFreeType returned %d zones, want <= %d", len(adjZones), maxLightBlueZones)
+	}
+	boxOutline := &core.Outline{
+		Points:   []api.Vector{{X: 0, Y: 0}, {X: 256, Y: 0}, {X: 256, Y: 512}, {X: 0, Y: 512}},
+		Tags:     []byte{1, 1, 1, 1},
+		Contours: []int{3},
+	}
+	lh := NewLightHinter()
+	if err := lh.HintWithMetrics(boxOutline, 16, &LightFontMetrics{
+		BlueZones:  manyBlues,
+		PreScaledY: true,
+	}); err != nil {
+		t.Fatalf("LightHinter.HintWithMetrics with 2000 blue zones failed: %v", err)
+	}
+	// Direct calls to matchAFBlueZones / matchAFBlueZonesFU / snapLightEdgesWithBlues also cap at 64.
+	afEdges := []afLightEdge{{fpos: 100 * 64, fposFU: 100 * 50, isTop: false}}
+	matchAFBlueZones(afEdges, manyBlues, 16, 0, false)
+	if afEdges[0].isBlue {
+		t.Fatal("matchAFBlueZones matched zone beyond maxLightBlueZones cap")
+	}
+	afEdgesFU := []afLightEdge{{fposFU: 100 * 50, dir: afDirLeft}}
+	matchAFBlueZonesFU(afEdgesFU, manyBlues, 1000, 65536, afDirRight)
+	if afEdgesFU[0].isBlue {
+		t.Fatal("matchAFBlueZonesFU matched zone beyond maxLightBlueZones cap")
+	}
+	_ = snapLightEdgesWithBlues([]lightEdge{{origY: 100 * 64, minY: 100 * 64, maxY: 100 * 64, flatWeight: 100}}, 64, manyBlues)
+
+	// 5. L-2: detectHorizontalFeatures midpoint must not overflow int32 near MaxInt32/MinInt32.
+	feats := detectHorizontalFeatures(
+		[]api.Vector{
+			{X: 0, Y: math.MaxInt32},
+			{X: 200, Y: math.MaxInt32 - 2},
+			{X: 200, Y: math.MaxInt32 - 200},
+		},
+		[]byte{1, 1, 1},
+		[]int{2},
+	)
+	if len(feats) == 0 || feats[0].y != math.MaxInt32-1 {
+		t.Fatalf("detectHorizontalFeatures near MaxInt32 = %+v, want y=%d", feats, math.MaxInt32-1)
+	}
+
+	// 6. L-2: linkAFCJKSegmentsAxis overlap == math.MaxInt32 must not wrap overlap+1 negative.
+	cjkSegs := []afLightSeg{
+		{pos: 0, minX: 0, maxX: math.MaxInt32, isTop: false, link: -1, serif: -1},
+		{pos: 64, minX: 0, maxX: math.MaxInt32, isTop: true, link: -1, serif: -1},
+	}
+	linkAFCJKSegmentsAxis(cjkSegs, 16, false, 1000)
+	if cjkSegs[0].link != 1 || cjkSegs[0].linkScore < 0 {
+		t.Fatalf("linkAFCJKSegmentsAxis with MaxInt32 overlap produced link=%d score=%d", cjkSegs[0].link, cjkSegs[0].linkScore)
+	}
+
+	// 7. L-2: afReloadPointsFU with upm == math.MaxInt32 and linkAFHorizontalSegments with size == math.MaxInt32.
+	_, _, isWeak := afReloadPointsFU(
+		[]api.Vector{{X: 0, Y: 0}},
+		[]byte{1},
+		[]int{0},
+		math.MaxInt32,
+	)
+	if len(isWeak) != 1 || !isWeak[0] {
+		t.Fatalf("afReloadPointsFU(upm=MaxInt32) wrapped nearLimit: isWeak=%v", isWeak)
+	}
+	latinSegs := []afLightSeg{
+		{pos: 0, minX: 0, maxX: 1000, isTop: false, link: -1, serif: -1},
+		{pos: 64, minX: 0, maxX: 1000, isTop: true, link: -1, serif: -1},
+	}
+	linkAFHorizontalSegments(latinSegs, 256, 128, 8, math.MaxInt32)
+	if latinSegs[0].link != 1 || latinSegs[0].linkScore < 0 {
+		t.Fatalf("linkAFHorizontalSegments(size=MaxInt32) wrapped score: link=%d score=%d", latinSegs[0].link, latinSegs[0].linkScore)
+	}
+}
+
+func TestAutofit_ApplySnappingAndLightHinterInt32OverflowGuards(t *testing.T) {
+	// 2C-3: AutoHinter.applySnapping Steps 1 & 2 must saturate instead of wrapping int32.
+	ah := NewAutoHinter(nil).(*AutoHinter)
+	snapPts := []api.Vector{
+		{X: 0, Y: math.MaxInt32 - 140},  // stem1 e1
+		{X: 128, Y: math.MaxInt32 - 12}, // stem1 e2 (+128 pushes past MaxInt32)
+		{X: 0, Y: math.MinInt32 + 64},   // stem2 e1
+		{X: 128, Y: math.MinInt32},      // stem2 e2 (-128 pushes below MinInt32)
+		{X: 0, Y: math.MaxInt32 - 10},   // unpaired Step 2 edge (+32 wraps without int64)
+	}
+	origSnapPts := append([]api.Vector(nil), snapPts...)
+	snapEdges := []Edge{
+		{Pos: math.MaxInt32 - 140, Points: []int{0}},
+		{Pos: math.MaxInt32 - 12, Points: []int{1}},
+		{Pos: math.MinInt32 + 64, Points: []int{2}},
+		{Pos: math.MinInt32, Points: []int{3}},
+		{Pos: math.MaxInt32 - 10, Points: []int{4}},
+	}
+	snapStems := []Stem{
+		{E1: 0, E2: 1, Width: 128},
+		{E1: 2, E2: 3, Width: 128},
+	}
+	ah.applySnapping(snapPts, origSnapPts, []int{4}, snapEdges, snapStems, false)
+	if snapPts[0].Y < 0 || snapPts[1].Y != math.MaxInt32 {
+		t.Fatalf("applySnapping stem near MaxInt32 wrapped: p0=%d p1=%d", snapPts[0].Y, snapPts[1].Y)
+	}
+	if snapPts[2].Y > 0 || snapPts[3].Y != math.MinInt32 {
+		t.Fatalf("applySnapping stem near MinInt32 wrapped: p2=%d p3=%d", snapPts[2].Y, snapPts[3].Y)
+	}
+	if snapPts[4].Y != math.MaxInt32 {
+		t.Fatalf("applySnapping Step 2 edge near MaxInt32 wrapped: p4=%d, want %d", snapPts[4].Y, math.MaxInt32)
+	}
+
+	// 2C-4a: detectHorizontalFeatures extremum dx/dy/span must not overflow int32.
+	extFeats := detectHorizontalFeatures(
+		[]api.Vector{
+			{X: math.MinInt32, Y: 0},
+			{X: math.MaxInt32, Y: 100}, // curved local max with dxPrev/dxNext > MaxInt32
+			{X: math.MinInt32, Y: 0},
+		},
+		[]byte{0, 1, 0},
+		[]int{2},
+	)
+	if len(extFeats) != 1 || extFeats[0].weight != math.MaxInt32 {
+		t.Fatalf("detectHorizontalFeatures extremum overflowed: %+v", extFeats)
+	}
+
+	// 2C-4b: clusterHorizontalEdges must not falsely merge MinInt32/MaxInt32 edges
+	// and must not wrap totalWeight/flatWeight negative when summing MaxInt32 weights.
+	disjoint := clusterHorizontalEdges([]lightFeature{
+		{y: math.MinInt32, weight: math.MaxInt32, kind: lightFeatureFlat, isTop: false},
+		{y: math.MaxInt32, weight: math.MaxInt32, kind: lightFeatureFlat, isTop: true},
+	})
+	if len(disjoint) != 2 {
+		t.Fatalf("clusterHorizontalEdges falsely merged MinInt32 and MaxInt32: %+v", disjoint)
+	}
+	merged := clusterHorizontalEdges([]lightFeature{
+		{y: math.MaxInt32 - 10, weight: math.MaxInt32, kind: lightFeatureFlat, isTop: true},
+		{y: math.MaxInt32 - 5, weight: math.MaxInt32, kind: lightFeatureFlat, isTop: true},
+		{y: math.MaxInt32, weight: math.MaxInt32, kind: lightFeatureFlat, isTop: true},
+	})
+	if len(merged) != 1 {
+		t.Fatalf("expected 1 merged edge, got %+v", merged)
+	}
+	wantW := int64(3) * int64(math.MaxInt32)
+	if merged[0].totalWeight != wantW || merged[0].flatWeight != wantW {
+		t.Fatalf("merged weights = (%d, %d), want (%d, %d)", merged[0].totalWeight, merged[0].flatWeight, wantW, wantW)
+	}
+	if merged[0].origY < math.MaxInt32-10 || merged[0].origY > math.MaxInt32 {
+		t.Fatalf("merged origY overflowed: %d", merged[0].origY)
+	}
+
+	// 2C-4c: snapLightEdgesWithBlues must compute w in int64 without false pairing or score wrap.
+	snappedEdges := snapLightEdgesWithBlues([]lightEdge{
+		{origY: math.MinInt32, minY: math.MinInt32, maxY: math.MinInt32, totalWeight: wantW, flatWeight: wantW, bottomVotes: 1},
+		{origY: 100, minY: 100, maxY: 100, totalWeight: wantW, flatWeight: wantW, topVotes: 1},
+	}, 64, nil)
+	if len(snappedEdges) == 0 {
+		t.Fatal("expected at least one snapped edge")
+	}
+
+	// 2C-4d: applyLightYInterpolation widens spans/offsets and clamps outputs safely.
+	interpPts := []api.Vector{
+		{X: 0, Y: math.MinInt32},
+		{X: 0, Y: math.MinInt32 + 10},
+		{X: 0, Y: 0},
+		{X: 0, Y: math.MaxInt32 - 10},
+		{X: 0, Y: math.MaxInt32},
+	}
+	applyLightYInterpolation(interpPts, []snappedYEdge{
+		{origY: math.MinInt32 + 100, snappedY: math.MinInt32},
+		{origY: math.MaxInt32 - 100, snappedY: math.MaxInt32},
+	})
+	if interpPts[0].Y != math.MinInt32 || interpPts[1].Y != math.MinInt32 {
+		t.Fatalf("applyLightYInterpolation underflowed lower tail: %d, %d", interpPts[0].Y, interpPts[1].Y)
+	}
+	if interpPts[3].Y != math.MaxInt32 || interpPts[4].Y != math.MaxInt32 {
+		t.Fatalf("applyLightYInterpolation overflowed upper tail: %d, %d", interpPts[3].Y, interpPts[4].Y)
+	}
+	if interpPts[2].Y < -2 || interpPts[2].Y > 2 {
+		t.Fatalf("applyLightYInterpolation midpoint = %d, want ~0", interpPts[2].Y)
+	}
+
+	// 2C-4e: afComputeDir must not wrap 14*ady or 14*adx in int32.
+	if got := afComputeDir(1, 200_000_000); got != afDirUp {
+		t.Fatalf("afComputeDir(1, 200M) = %v, want afDirUp", got)
+	}
+	if got := afComputeDir(200_000_000, 1); got != afDirRight {
+		t.Fatalf("afComputeDir(200M, 1) = %v, want afDirRight", got)
+	}
+	if got := afComputeDir(1, math.MinInt32); got != afDirDown {
+		t.Fatalf("afComputeDir(1, MinInt32) = %v, want afDirDown", got)
+	}
+	if got := afComputeDir(math.MinInt32, 1); got != afDirLeft {
+		t.Fatalf("afComputeDir(MinInt32, 1) = %v, want afDirLeft", got)
+	}
+
+	// 2C-4f: linkAFHorizontalSegmentsFU with upm=MaxInt32, huge overlap, and reversed extreme posFU.
+	latinFUSegs := []afLightSeg{
+		{posFU: math.MinInt32, minX: math.MinInt32, maxX: math.MaxInt32, dir: afDirRight, link: -1, serif: -1},
+		{posFU: math.MinInt32 + 100, minX: math.MinInt32, maxX: math.MaxInt32, dir: afDirLeft, link: -1, serif: -1},
+		{posFU: math.MaxInt32, minX: math.MinInt32, maxX: math.MaxInt32, dir: afDirRight, link: -1, serif: -1},
+	}
+	linkAFHorizontalSegmentsFU(latinFUSegs, math.MaxInt32, 200, afDirRight)
+	if latinFUSegs[0].link != 1 || latinFUSegs[1].link != 0 {
+		t.Fatalf("linkAFHorizontalSegmentsFU failed with extreme overlap/upm: seg0=%+v seg1=%+v", latinFUSegs[0], latinFUSegs[1])
+	}
+	if latinFUSegs[2].link == 1 {
+		t.Fatalf("linkAFHorizontalSegmentsFU falsely linked reversed MaxInt32->MinInt32+100: seg2=%+v", latinFUSegs[2])
+	}
+
+	// 2C-4g: linkAFCJKSegmentsFU with upm=MaxInt32, huge overlap, and reversed extreme posFU.
+	cjkFUSegs := []afLightSeg{
+		{posFU: math.MinInt32, minX: math.MinInt32, maxX: math.MaxInt32, dir: afDirRight, link: -1, serif: -1},
+		{posFU: math.MinInt32 + 100, minX: math.MinInt32, maxX: math.MaxInt32, dir: afDirLeft, link: -1, serif: -1},
+		{posFU: math.MaxInt32, minX: math.MinInt32, maxX: math.MaxInt32, dir: afDirRight, link: -1, serif: -1},
+	}
+	linkAFCJKSegmentsFU(cjkFUSegs, math.MaxInt32, 65536, afDirRight)
+	if cjkFUSegs[0].link != 1 || cjkFUSegs[1].link != 0 {
+		t.Fatalf("linkAFCJKSegmentsFU failed with extreme overlap/upm: seg0=%+v seg1=%+v", cjkFUSegs[0], cjkFUSegs[1])
+	}
+	if cjkFUSegs[2].link == 1 {
+		t.Fatalf("linkAFCJKSegmentsFU falsely linked reversed MaxInt32->MinInt32+100: seg2=%+v", cjkFUSegs[2])
+	}
+
+	// 2C-4h: Latin non-FU path with huge size must not wrap nearLimit or isNearDist.
+	bigSizeOutline := &core.Outline{
+		Points: []api.Vector{
+			{X: math.MinInt32, Y: 0},
+			{X: math.MaxInt32, Y: 0},
+			{X: math.MaxInt32, Y: 256},
+			{X: math.MinInt32, Y: 256},
+		},
+		Tags:     []byte{1, 1, 1, 1},
+		Contours: []int{3},
+	}
+	if err := NewLightHinter().HintWithMetrics(bigSizeOutline, math.MaxInt32, &LightFontMetrics{
+		BlueZones:  []LightBlueZone{{Ref: 0, Shoot: 0, Fitted: 0, IsTop: false}},
+		PreScaledY: true,
+	}); err != nil {
+		t.Fatalf("LightHinter Latin non-FU with size=MaxInt32 failed: %v", err)
+	}
+}

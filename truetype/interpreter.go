@@ -189,28 +189,73 @@ func (e *ExecutionEnv) Free() {
 	contextPool.Put(e)
 }
 
+func resetGraphicsState(gs *GraphicsState) {
+	gs.AutoFlip = true
+	gs.ControlValueCutIn = 68
+	gs.DeltaBase = 9
+	gs.DeltaShift = 3
+	gs.Loop = 1
+	gs.MinimumDistance = 64
+	gs.RoundState = 1
+	gs.SingleWidthCutIn = 0
+	gs.SingleWidthValue = 0
+	gs.SuperRoundPeriod = 64
+	gs.SuperRoundPhase = 0
+	gs.SuperRoundThreshold = 0
+	gs.Compensations = [4]F26Dot6{}
+	gs.InstructControl = 0
+	gs.ScanControl = false
+	gs.ScanType = 0
+	gs.BackwardCompatibility = false
+	gs.ProjVector = api.Vector{X: 0x4000, Y: 0}
+	gs.FreeVector = api.Vector{X: 0x4000, Y: 0}
+	gs.DualVector = api.Vector{X: 0x4000, Y: 0}
+}
+
+// ResetRunState resets per-glyph runtime execution state while preserving
+// allocated Stack, Storage, CVT, and Twilight Zone (Zones[0]) slices as well as
+// configuration fields (System, metrics, Functions, Instructions, limits).
+func (e *ExecutionEnv) ResetRunState() {
+	if e == nil {
+		return
+	}
+	if e.GS == nil {
+		e.GS = &GraphicsState{}
+	}
+	resetGraphicsState(e.GS)
+	if e.StackTop > 0 {
+		top := e.StackTop
+		if top > len(e.Stack) {
+			top = len(e.Stack)
+		}
+		clear(e.Stack[:top])
+	}
+	e.StackTop = 0
+	clear(e.CallStack[:cap(e.CallStack)])
+	e.CallStack = e.CallStack[:0]
+	e.Code = nil
+	e.IP = 0
+	e.steps = 0
+	e.pendingErr = nil
+	e.iupXCalled = false
+	e.iupYCalled = false
+	e.IsComposite = false
+	e.ZP0 = 1
+	e.ZP1 = 1
+	e.ZP2 = 1
+	e.RP0 = 0
+	e.RP1 = 0
+	e.RP2 = 0
+	e.RefPoint = api.Vector{}
+	e.Zones[1] = Zone{}
+}
+
 // Reset resets the ExecutionEnv to default values.
 func (e *ExecutionEnv) Reset(sys api.FreetypeSystem) {
-	e.GS.AutoFlip = true
-	e.GS.ControlValueCutIn = 68
-	e.GS.DeltaBase = 9
-	e.GS.DeltaShift = 3
-	e.GS.Loop = 1
-	e.GS.MinimumDistance = 64
-	e.GS.RoundState = 1
-	e.GS.SingleWidthCutIn = 0
-	e.GS.SingleWidthValue = 0
-	e.GS.SuperRoundPeriod = 64
-	e.GS.SuperRoundPhase = 0
-	e.GS.SuperRoundThreshold = 0
-	e.GS.Compensations = [4]F26Dot6{}
-	e.GS.InstructControl = 0
-	e.GS.ScanControl = false
-	e.GS.ScanType = 0
-	e.GS.BackwardCompatibility = false
-	e.GS.ProjVector = api.Vector{X: 0x4000, Y: 0}
-	e.GS.FreeVector = api.Vector{X: 0x4000, Y: 0}
-	e.GS.DualVector = api.Vector{X: 0x4000, Y: 0}
+	if e.GS == nil {
+		e.GS = &GraphicsState{}
+	}
+	resetGraphicsState(e.GS)
 
 	e.StackTop = 0
 	if cap(e.Stack) >= defaultMaxStackElements {
@@ -404,6 +449,14 @@ func (e *ExecutionEnv) consumeSteps(n int) error {
 	}
 	e.steps += n
 	return nil
+}
+
+// StepsExecuted returns the number of instruction steps consumed by the most recent Run.
+func (e *ExecutionEnv) StepsExecuted() int {
+	if e == nil {
+		return 0
+	}
+	return e.steps
 }
 
 // Run executes the bytecode until the end or an error occurs.

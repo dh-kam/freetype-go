@@ -1,12 +1,17 @@
 package autofit
 
 import (
+	"math"
+	"math/bits"
 	"sort"
 
 	"github.com/dh-kam/freetype-go/api"
 )
 
-const maxAFSegments = 1000
+const (
+	maxAFSegments     = 1000
+	maxLightBlueZones = 64
+)
 
 // LightHinter implements api.Hinter using vertical-only (Y-axis) light
 // auto-hinting, matching FreeType's FT_LOAD_TARGET_LIGHT / Canvas2D Skia
@@ -87,6 +92,9 @@ func (h *LightHinter) HintWithMetrics(outline api.Outline, size int32, metrics *
 		xScaleFix = metrics.XScaleFix
 		if metrics.PreScaledY {
 			blueZones = metrics.BlueZones
+			if len(blueZones) > maxLightBlueZones {
+				blueZones = blueZones[:maxLightBlueZones]
+			}
 			stdHW26 = metrics.StdHW26
 			yScaleFix = metrics.YScaleFix
 		} else {
@@ -173,8 +181,8 @@ type lightEdge struct {
 	minY        int32
 	maxY        int32
 	snappedY    int32
-	totalWeight int32
-	flatWeight  int32
+	totalWeight int64
+	flatWeight  int64
 	count       int
 	topVotes    int
 	bottomVotes int
@@ -192,12 +200,12 @@ type snappedYEdge struct {
 // round26Dot6 matches FreeType's FT_PIX_ROUND(v) = (v + 32) & ~63,
 // rounding half-pixel ties toward +infinity (e.g. -32 -> 0, -288 -> -256).
 func round26Dot6(v int32) int32 {
-	return (v + 32) &^ 63
+	return clampInt64ToInt32((int64(v) + 32) &^ 63)
 }
 
 // roundHalf26Dot6 rounds to the nearest half-pixel (32-unit) grid point.
 func roundHalf26Dot6(v int32) int32 {
-	return (v + 16) &^ 31
+	return clampInt64ToInt32((int64(v) + 16) &^ 31)
 }
 
 func detectHorizontalFeatures(points []api.Vector, tags []byte, contours []int) []lightFeature {
@@ -233,17 +241,21 @@ func detectHorizontalFeatures(points []api.Vector, tags []byte, contours []int) 
 
 			// 1. Flat (or nearly horizontal) on-curve line segments.
 			if isOnCurve(tags, i) && isOnCurve(tags, next) {
-				dy := abs(pNext.Y - p.Y)
-				dx := abs(pNext.X - p.X)
+				dy := absDiff32(pNext.Y, p.Y)
+				dx := absDiff32(pNext.X, p.X)
 				if dy <= 8 && dx >= 24 {
 					// Classify top vs bottom face via contour winding.
 					// For CCW (area2 > 0), rightward edge is bottom, leftward is top.
 					// For CW (area2 < 0), rightward edge is top, leftward is bottom.
 					rightward := pNext.X > p.X
 					isTop := (area2 < 0 && rightward) || (area2 > 0 && !rightward)
+					weight := dx
+					if weight > math.MaxInt32 {
+						weight = math.MaxInt32
+					}
 					features = append(features, lightFeature{
-						y:      (p.Y + pNext.Y) / 2,
-						weight: dx,
+						y:      int32((int64(p.Y) + int64(pNext.Y)) / 2),
+						weight: int32(weight),
 						kind:   lightFeatureFlat,
 						isTop:  isTop,
 					})
@@ -257,8 +269,8 @@ func detectHorizontalFeatures(points []api.Vector, tags []byte, contours []int) 
 
 			// Skip points that are already endpoints of a flat horizontal segment
 			// to avoid double-counting.
-			if (isOnCurve(tags, next) && abs(pNext.Y-p.Y) <= 8 && abs(pNext.X-p.X) >= 24) ||
-				(isOnCurve(tags, prev) && abs(pPrev.Y-p.Y) <= 8 && abs(pPrev.X-p.X) >= 24) {
+			if (isOnCurve(tags, next) && absDiff32(pNext.Y, p.Y) <= 8 && absDiff32(pNext.X, p.X) >= 24) ||
+				(isOnCurve(tags, prev) && absDiff32(pPrev.Y, p.Y) <= 8 && absDiff32(pPrev.X, p.X) >= 24) {
 				continue
 			}
 
@@ -275,10 +287,10 @@ func detectHorizontalFeatures(points []api.Vector, tags []byte, contours []int) 
 			}
 
 			// Measure horizontal tangent breadth using immediate neighbors (handles or vertices).
-			dxPrev := abs(p.X - pPrev.X)
-			dyPrev := abs(p.Y - pPrev.Y)
-			dxNext := abs(pNext.X - p.X)
-			dyNext := abs(pNext.Y - p.Y)
+			dxPrev := absDiff32(p.X, pPrev.X)
+			dyPrev := absDiff32(p.Y, pPrev.Y)
+			dxNext := absDiff32(pNext.X, p.X)
+			dyNext := absDiff32(pNext.Y, p.Y)
 
 			hasCurvedNeighbor := !isOnCurve(tags, prev) || !isOnCurve(tags, next)
 			tangentFlat := (dyPrev*2 <= dxPrev || dyPrev <= 8) && (dyNext*2 <= dxNext || dyNext <= 8)
@@ -290,9 +302,12 @@ func detectHorizontalFeatures(points []api.Vector, tags []byte, contours []int) 
 			if span < 16 {
 				span = 16
 			}
+			if span > math.MaxInt32 {
+				span = math.MaxInt32
+			}
 			features = append(features, lightFeature{
 				y:      p.Y,
-				weight: span,
+				weight: int32(span),
 				kind:   lightFeatureExtremum,
 				isTop:  isLocalMax,
 			})
@@ -453,15 +468,32 @@ func clusterHorizontalEdges(features []lightFeature) []lightEdge {
 		return features[i].y < features[j].y
 	})
 
-	const mergeTol int32 = 20 // ~0.31px
+	const mergeTol int64 = 20 // ~0.31px
 	edges := make([]lightEdge, 0, len(features))
 	for _, f := range features {
+		w2 := int64(f.weight)
+		if w2 < 0 {
+			w2 = 0
+		}
 		if len(edges) > 0 {
 			last := &edges[len(edges)-1]
-			if abs(f.y-last.origY) <= mergeTol {
-				totalW := int64(last.totalWeight) + int64(f.weight)
-				if totalW > 0 {
-					last.origY = int32((int64(last.origY)*int64(last.totalWeight) + int64(f.y)*int64(f.weight)) / totalW)
+			if absDiff32(f.y, last.origY) <= mergeTol {
+				delta := int64(f.y) - int64(last.origY)
+				if last.totalWeight <= math.MaxInt64-w2 {
+					totalW := last.totalWeight + w2
+					if totalW > 0 {
+						rem := delta * w2
+						q := rem / totalW
+						r := rem % totalW
+						newY := int64(last.origY) + q
+						if newY < 0 && r > 0 {
+							newY++
+						}
+						last.origY = clampInt64ToInt32(newY)
+					}
+					last.totalWeight = totalW
+				} else {
+					last.totalWeight = math.MaxInt64
 				}
 				if f.y < last.minY {
 					last.minY = f.y
@@ -469,9 +501,12 @@ func clusterHorizontalEdges(features []lightFeature) []lightEdge {
 				if f.y > last.maxY {
 					last.maxY = f.y
 				}
-				last.totalWeight += f.weight
 				if f.kind == lightFeatureFlat {
-					last.flatWeight += f.weight
+					if last.flatWeight <= math.MaxInt64-w2 {
+						last.flatWeight += w2
+					} else {
+						last.flatWeight = math.MaxInt64
+					}
 				}
 				last.count++
 				if f.isTop {
@@ -487,11 +522,11 @@ func clusterHorizontalEdges(features []lightFeature) []lightEdge {
 			origY:       f.y,
 			minY:        f.y,
 			maxY:        f.y,
-			totalWeight: f.weight,
+			totalWeight: w2,
 			count:       1,
 		}
 		if f.kind == lightFeatureFlat {
-			e.flatWeight = f.weight
+			e.flatWeight = w2
 		}
 		if f.isTop {
 			e.topVotes = 1
@@ -511,20 +546,23 @@ func snapLightEdgesWithBlues(edges []lightEdge, stdHW26 int32, blueZones []Light
 	if len(edges) > maxAFSegments {
 		return nil
 	}
+	if len(blueZones) > maxLightBlueZones {
+		blueZones = blueZones[:maxLightBlueZones]
+	}
 	// 1. Blue-zone snapping: when font-level blue zones are provided, snap edges
 	//    falling within each zone's capture band to the zone's fitted pixel Y.
 	//    Otherwise fall back to baseline-only snapping near Y=0.
 	if len(blueZones) > 0 {
-		const blueFuzz int32 = 16 // 0.25px capture fuzz around [min(Ref,Shoot), max(Ref,Shoot)]
+		const blueFuzz int64 = 16 // 0.25px capture fuzz around [min(Ref,Shoot), max(Ref,Shoot)]
 		for i := range edges {
 			bestIdx := -1
-			bestDist := int32(1 << 30)
+			bestDist := int64(1 << 30)
 			for bIdx, bz := range blueZones {
 				lo, hi := bz.Ref, bz.Shoot
 				if lo > hi {
 					lo, hi = hi, lo
 				}
-				if edges[i].origY < lo-blueFuzz || edges[i].origY > hi+blueFuzz {
+				if int64(edges[i].origY) < int64(lo)-blueFuzz || int64(edges[i].origY) > int64(hi)+blueFuzz {
 					continue
 				}
 				if bz.IsTop && edges[i].topVotes == 0 && edges[i].flatWeight == 0 {
@@ -533,8 +571,8 @@ func snapLightEdgesWithBlues(edges []lightEdge, stdHW26 int32, blueZones []Light
 				if !bz.IsTop && edges[i].bottomVotes == 0 && edges[i].flatWeight == 0 {
 					continue
 				}
-				dist := abs(edges[i].origY - bz.Ref)
-				if dShoot := abs(edges[i].origY - bz.Shoot); dShoot < dist {
+				dist := absDiff32(edges[i].origY, bz.Ref)
+				if dShoot := absDiff32(edges[i].origY, bz.Shoot); dShoot < dist {
 					dist = dShoot
 				}
 				if dist < bestDist {
@@ -553,7 +591,7 @@ func snapLightEdgesWithBlues(edges []lightEdge, stdHW26 int32, blueZones []Light
 				// Suppress blue-zone overshoot when |Shoot - Ref| < 0.75px (48),
 				// clamping the entire zone band [lo, hi] onto Fitted so rounded arches
 				// do not protrude a few subpixels above the pixel grid.
-				if hi-lo < 48 {
+				if int64(hi)-int64(lo) < 48 {
 					if lo < edges[i].minY {
 						edges[i].minY = lo
 					}
@@ -578,7 +616,7 @@ func snapLightEdgesWithBlues(edges []lightEdge, stdHW26 int32, blueZones []Light
 		bottomIdx int
 		topIdx    int
 		width     int32
-		score     int32
+		score     int64
 	}
 	var stems []stemCandidate
 	for i := 0; i < len(edges); i++ {
@@ -586,7 +624,7 @@ func snapLightEdgesWithBlues(edges []lightEdge, stdHW26 int32, blueZones []Light
 			continue
 		}
 		for j := i + 1; j < len(edges); j++ {
-			w := edges[j].origY - edges[i].origY
+			w := int64(edges[j].origY) - int64(edges[i].origY)
 			if w < 32 {
 				continue
 			}
@@ -599,11 +637,16 @@ func snapLightEdgesWithBlues(edges []lightEdge, stdHW26 int32, blueZones []Light
 			if edges[i].flatWeight == 0 && edges[j].flatWeight == 0 {
 				continue
 			}
-			score := edges[i].flatWeight + edges[j].flatWeight
+			score := edges[i].flatWeight
+			if score <= math.MaxInt64-edges[j].flatWeight {
+				score += edges[j].flatWeight
+			} else {
+				score = math.MaxInt64
+			}
 			stems = append(stems, stemCandidate{
 				bottomIdx: i,
 				topIdx:    j,
-				width:     w,
+				width:     int32(w),
 				score:     score,
 			})
 		}
@@ -634,7 +677,7 @@ func snapLightEdgesWithBlues(edges []lightEdge, stdHW26 int32, blueZones []Light
 		// 2.42px bars down to 2.00px). Anchor the better-aligned edge to the
 		// integer pixel grid and place the opposing edge at anchor ± stemWidth.
 		stemW := st.width
-		if stdHW26 >= 32 && abs(stemW-stdHW26) <= 16 {
+		if stdHW26 >= 32 && absDiff32(stemW, stdHW26) <= 16 {
 			stemW = stdHW26
 		}
 		if len(blueZones) == 0 && stemW < 64 {
@@ -648,21 +691,21 @@ func snapLightEdgesWithBlues(edges []lightEdge, stdHW26 int32, blueZones []Light
 		}
 
 		if b.isSnapped && !t.isSnapped {
-			t.snappedY = b.snappedY + stemW
+			t.snappedY = clampInt64ToInt32(int64(b.snappedY) + int64(stemW))
 			t.isSnapped = true
 		} else if t.isSnapped && !b.isSnapped {
-			b.snappedY = t.snappedY - stemW
+			b.snappedY = clampInt64ToInt32(int64(t.snappedY) - int64(stemW))
 			b.isSnapped = true
 		} else if !b.isSnapped && !t.isSnapped {
 			// Anchor on the edge closer to an integer pixel (tie-break to bottom edge).
-			bErr := abs(b.origY - round26Dot6(b.origY))
-			tErr := abs(t.origY - round26Dot6(t.origY))
+			bErr := absDiff32(b.origY, round26Dot6(b.origY))
+			tErr := absDiff32(t.origY, round26Dot6(t.origY))
 			if bErr <= tErr {
 				b.snappedY = round26Dot6(b.origY)
-				t.snappedY = b.snappedY + stemW
+				t.snappedY = clampInt64ToInt32(int64(b.snappedY) + int64(stemW))
 			} else {
 				t.snappedY = round26Dot6(t.origY)
-				b.snappedY = t.snappedY - stemW
+				b.snappedY = clampInt64ToInt32(int64(t.snappedY) - int64(stemW))
 			}
 			b.isSnapped = true
 			t.isSnapped = true
@@ -736,11 +779,48 @@ func snapLightEdgesWithBlues(edges []lightEdge, stdHW26 int32, blueZones []Light
 	return snapped
 }
 
+func mulDivRound64(a, b, c int64) int64 {
+	if a == 0 || b == 0 || c == 0 {
+		return 0
+	}
+	neg := (a < 0) != (b < 0)
+	if c < 0 {
+		neg = !neg
+	}
+	abs64 := func(v int64) uint64 {
+		if v < 0 {
+			return uint64(-v)
+		}
+		return uint64(v)
+	}
+	ua, ub, uc := abs64(a), abs64(b), abs64(c)
+	hi, lo := bits.Mul64(ua, ub)
+	lo, carry := bits.Add64(lo, uc/2, 0)
+	hi += carry
+	if hi >= uc {
+		if neg {
+			return math.MinInt64
+		}
+		return math.MaxInt64
+	}
+	q, _ := bits.Div64(hi, lo, uc)
+	if neg {
+		if q >= 1<<63 {
+			return math.MinInt64
+		}
+		return -int64(q)
+	}
+	if q >= 1<<63 {
+		return math.MaxInt64
+	}
+	return int64(q)
+}
+
 func applyLightYInterpolation(points []api.Vector, snapped []snappedYEdge) {
 	first := snapped[0]
 	last := snapped[len(snapped)-1]
-	firstDelta := first.snappedY - first.origY
-	lastDelta := last.snappedY - last.origY
+	firstDelta := int64(first.snappedY) - int64(first.origY)
+	lastDelta := int64(last.snappedY) - int64(last.origY)
 
 	for i := range points {
 		y := points[i].Y
@@ -750,9 +830,9 @@ func applyLightYInterpolation(points []api.Vector, snapped []snappedYEdge) {
 		}
 		if y <= first.origY {
 			if first.hasBand && first.minY < first.origY {
-				points[i].Y = y + (first.snappedY - first.minY)
+				points[i].Y = clampInt64ToInt32(int64(y) + (int64(first.snappedY) - int64(first.minY)))
 			} else {
-				points[i].Y = y + firstDelta
+				points[i].Y = clampInt64ToInt32(int64(y) + firstDelta)
 			}
 			continue
 		}
@@ -762,9 +842,9 @@ func applyLightYInterpolation(points []api.Vector, snapped []snappedYEdge) {
 		}
 		if y >= last.origY {
 			if last.hasBand && last.maxY > last.origY {
-				points[i].Y = y + (last.snappedY - last.maxY)
+				points[i].Y = clampInt64ToInt32(int64(y) + (int64(last.snappedY) - int64(last.maxY)))
 			} else {
-				points[i].Y = y + lastDelta
+				points[i].Y = clampInt64ToInt32(int64(y) + lastDelta)
 			}
 			continue
 		}
@@ -789,22 +869,16 @@ func applyLightYInterpolation(points []api.Vector, snapped []snappedYEdge) {
 			points[i].Y = e2.snappedY
 			continue
 		}
-		origSpan := int64(e2.origY - e1.origY)
+		origSpan := int64(e2.origY) - int64(e1.origY)
 		if origSpan <= 0 {
 			points[i].Y = e1.snappedY
 			continue
 		}
-		newSpan := int64(e2.snappedY - e1.snappedY)
-		offset := int64(y - e1.origY)
-		// Rounded integer interpolation in 26.6 fixed point.
-		num := offset * newSpan
-		var scaled int64
-		if num >= 0 {
-			scaled = (num + origSpan/2) / origSpan
-		} else {
-			scaled = -((-num + origSpan/2) / origSpan)
-		}
-		points[i].Y = e1.snappedY + int32(scaled)
+		newSpan := int64(e2.snappedY) - int64(e1.snappedY)
+		offset := int64(y) - int64(e1.origY)
+		// Rounded integer interpolation in 26.6 fixed point (128-bit safe).
+		scaled := mulDivRound64(offset, newSpan, origSpan)
+		points[i].Y = clampInt64ToInt32(int64(e1.snappedY) + scaled)
 	}
 }
 
@@ -832,8 +906,12 @@ func adjustLightMetricsForFreeType(metrics *LightFontMetrics) ([]LightBlueZone, 
 	if metrics == nil {
 		return nil, 0, 0, 0
 	}
-	zones := make([]LightBlueZone, len(metrics.BlueZones))
-	copy(zones, metrics.BlueZones)
+	rawZones := metrics.BlueZones
+	if len(rawZones) > maxLightBlueZones {
+		rawZones = rawZones[:maxLightBlueZones]
+	}
+	zones := make([]LightBlueZone, len(rawZones))
+	copy(zones, rawZones)
 
 	stdHW26 := metrics.StdHW26
 	scaleNum := metrics.YScaleNum

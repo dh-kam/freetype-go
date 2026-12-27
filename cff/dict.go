@@ -2,6 +2,7 @@ package cff
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -30,6 +31,10 @@ func consumeDictOps(budget *int, n int) error {
 }
 
 func parseDictWithBudget(data []byte, varStore *VariationStore, varCoords []float64, opsBudget *int) (map[int][]float64, error) {
+	return parseDictWithBudgetAndCache(data, varStore, varCoords, opsBudget, nil)
+}
+
+func parseDictWithBudgetAndCache(data []byte, varStore *VariationStore, varCoords []float64, opsBudget *int, blendCache *blendVectorCache) (map[int][]float64, error) {
 	if opsBudget == nil {
 		budget := maxCFFDictOps
 		opsBudget = &budget
@@ -66,25 +71,32 @@ func parseDictWithBudget(data []byte, varStore *VariationStore, varCoords []floa
 					return nil, fmt.Errorf("stack underflow in DICT blend")
 				}
 				nFloat := stack[len(stack)-1]
+				if math.IsNaN(nFloat) || math.IsInf(nFloat, 0) || nFloat <= 0 || nFloat >= float64(math.MaxInt) {
+					return nil, fmt.Errorf("invalid operand count in DICT blend")
+				}
 				n := int(nFloat)
 				if float64(n) != nFloat || n <= 0 {
 					return nil, fmt.Errorf("invalid operand count in DICT blend")
 				}
 				stack = stack[:len(stack)-1]
-				blendVector, ok := varStore.BlendVector(vsIndex, varCoords)
+				k, ok := varStore.ActiveRegionCount(vsIndex)
 				if !ok {
-					k, ok := varStore.ActiveRegionCount(vsIndex)
-					if !ok {
-						return nil, fmt.Errorf("variation store index %d out of range in DICT blend", vsIndex)
-					}
-					blendVector = make([]float64, k)
+					return nil, fmt.Errorf("variation store index %d out of range in DICT blend", vsIndex)
 				}
-				k := len(blendVector)
 				if k <= 0 {
 					return nil, fmt.Errorf("invalid zero region count in DICT blend")
 				}
-				if n <= 0 || n > len(stack)/(k+1) {
+				if n > len(stack)/(k+1) {
 					return nil, fmt.Errorf("stack underflow in DICT blend")
+				}
+				if blendCache == nil {
+					blendCache = newBlendVectorCache(varStore, varCoords)
+				}
+				blendVector, err := blendCache.blendVector(vsIndex, func(cost int) error {
+					return consumeDictOps(opsBudget, cost)
+				})
+				if err != nil {
+					return nil, err
 				}
 				if err := consumeDictOps(opsBudget, n*(k+1)); err != nil {
 					return nil, err
@@ -105,6 +117,9 @@ func parseDictWithBudget(data []byte, varStore *VariationStore, varCoords []floa
 				v, err := dictUint(stack, 0, "Private DICT vsindex")
 				if err != nil {
 					return nil, err
+				}
+				if v > math.MaxInt {
+					return nil, fmt.Errorf("Private DICT vsindex out of range")
 				}
 				vsIndex = int(v)
 			}

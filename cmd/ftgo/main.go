@@ -160,7 +160,7 @@ func getBBox(outline api.Outline) (minX, minY, maxX, maxY int32) {
 }
 
 func readBoundedFontFile(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
+	f, err := openRegularFontFile(path)
 	if err != nil {
 		return nil, err
 	}

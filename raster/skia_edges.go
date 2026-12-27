@@ -89,7 +89,7 @@ func (r *SkiaSuperScanRasterizer) Render(outline api.Outline, bitmap api.Bitmap)
 		return nil
 	}
 	if bitmap.GetPixelMode() != api.MODE_GRAY {
-		if r.monoFallback != nil {
+		if r != nil && r.monoFallback != nil {
 			return r.monoFallback.Render(outline, bitmap)
 		}
 		fb := NewSmoothRasterizer()
@@ -333,7 +333,10 @@ func (r *SkiaSuperScanRasterizer) RenderFloat(pts [][2]float32, tags []byte, con
 	}
 
 	if isConvex && len(list) >= 2 && irTop >= 0 {
-		skAAAWalkConvexEdges(&headEdge, &blitter, startY, stopY, leftBound, rightBound, isUsingMask)
+		if err := skAAAWalkConvexEdges(&headEdge, &blitter, startY, stopY, leftBound, rightBound, isUsingMask); err != nil {
+			blitter.flush()
+			return err
+		}
 	} else {
 		skipIntersect := skPathPointCount(pts, tags, contours) > (stopY-startY)*2
 		if err := skAAAWalkEdges(&headEdge, &tailEdge, &blitter, startY, stopY, leftBound, rightBound, isUsingMask, skipIntersect); err != nil {
@@ -472,11 +475,11 @@ func skFixedFloorToInt(x int32) int {
 }
 
 func skFixedCeilToInt(x int32) int {
-	return int((x + skFixed1 - 1) >> 16)
+	return int((int64(x) + int64(skFixed1) - 1) >> 16)
 }
 
 func skFixedRoundToInt(x int32) int {
-	return int((x + skFixedHalf) >> 16)
+	return int((int64(x) + int64(skFixedHalf)) >> 16)
 }
 
 func skFixedFloorToFixed(x int32) int32 {

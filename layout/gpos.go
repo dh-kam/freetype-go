@@ -32,6 +32,9 @@ type gposCache struct {
 	lookupMarkMark     map[*LookupTable][]parsedMarkMarkSubtable
 	lookupContext      map[*LookupTable][]parsedContextSubtable
 	lookupChainContext map[*LookupTable][]parsedContextSubtable
+
+	scriptLookups map[uint32][]int
+	hasKern       map[uint32]bool
 }
 
 type gposSession struct {
@@ -268,9 +271,37 @@ func (g *GPOS) ensureCacheLocked() *gposCache {
 			lookupMarkMark:     make(map[*LookupTable][]parsedMarkMarkSubtable),
 			lookupContext:      make(map[*LookupTable][]parsedContextSubtable),
 			lookupChainContext: make(map[*LookupTable][]parsedContextSubtable),
+			scriptLookups:      make(map[uint32][]int),
+			hasKern:            make(map[uint32]bool),
 		}
 	}
 	return g.cache
+}
+
+func (g *GPOS) getDefaultScriptLookups(scriptTag uint32, opsLeft *int) ([]int, bool) {
+	g.cacheMu.RLock()
+	if g.cache != nil {
+		if lookups, found := g.cache.scriptLookups[scriptTag]; found {
+			g.cacheMu.RUnlock()
+			return lookups, true
+		}
+	}
+	g.cacheMu.RUnlock()
+
+	featureIndices, complete := defaultShapingFeatureIndicesForScriptBudgeted(g.ScriptList, g.FeatureList, g.Data, scriptTag, isDefaultGPOSFeatureTag, opsLeft)
+	if !complete {
+		return nil, false
+	}
+	activeLookups, complete := collectActiveLookupIndices(g.FeatureList, g.Data, featureIndices, len(g.LookupList.Lookups), opsLeft)
+	if complete {
+		g.cacheMu.Lock()
+		c := g.ensureCacheLocked()
+		if len(c.scriptLookups) < maxCachedScriptPlans {
+			c.scriptLookups[scriptTag] = activeLookups
+		}
+		g.cacheMu.Unlock()
+	}
+	return activeLookups, complete
 }
 
 func (g *GPOS) getResolvedExtensionLookup(lookup *LookupTable) (*LookupTable, bool) {
@@ -351,13 +382,21 @@ func (g *GPOS) PositionDetailedInto(glyphs []int, positions []GlyphPosition) {
 	if len(positions) < len(glyphs) {
 		glyphs = glyphs[:len(positions)]
 	}
-	// If we have features, apply them. Otherwise apply all lookups for simple cases.
-	if g.FeatureList != nil && len(g.FeatureList.Features) > 0 {
-		g.PositionFeaturesDetailedInto(glyphs, defaultFeatureIndices(g.ScriptList, g.FeatureList, g.Data), positions)
+	if len(glyphs) == 0 {
 		return
 	}
 
 	session := newGPOSSession(len(glyphs))
+	// If we have features, apply them. Otherwise apply all lookups for simple cases.
+	if g.FeatureList != nil && len(g.FeatureList.Features) > 0 {
+		featureIndices, complete := defaultFeatureIndicesBudgeted(g.ScriptList, g.FeatureList, g.Data, session.opsPtr())
+		if !complete {
+			return
+		}
+		g.positionFeaturesDetailedSessionInto(glyphs, featureIndices, positions, session)
+		return
+	}
+
 	for _, lookup := range g.LookupList.Lookups {
 		if !session.consumeOp() {
 			break
@@ -390,12 +429,22 @@ func (g *GPOS) PositionDefaultDetailedForScript(glyphs []int, scriptTag uint32) 
 // PositionDefaultDetailedForScriptInto applies default-on horizontal GPOS features selected
 // for scriptTag into pre-populated positions (e.g. initialized with hmtx advances).
 func (g *GPOS) PositionDefaultDetailedForScriptInto(glyphs []int, scriptTag uint32, positions []GlyphPosition) {
-	if g == nil || g.LookupList == nil || len(glyphs) == 0 {
+	if g == nil || g.LookupList == nil || g.FeatureList == nil || len(g.FeatureList.Features) == 0 || len(glyphs) == 0 {
 		return
 	}
-	if g.FeatureList != nil && len(g.FeatureList.Features) > 0 {
-		g.PositionFeaturesDetailedInto(glyphs, defaultShapingFeatureIndicesForScript(g.ScriptList, g.FeatureList, g.Data, scriptTag, isDefaultGPOSFeatureTag), positions)
+	if len(positions) < len(glyphs) {
+		glyphs = glyphs[:len(positions)]
 	}
+	session := newGPOSSession(len(glyphs))
+	activeLookups, _ := g.getDefaultScriptLookups(scriptTag, session.opsPtr())
+	for _, lIdx := range activeLookups {
+		if !session.consumeOp() {
+			break
+		}
+		g.applyLookupSession(g.LookupList.Lookups[lIdx], glyphs, positions, session)
+	}
+	finishCursiveAttachments(positions, session.cursiveParent)
+	finishAttachments(positions, session.attachParent)
 }
 
 // PositionDefaultDetailedForRunInto applies default-on horizontal GPOS features
@@ -446,22 +495,23 @@ func (g *GPOS) PositionDefaultDetailedForRunWithLigCompsBudgetInto(glyphs []int,
 			session.opsLeft = *opsBudget
 		}
 	}
+	initialOps := session.opsLeft
 	if session.opsLeft > 0 {
-		featureIndices := defaultShapingFeatureIndicesForScript(g.ScriptList, g.FeatureList, g.Data, scriptTag, isDefaultGPOSFeatureTag)
-		activeLookups, anyActive := collectActiveLookups(g.FeatureList, g.Data, featureIndices, len(g.LookupList.Lookups), session.opsPtr())
-		if anyActive {
-			for i, lookup := range g.LookupList.Lookups {
-				if activeLookups[i] {
-					if !session.consumeOp() {
-						break
-					}
-					g.applyLookupSession(lookup, glyphs, positions, session)
-				}
+		activeLookups, _ := g.getDefaultScriptLookups(scriptTag, session.opsPtr())
+		for _, lIdx := range activeLookups {
+			if !session.consumeOp() {
+				break
 			}
+			g.applyLookupSession(g.LookupList.Lookups[lIdx], glyphs, positions, session)
 		}
 	}
 	if opsBudget != nil {
-		*opsBudget = session.opsLeft
+		consumed := initialOps - session.opsLeft
+		if consumed >= *opsBudget {
+			*opsBudget = 0
+		} else if consumed > 0 {
+			*opsBudget -= consumed
+		}
 	}
 	finishCursiveAttachments(positions, session.cursiveParent)
 	if dir == DirRTL {
@@ -496,20 +546,58 @@ func (g *GPOS) HasKernFeatureForScript(scriptTag uint32) bool {
 	if g == nil || g.LookupList == nil || g.FeatureList == nil || len(g.FeatureList.Features) == 0 {
 		return false
 	}
-	const tagKern uint32 = 0x6b65726e
-	indices := defaultShapingFeatureIndicesForScript(g.ScriptList, g.FeatureList, g.Data, scriptTag, isDefaultGPOSFeatureTag)
-	for _, fIdx := range indices {
-		if fIdx < 0 || fIdx >= len(g.FeatureList.Features) {
-			continue
-		}
-		if g.FeatureList.Features[fIdx].Tag != tagKern {
-			continue
-		}
-		if g.FeatureList.featureHasLookups(g.Data, fIdx) {
-			return true
+	g.cacheMu.RLock()
+	if g.cache != nil {
+		if hasKern, found := g.cache.hasKern[scriptTag]; found {
+			g.cacheMu.RUnlock()
+			return hasKern
 		}
 	}
-	return false
+	g.cacheMu.RUnlock()
+
+	const tagKern uint32 = 0x6b65726e
+	budget := minLayoutOpBudget
+	indices, complete := defaultShapingFeatureIndicesForScriptBudgeted(g.ScriptList, g.FeatureList, g.Data, scriptTag, isDefaultGPOSFeatureTag, &budget)
+	hasKern := false
+	if complete {
+		var seenFeatOff map[int]struct{}
+		if len(indices) > 1 {
+			seenFeatOff = make(map[int]struct{})
+		}
+		for _, fIdx := range indices {
+			if !consumeOpPtr(&budget) {
+				complete = false
+				break
+			}
+			if fIdx < 0 || fIdx >= len(g.FeatureList.Features) {
+				continue
+			}
+			if g.FeatureList.Features[fIdx].Tag != tagKern {
+				continue
+			}
+			fOff := g.FeatureList.Features[fIdx].Offset
+			if seenFeatOff != nil {
+				if _, dup := seenFeatOff[fOff]; dup {
+					continue
+				}
+				seenFeatOff[fOff] = struct{}{}
+			}
+			if g.FeatureList.featureHasLookups(g.Data, fIdx) {
+				hasKern = true
+				break
+			}
+		}
+	}
+
+	if complete {
+		g.cacheMu.Lock()
+		c := g.ensureCacheLocked()
+		if len(c.hasKern) < maxCachedScriptPlans {
+			c.hasKern[scriptTag] = hasKern
+		}
+		g.cacheMu.Unlock()
+	}
+	return hasKern
 }
 
 func (g *GPOS) PositionFeatures(glyphs []int, featureIndices []int) []api.Vector {
@@ -532,18 +620,21 @@ func (g *GPOS) PositionFeaturesDetailedInto(glyphs []int, featureIndices []int, 
 	if len(positions) < len(glyphs) {
 		glyphs = glyphs[:len(positions)]
 	}
+	if len(glyphs) == 0 {
+		return
+	}
 
 	session := newGPOSSession(len(glyphs))
-	activeLookups, anyActive := collectActiveLookups(g.FeatureList, g.Data, featureIndices, len(g.LookupList.Lookups), session.opsPtr())
-	if anyActive {
-		for i, lookup := range g.LookupList.Lookups {
-			if activeLookups[i] {
-				if !session.consumeOp() {
-					break
-				}
-				g.applyLookupSession(lookup, glyphs, positions, session)
-			}
+	g.positionFeaturesDetailedSessionInto(glyphs, featureIndices, positions, session)
+}
+
+func (g *GPOS) positionFeaturesDetailedSessionInto(glyphs []int, featureIndices []int, positions []GlyphPosition, session *gposSession) {
+	activeLookups, _ := collectActiveLookupIndices(g.FeatureList, g.Data, featureIndices, len(g.LookupList.Lookups), session.opsPtr())
+	for _, lIdx := range activeLookups {
+		if !session.consumeOp() {
+			break
 		}
+		g.applyLookupSession(g.LookupList.Lookups[lIdx], glyphs, positions, session)
 	}
 	finishCursiveAttachments(positions, session.cursiveParent)
 	finishAttachments(positions, session.attachParent)

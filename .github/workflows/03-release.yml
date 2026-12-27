@@ -45,6 +45,10 @@ jobs:
             echo "Invalid release tag: $INPUT_TAG" >&2
             exit 1
           fi
+          if [ -n "$INPUT_PREV" ] && [[ ! "$INPUT_PREV" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid previous release tag: $INPUT_PREV" >&2
+            exit 1
+          fi
           if [ -n "$INPUT_SHA" ] && [[ ! "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "Invalid commit SHA: $INPUT_SHA" >&2
             exit 1
@@ -54,13 +58,13 @@ jobs:
           echo "sha=$INPUT_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Checkout Release Tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ steps.meta.outputs.tag }}
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
           cache: true
@@ -119,10 +123,12 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          TARGET_SHA="${INPUT_SHA:-$(git rev-parse "${TAG}^{commit}")}"
+          TARGET_SHA="${INPUT_SHA:-$(git rev-parse "refs/tags/${TAG}^{commit}")}"
           PREV="$PREV_TAG"
           if [ -z "$PREV" ]; then
             PREV="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
+          else
+            git rev-parse --verify "refs/tags/${PREV}^{commit}" >/dev/null
           fi
 
           NOTES_FILE="_release_stage/release-notes.md"
@@ -130,11 +136,11 @@ jobs:
             echo "## What's Changed"
             echo ""
             if [ -n "$PREV" ]; then
-              git log "${PREV}..${TAG}" --no-merges --format='- %s (`%h`)'
+              git log "refs/tags/${PREV}..refs/tags/${TAG}" --no-merges --format='- %s (`%h`)' --
               echo ""
               echo "**Full Changelog**: https://github.com/${REPO}/compare/${PREV}...${TAG}"
             else
-              git log "${TAG}" -n 20 --no-merges --format='- %s (`%h`)'
+              git log "refs/tags/${TAG}" -n 20 --no-merges --format='- %s (`%h`)' --
             fi
             echo ""
             echo "## Live WASM Demo"

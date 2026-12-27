@@ -120,9 +120,22 @@ func TestOutlineScaleTranslateAndAccessors(t *testing.T) {
 
 func TestOutlineNilSafetyRoundingAndSaturation(t *testing.T) {
 	var nilOutline *Outline
+	if nilOutline.GetPoints() != nil || nilOutline.GetTags() != nil || nilOutline.GetContours() != nil || nilOutline.GetFlags() != 0 || nilOutline.Clone() != nil {
+		t.Fatal("nil Outline getters/Clone returned unexpected non-zero values")
+	}
 	nilOutline.Scale(1<<16, 1<<16)
 	nilOutline.Translate(10, 20)
 	nilOutline.Transform(&api.Matrix{XX: 1 << 16, YY: 1 << 16})
+
+	var nilBitmap *Bitmap
+	if nilBitmap.GetRows() != 0 || nilBitmap.GetWidth() != 0 || nilBitmap.GetPitch() != 0 ||
+		nilBitmap.GetBuffer() != nil || nilBitmap.GetPixelMode() != 0 ||
+		nilBitmap.GetLeft() != 0 || nilBitmap.GetTop() != 0 ||
+		nilBitmap.HasPlacement() || nilBitmap.IsPackedMono() || nilBitmap.Clone() != nil {
+		t.Fatal("nil Bitmap getters/Clone returned unexpected non-zero values")
+	}
+	nilBitmap.SetPlacement(1, 2)
+	nilBitmap.SetPixelMode(api.MODE_GRAY)
 
 	// Rounding in Transform: 1 * 0.5 -> 1, -1 * 0.5 -> -1.
 	rounded := &Outline{

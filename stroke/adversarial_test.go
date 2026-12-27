@@ -284,4 +284,24 @@ func TestStroker_HardeningNilRaceRadiusClampingBackwardsContoursAndOutputCap(t *
 	if _, err := shared.Stroke(&Outline{Points: hugePts, Tags: hugeTags, Contours: []int{hugeN - 1}}, 64); !errors.Is(err, ErrStrokeOutputLimit) {
 		t.Fatalf("expected ErrStrokeOutputLimit, got %v", err)
 	}
+
+	// 6. L-2: Outline.Transform and Scale with MinInt32*MinInt32 + MinInt32*MinInt32
+	// must not overflow int64 to negative before clamping.
+	minMat := &Outline{Points: []api.Vector{{X: math.MinInt32, Y: math.MinInt32}}}
+	minMat.Transform(&api.Matrix{
+		XX: math.MinInt32,
+		XY: math.MinInt32,
+		YX: math.MinInt32,
+		YY: math.MinInt32,
+	})
+	if minMat.Points[0].X != math.MaxInt32 || minMat.Points[0].Y != math.MaxInt32 {
+		t.Fatalf("Transform(MinInt32*MinInt32 + MinInt32*MinInt32) overflowed: got %+v, want {%d %d}",
+			minMat.Points[0], math.MaxInt32, math.MaxInt32)
+	}
+	minScale := &Outline{Points: []api.Vector{{X: math.MinInt32, Y: math.MinInt32}}}
+	minScale.Scale(math.MinInt32, math.MinInt32)
+	if minScale.Points[0].X != math.MaxInt32 || minScale.Points[0].Y != math.MaxInt32 {
+		t.Fatalf("Scale(MinInt32, MinInt32) overflowed: got %+v, want {%d %d}",
+			minScale.Points[0], math.MaxInt32, math.MaxInt32)
+	}
 }

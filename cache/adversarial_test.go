@@ -418,3 +418,117 @@ func TestManager_GlyphCacheByteBudgetEvictionAndOversizedSkip(t *testing.T) {
 		t.Fatalf("GlyphCacheBytes() after shrink = %d, want <= %d", got, 4*1024)
 	}
 }
+
+func TestCache_TypedNilOutlineAndBitmapDoNotPanic(t *testing.T) {
+	var typedNilCoreOutline *core.Outline
+	var typedNilCoreBitmap *core.Bitmap
+	var typedNilCustomOutline *customOutline
+	var typedNilCustomBitmap *customBitmap
+
+	cases := []*Glyph{
+		{Outline: typedNilCoreOutline, Bitmap: typedNilCoreBitmap},
+		{Outline: typedNilCustomOutline, Bitmap: typedNilCustomBitmap},
+	}
+
+	m := NewManager(4, 4, 8)
+	for i, g := range cases {
+		if got := estimateGlyphBytes(g); got != 128 {
+			t.Fatalf("case %d: estimateGlyphBytes(typed-nil) = %d, want 128", i, got)
+		}
+		cloned := g.Clone()
+		if cloned == nil || cloned.Outline != nil || cloned.Bitmap != nil {
+			t.Fatalf("case %d: Clone(typed-nil) = %+v, want nil Outline/Bitmap", i, cloned)
+		}
+		req := GlyphRequest{SizeID: "typed-nil", GlyphIndex: i}
+		m.AddGlyph(req, g)
+		if _, ok := m.LookupGlyph(req); !ok {
+			t.Fatalf("case %d: LookupGlyph failed after AddGlyph with typed-nil fields", i)
+		}
+	}
+}
+
+type typedNilSlotFace struct {
+	sizeAwareTestFace
+}
+
+func (f *typedNilSlotFace) LoadGlyph(glyphIndex int, loadFlags int) (api.GlyphSlot, error) {
+	var nilSlot *sizeAwareTestSlot
+	return nilSlot, nil
+}
+
+func TestCache_TypedNilFaceAndGlyphSlotDoNotPanic(t *testing.T) {
+	var typedNilFace *sizeAwareTestFace
+	var typedNilSlot *sizeAwareTestSlot
+	m := NewManager(2, 2, 4)
+
+	// 1. AddFace / LookupFace / LookupFaceOrLoad reject typed-nil api.Face.
+	m.AddFace("typed-nil", typedNilFace)
+	if _, ok := m.LookupFace("typed-nil"); ok {
+		t.Fatal("AddFace stored typed-nil api.Face")
+	}
+	m.faceCache.Add("injected-typed-nil", api.Face(typedNilFace))
+	if _, ok := m.LookupFace("injected-typed-nil"); ok {
+		t.Fatal("LookupFace returned typed-nil api.Face")
+	}
+	m.faceCache.Remove("injected-typed-nil") // eviction callback must ignore typed-nil safely
+
+	if _, err := m.LookupFaceOrLoad("req-typed-nil", func(FaceID) (api.Face, error) {
+		return typedNilFace, nil
+	}); err != ErrNilFace {
+		t.Fatalf("LookupFaceOrLoad(typed-nil) err = %v, want ErrNilFace", err)
+	}
+
+	// 2. AddSize / LookupSize / LookupSizeOrCreate / Size.Activate reject typed-nil api.Face.
+	req := SizeRequest{FaceID: "f", Width: 16, Height: 16}
+	m.AddSize(req, &Size{Request: req, Face: typedNilFace})
+	if _, ok := m.LookupSize(req); ok {
+		t.Fatal("AddSize stored Size with typed-nil Face")
+	}
+	m.sizeCache.Add(req, &Size{Request: req, Face: typedNilFace, manager: m})
+	if _, ok := m.LookupSize(req); ok {
+		t.Fatal("LookupSize returned Size with typed-nil Face")
+	}
+	m.sizeCache.Remove(req)
+
+	if err := (&Size{Request: req, Face: typedNilFace, manager: m}).Activate(); err != ErrNilFace {
+		t.Fatalf("Size.Activate(typed-nil, with manager) err = %v, want ErrNilFace", err)
+	}
+	if err := (&Size{Request: req, Face: typedNilFace}).Activate(); err != ErrNilFace {
+		t.Fatalf("Size.Activate(typed-nil, nil manager) err = %v, want ErrNilFace", err)
+	}
+	if _, err := m.LookupSizeOrCreate(req, typedNilFace); err != ErrNilFace {
+		t.Fatalf("LookupSizeOrCreate(typed-nil) err = %v, want ErrNilFace", err)
+	}
+
+	// 3. LookupGlyphForSize / LookupGlyphOrLoad reject typed-nil api.Face and fall back when Size has typed-nil Face.
+	if _, err := m.LookupGlyphForSize(&Size{Request: req, Face: typedNilFace}, 1, api.LoadDefault); err != ErrNilSize {
+		t.Fatalf("LookupGlyphForSize(typed-nil Face) err = %v, want ErrNilSize", err)
+	}
+	if _, err := m.LookupGlyphOrLoad(GlyphRequest{SizeID: req, GlyphIndex: 1}, typedNilFace); err != ErrNilFace {
+		t.Fatalf("LookupGlyphOrLoad(typed-nil Face) err = %v, want ErrNilFace", err)
+	}
+	if _, err := m.LookupGlyphOrLoad(GlyphRequest{SizeID: &Size{Request: req, Face: typedNilFace}, GlyphIndex: 1}, typedNilFace); err != ErrNilFace {
+		t.Fatalf("LookupGlyphOrLoad(*Size with typed-nil Face) err = %v, want ErrNilFace", err)
+	}
+
+	realFace := &sizeAwareTestFace{slot: &sizeAwareTestSlot{}}
+	gFallback, err := m.LookupGlyphOrLoad(GlyphRequest{SizeID: Size{Request: req, Face: typedNilFace}, GlyphIndex: 1}, realFace)
+	if err != nil || gFallback == nil || gFallback.Metrics.Width != 16*64 {
+		t.Fatalf("LookupGlyphOrLoad fallback from typed-nil Size.Face failed: g=%+v err=%v", gFallback, err)
+	}
+
+	// 4. Typed-nil api.GlyphSlot from LoadGlyph or direct glyphFromSlot must not panic.
+	slotFace := &typedNilSlotFace{sizeAwareTestFace: sizeAwareTestFace{width: 20, height: 20}}
+	gNilSlot, err := m.LookupGlyphOrLoad(GlyphRequest{SizeID: "nil-slot-size", GlyphIndex: 2}, slotFace)
+	if err != nil || gNilSlot == nil {
+		t.Fatalf("LookupGlyphOrLoad with typed-nil GlyphSlot failed: g=%+v err=%v", gNilSlot, err)
+	}
+	if gNilSlot.Advance.X != 20*64 {
+		t.Fatalf("expected fallback Advance.X = %d from GetGlyphMetrics, got %d", 20*64, gNilSlot.Advance.X)
+	}
+
+	gEmpty := glyphFromSlot(typedNilFace, 1, typedNilSlot)
+	if gEmpty == nil || gEmpty.Outline != nil || gEmpty.Bitmap != nil || gEmpty.HasMetrics {
+		t.Fatalf("glyphFromSlot(typedNilFace, typedNilSlot) = %+v, want empty Glyph", gEmpty)
+	}
+}

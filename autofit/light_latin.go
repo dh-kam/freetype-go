@@ -19,8 +19,8 @@ func afComputeDir(dx, dy int32) afDir {
 	if dx == 0 && dy == 0 {
 		return afDirNone
 	}
-	adx := abs(dx)
-	ady := abs(dy)
+	adx := absDiff32(dx, 0)
+	ady := absDiff32(dy, 0)
 	// Match FreeType afhints.c af_direction_compute:
 	// "value 14 is heuristic, corresponding to approx. 4.1 degrees".
 	if adx > 14*ady {
@@ -237,8 +237,8 @@ func afReloadPointsFU(points []api.Vector, tags []byte, contours []int, upm int3
 	u := make([]int, nPts)
 	v := make([]int, nPts)
 
-	nearLimit := (20 * upm) / 2048
-	nearLimit2 := 2*nearLimit - 1
+	nearLimit := int32((int64(20) * int64(upm)) / 2048)
+	nearLimit2 := int32(int64(2)*int64(nearLimit) - 1)
 
 	start := 0
 	for _, end := range contours {
@@ -382,6 +382,9 @@ func afReloadPointsFU(points []api.Vector, tags []byte, contours []int, upm int3
 }
 
 func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, size int32, blueZones []LightBlueZone, stdHW26, stdHWFU, maxHWFU, upm, yScaleFix int32, origFU []api.Vector, useLatinAnchor bool) error {
+	if len(blueZones) > maxLightBlueZones {
+		blueZones = blueZones[:maxLightBlueZones]
+	}
 	nPts := len(points)
 	origY := make([]int32, nPts)
 	for i, p := range points {
@@ -404,14 +407,14 @@ func hintLightOutlineFreeType(points []api.Vector, tags []byte, contours []int, 
 	isWeak := make([]bool, nPts)
 	// FreeType afhints.c af_glyph_hints_reload: near_limit = 20 * upm / 2048,
 	// tested with Manhattan distance |dx| + |dy| <= near_limit in FUnits.
-	var nearLimit int32
+	var nearLimit int64
 	if useFU {
-		nearLimit = (20 * upm) / 2048
+		nearLimit = (int64(20) * int64(upm)) / 2048
 	} else {
-		nearLimit = (size * 5) / 8
+		nearLimit = (int64(size) * 5) / 8
 	}
 	isNearDist := func(a, b int) bool {
-		return abs(geomPts[b].X-geomPts[a].X)+abs(geomPts[b].Y-geomPts[a].Y) < nearLimit
+		return absDiff32(geomPts[b].X, geomPts[a].X)+absDiff32(geomPts[b].Y, geomPts[a].Y) < nearLimit
 	}
 
 	start = 0
@@ -1195,6 +1198,9 @@ func matchAFBlueZonesFU(edges []afLightEdge, blueZones []LightBlueZone, upm, ySc
 	if len(blueZones) == 0 {
 		return
 	}
+	if len(blueZones) > maxLightBlueZones {
+		blueZones = blueZones[:maxLightBlueZones]
+	}
 	initBestDist := afMulFix16(upm/40, yScaleFix)
 	if initBestDist > 32 {
 		initBestDist = 32
@@ -1744,7 +1750,7 @@ func linkAFHorizontalSegmentsFU(segs []afLightSeg, upm, maxWidthFU int32, majorD
 		segs[i].serif = -1
 	}
 
-	lenThreshold := (8 * upm) / 2048
+	lenThreshold := (int64(8) * int64(upm)) / 2048
 	if lenThreshold < 1 {
 		lenThreshold = 1
 	}
@@ -1760,7 +1766,7 @@ func linkAFHorizontalSegmentsFU(segs []afLightSeg, upm, maxWidthFU int32, majorD
 			if segs[i].dir+segs[j].dir != 0 {
 				continue
 			}
-			dist := int64(segs[j].posFU - segs[i].posFU)
+			dist := int64(segs[j].posFU) - int64(segs[i].posFU)
 			if dist <= 0 {
 				continue
 			}
@@ -1772,7 +1778,7 @@ func linkAFHorizontalSegmentsFU(segs []afLightSeg, upm, maxWidthFU int32, majorD
 			if segs[j].maxX < hiX {
 				hiX = segs[j].maxX
 			}
-			overlap := hiX - loX
+			overlap := int64(hiX) - int64(loX)
 			if overlap < lenThreshold {
 				continue
 			}
@@ -1787,7 +1793,7 @@ func linkAFHorizontalSegmentsFU(segs []afLightSeg, upm, maxWidthFU int32, majorD
 			} else {
 				distDemerit = dist
 			}
-			score := distDemerit + lenScore/int64(overlap)
+			score := distDemerit + lenScore/overlap
 			if score < segs[i].linkScore {
 				segs[i].linkScore = score
 				segs[i].link = j
@@ -1821,7 +1827,20 @@ func linkAFHorizontalSegments(segs []afLightSeg, maxStemW, maxSerifW, lenThresho
 	// Scale-invariant inverse-overlap penalty matching FreeType aflatin.c
 	// (~3000/2048^2 * em26^2 = em26^2 / 1400 so dist + lenScore/overlap is scale-invariant).
 	em26 := int64(size) * 64
-	lenScore := (em26 * em26) / 1400
+	var lenScore int64
+	const maxSafeEm26 = 3_000_000_000 // em26*em26 <= 9e18 < math.MaxInt64
+	if em26 > 0 {
+		if em26 <= maxSafeEm26 {
+			lenScore = (em26 * em26) / 1400
+		} else {
+			f := (float64(em26) * float64(em26)) / 1400.0
+			if f >= float64(int64(1)<<58) {
+				lenScore = int64(1) << 58
+			} else {
+				lenScore = int64(f)
+			}
+		}
+	}
 
 	for i := 0; i < n; i++ {
 		if segs[i].isTop {
@@ -1831,8 +1850,8 @@ func linkAFHorizontalSegments(segs []afLightSeg, maxStemW, maxSerifW, lenThresho
 			if !segs[j].isTop {
 				continue
 			}
-			dist := segs[j].pos - segs[i].pos
-			if dist <= 0 || dist > maxStemW {
+			dist := int64(segs[j].pos) - int64(segs[i].pos)
+			if dist <= 0 || dist > int64(maxStemW) {
 				continue
 			}
 			// Require horizontal X-overlap >= lenThreshold (AF_LATIN_CONSTANT(metrics, 8)).
@@ -1844,11 +1863,11 @@ func linkAFHorizontalSegments(segs []afLightSeg, maxStemW, maxSerifW, lenThresho
 			if segs[j].maxX < hiX {
 				hiX = segs[j].maxX
 			}
-			overlap := hiX - loX
-			if overlap < lenThreshold {
+			overlap := int64(hiX) - int64(loX)
+			if overlap < int64(lenThreshold) || overlap <= 0 {
 				continue
 			}
-			score := int64(dist) + lenScore/int64(overlap)
+			score := dist + lenScore/overlap
 			if score < bestScore[i] {
 				bestScore[i] = score
 				segs[i].link = j
@@ -2082,6 +2101,9 @@ func computeAFHorizontalEdges(segs []afLightSeg, edgeDistThresh int32, useFU boo
 func matchAFBlueZones(edges []afLightEdge, blueZones []LightBlueZone, size, yScaleFix int32, useFU bool) {
 	if len(blueZones) == 0 {
 		return
+	}
+	if len(blueZones) > maxLightBlueZones {
+		blueZones = blueZones[:maxLightBlueZones]
 	}
 	blueThresh := (size * 64) / 40
 	if blueThresh < 10 {

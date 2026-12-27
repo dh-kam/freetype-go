@@ -311,3 +311,102 @@ func TestNormalizeLineVector_ExtremeInt32CoordinatesNoOverflow(t *testing.T) {
 		t.Fatalf("normalizeLineVector vertical = %+v, want {X:0 Y:-16384}", vert)
 	}
 }
+
+func TestExecutionEnv_ResetRunStatePreservesBuffersAndResetsRuntimeState(t *testing.T) {
+	sys := core.NewSystem()
+	ctx := NewContext(sys)
+	defer ctx.Free()
+
+	ctx.Prepare(128, 256, 32768, 24, 24)
+	ctx.CVT = make([]int32, 32768)
+	funcs := map[int32][]byte{1: {0x2D}}
+	instrs := map[int32][]byte{0x28: {0x2D}}
+	ctx.Functions = funcs
+	ctx.Instructions = instrs
+
+	stackPtr := &ctx.Stack[0]
+	storagePtr := &ctx.Storage[0]
+	cvtPtr := &ctx.CVT[0]
+	twilightPtr := &ctx.Zones[0].Points[0]
+
+	// Dirty all per-glyph execution state.
+	ctx.Stack[0] = 111
+	ctx.Stack[1] = 222
+	ctx.StackTop = 2
+	ctx.CallStack = append(ctx.CallStack, CallRecord{ReturnIP: 7, ReturnCode: []byte{0x18}, Repeat: 3})
+	ctx.Code = []byte{0x18, 0x18}
+	ctx.IP = 1
+	ctx.steps = 99
+	ctx.pendingErr = ErrStackOverflow
+	ctx.iupXCalled = true
+	ctx.iupYCalled = true
+	ctx.IsComposite = true
+	ctx.ZP0, ctx.ZP1, ctx.ZP2 = 0, 0, 0
+	ctx.RP0, ctx.RP1, ctx.RP2 = 4, 5, 6
+	ctx.RefPoint = api.Vector{X: 10, Y: 20}
+	ctx.Zones[1] = makeTestZone(4)
+	ctx.GS.AutoFlip = false
+	ctx.GS.Loop = 9
+	ctx.GS.RoundState = 5
+	ctx.GS.ScanControl = true
+	ctx.GS.ScanType = 4
+	ctx.GS.ProjVector = api.Vector{X: 0, Y: 0x4000}
+	ctx.GS.FreeVector = api.Vector{X: 0, Y: 0x4000}
+	ctx.GS.DualVector = api.Vector{X: 0, Y: 0x4000}
+	ctx.GS.BackwardCompatibility = true
+
+	ctx.ResetRunState()
+
+	// Buffers and function tables must be preserved without reallocation.
+	if &ctx.Stack[0] != stackPtr || len(ctx.Stack) != 32768 {
+		t.Fatal("ResetRunState reallocated or resized Stack")
+	}
+	if &ctx.Storage[0] != storagePtr || len(ctx.Storage) != 256 {
+		t.Fatal("ResetRunState reallocated or resized Storage")
+	}
+	if &ctx.CVT[0] != cvtPtr || len(ctx.CVT) != 32768 {
+		t.Fatal("ResetRunState reallocated or resized CVT")
+	}
+	if &ctx.Zones[0].Points[0] != twilightPtr || len(ctx.Zones[0].Points) != 128 {
+		t.Fatal("ResetRunState reallocated or resized Twilight Zone")
+	}
+	if len(ctx.Functions) != 1 || len(ctx.Instructions) != 1 {
+		t.Fatal("ResetRunState replaced Functions/Instructions maps")
+	}
+
+	// Runtime state must be cleanly reset.
+	if ctx.StackTop != 0 || ctx.Stack[0] != 0 || ctx.Stack[1] != 0 {
+		t.Fatalf("Stack not reset: top=%d vals=%v", ctx.StackTop, ctx.Stack[:2])
+	}
+	if len(ctx.CallStack) != 0 || ctx.CallStack[:cap(ctx.CallStack)][0].ReturnCode != nil {
+		t.Fatal("CallStack not cleared by ResetRunState")
+	}
+	if ctx.Code != nil || ctx.IP != 0 || ctx.steps != 0 || ctx.pendingErr != nil {
+		t.Fatalf("execution counters not reset: code=%v ip=%d steps=%d err=%v", ctx.Code, ctx.IP, ctx.steps, ctx.pendingErr)
+	}
+	if ctx.iupXCalled || ctx.iupYCalled || ctx.IsComposite {
+		t.Fatal("iup/composite flags not reset")
+	}
+	if ctx.ZP0 != 1 || ctx.ZP1 != 1 || ctx.ZP2 != 1 || ctx.RP0 != 0 || ctx.RP1 != 0 || ctx.RP2 != 0 {
+		t.Fatal("zone/reference pointers not reset")
+	}
+	if ctx.Zones[1].Points != nil {
+		t.Fatal("Zones[1] not cleared by ResetRunState")
+	}
+	if !ctx.GS.AutoFlip || ctx.GS.Loop != 1 || ctx.GS.RoundState != 1 || ctx.GS.ScanControl || ctx.GS.BackwardCompatibility {
+		t.Fatalf("GS not reset to defaults: %+v", *ctx.GS)
+	}
+	if ctx.GS.ProjVector != (api.Vector{X: 0x4000, Y: 0}) ||
+		ctx.GS.FreeVector != (api.Vector{X: 0x4000, Y: 0}) ||
+		ctx.GS.DualVector != (api.Vector{X: 0x4000, Y: 0}) {
+		t.Fatalf("GS vectors not reset: %+v", *ctx.GS)
+	}
+
+	// Verify zero heap allocations per ResetRunState call.
+	allocs := testing.AllocsPerRun(50, func() {
+		ctx.ResetRunState()
+	})
+	if allocs != 0 {
+		t.Fatalf("ResetRunState allocated %v times, want 0", allocs)
+	}
+}

@@ -20,16 +20,18 @@ var ErrCellOverflow = errors.New("raster: smooth cell buffer overflow")
 var ErrBitmapTooLarge = errors.New("raster: bitmap dimensions exceed safe limit")
 
 const (
-	maxPooledCells        = 65536
-	maxPooledYCells       = 8192
-	maxPooledRowWidth     = 8192
-	smallRowCellLimit     = 32
-	initialPooledCells    = 2048
-	initialPooledRows     = 256
-	maxSmoothCells        = 1 << 20 // 1,048,576 cells (~16 MiB)
-	maxRasterBitmapDim    = 32767
-	maxRasterBitmapBytes  = 64 << 20 // 64 MiB (allows up to 8192x8192 grayscale)
-	maxRasterBitmapPixels = 64 << 20
+	maxPooledCells           = 65536
+	maxPooledYCells          = 8192
+	maxPooledRowWidth        = 8192
+	smallRowCellLimit        = 32
+	initialPooledCells       = 2048
+	initialPooledRows        = 256
+	maxSmoothCells           = 1 << 20  // 1,048,576 cells (~16 MiB)
+	maxCumulativeSmoothCells = 16 << 20 // 16,777,216 cells across band splits
+	maxBandIterations        = 4096
+	maxRasterBitmapDim       = 32767
+	maxRasterBitmapBytes     = 64 << 20 // 64 MiB (allows up to 8192x8192 grayscale)
+	maxRasterBitmapPixels    = 64 << 20
 )
 
 type validatedBitmap struct {
@@ -245,11 +247,12 @@ type TWorker struct {
 
 	x, y int32 // current point in 26.6 fixed-point
 
-	MinEy, MaxEy int
-	MinEx, MaxEx int
-	totalRows    int
-	maxCells     int
-	overflow     bool
+	MinEy, MaxEy       int
+	MinEx, MaxEx       int
+	totalRows          int
+	maxCells           int
+	maxCumulativeCells int64
+	overflow           bool
 
 	PixelMode uint8
 	XScale    int
@@ -373,6 +376,7 @@ func (r *SmoothRasterizer) Render(outline api.Outline, bitmap api.Bitmap) error 
 		core.OutlineFlags(outline)&core.OutlineOverlap != 0 &&
 		width <= 0x7fff/overlapScale &&
 		rows <= maxRasterBitmapDim/overlapScale &&
+		uint64(width)*uint64(rows) <= maxRasterBitmapPixels/(overlapScale*overlapScale) &&
 		!r.overlapRenderDisabled.Load() {
 		return r.renderOverlap(outline, bitmap)
 	}
@@ -466,6 +470,13 @@ func (w *TWorker) cellLimit() int {
 	return maxSmoothCells
 }
 
+func (w *TWorker) cumulativeCellLimit() int64 {
+	if w.maxCumulativeCells > 0 {
+		return w.maxCumulativeCells
+	}
+	return maxCumulativeSmoothCells
+}
+
 func (w *TWorker) resetCells() {
 	if w.touchedMinY <= w.touchedMaxY {
 		lo := w.touchedMinY
@@ -506,8 +517,15 @@ func (w *TWorker) renderBands(outline api.Outline, sweepBand func(*TWorker)) err
 	top := 0
 	bands[0] = yBand{min: 0, max: rows}
 	splitOccurred := false
+	iterations := 0
+	var totalCells int64
+	cumulativeLimit := w.cumulativeCellLimit()
 
 	for top >= 0 {
+		iterations++
+		if iterations > maxBandIterations {
+			return ErrCellOverflow
+		}
 		band := bands[top]
 		top--
 
@@ -517,6 +535,10 @@ func (w *TWorker) renderBands(outline api.Outline, sweepBand func(*TWorker)) err
 
 		if err := decomposeOutline(w, outline); err != nil {
 			return err
+		}
+		totalCells += int64(w.NumCells)
+		if totalCells > cumulativeLimit {
+			return ErrCellOverflow
 		}
 		if !w.overflow {
 			if w.NumCells > 0 || (w.PixelMode == api.MODE_LCD && splitOccurred) {
@@ -1399,15 +1421,48 @@ func (w *TWorker) renderLine(toX, toY int32) {
 	if !(ex1 == ex2 && ey1 == ey2) {
 		dxPixel := dx * onePixel
 		dyPixel := dy * onePixel
-		prod := dx*int64(fy1) - dy*int64(fx1)
 		dxReciprocal := int64(0)
-		if ex1 != ex2 {
+		if dx != 0 {
 			dxReciprocal = 0xFFFFFFFF / dx
 		}
 		dyReciprocal := int64(0)
-		if ey1 != ey2 {
+		if dy != 0 {
 			dyReciprocal = 0xFFFFFFFF / dy
 		}
+
+		var prod int64
+		if dy > 0 && ey1 < w.MinEy {
+			// Fast-forward ascending DDA directly to the active band's lower boundary yLo
+			// using exact invariant prod(ex, ey) = dx*(y0 - 256*ey) - dy*(x0 - 256*ex).
+			yLo := int64(w.MinEy) << pixelBits
+			x0, y0 := int64(w.x), int64(w.y)
+			xAtLo := x0 + mulDivFloorInt64(yLo-y0, dx, dy)
+			ex1 = int(xAtLo >> pixelBits)
+			ey1 = w.MinEy
+			prod = dx*(y0-yLo) - dy*(x0-(int64(ex1)<<pixelBits))
+			fx1 = udiv(-prod, dyReciprocal)
+			fy1 = 0
+			w.setCell(ex1, ey1)
+		} else if dy < 0 && int64(w.y) > int64(w.MaxEy)<<pixelBits {
+			// Fast-forward descending DDA directly to the active band's upper boundary yHi.
+			yHi := int64(w.MaxEy) << pixelBits
+			x0, y0 := int64(w.x), int64(w.y)
+			xAtHi := x0 + mulDivFloorInt64(yHi-y0, dx, dy)
+			ex1 = int(xAtHi >> pixelBits)
+			prod = dx*(y0-yHi) - dy*(x0-(int64(ex1)<<pixelBits))
+			if prod == 0 && dx < 0 {
+				ex1--
+				prod -= dyPixel
+			}
+			fx1 = udiv(prod, -dyReciprocal)
+			fy1 = onePixel
+			prod += dxPixel
+			ey1 = w.MaxEy - 1
+			w.setCell(ex1, ey1)
+		} else {
+			prod = dx*int64(fy1) - dy*int64(fx1)
+		}
+
 		for steps := absRasterInt(ex2-ex1) + absRasterInt(ey2-ey1); (ex1 != ex2 || ey1 != ey2) && steps > 0; steps-- {
 			prodMinusDx := prod - dxPixel
 			switch {
@@ -1450,6 +1505,12 @@ func (w *TWorker) renderLine(toX, toY int32) {
 				w.y = toY
 				return
 			}
+			if (dy > 0 && ey1 >= w.MaxEy) || (dy < 0 && ey1 < w.MinEy) {
+				w.setCell(ex2, ey2)
+				w.x = toX
+				w.y = toY
+				return
+			}
 		}
 	}
 
@@ -1471,19 +1532,19 @@ func (w *TWorker) renderLineClipped(fromX, fromY, toX, toY int32) {
 	dx := cx2 - cx1
 	dy := cy2 - cy1
 
-	// Clip vertically to [yLo, yHi].
+	// Clip vertically to [yLo, yHi] using floor division to match renderLine's DDA.
 	if cy1 < yLo {
-		cx1 += mulDivInt64(yLo-cy1, dx, dy)
+		cx1 += mulDivFloorInt64(yLo-cy1, dx, dy)
 		cy1 = yLo
 	} else if cy1 > yHi {
-		cx1 += mulDivInt64(yHi-cy1, dx, dy)
+		cx1 += mulDivFloorInt64(yHi-cy1, dx, dy)
 		cy1 = yHi
 	}
 	if cy2 < yLo {
-		cx2 = int64(fromX) + mulDivInt64(yLo-int64(fromY), dx, dy)
+		cx2 = int64(fromX) + mulDivFloorInt64(yLo-int64(fromY), dx, dy)
 		cy2 = yLo
 	} else if cy2 > yHi {
-		cx2 = int64(fromX) + mulDivInt64(yHi-int64(fromY), dx, dy)
+		cx2 = int64(fromX) + mulDivFloorInt64(yHi-int64(fromY), dx, dy)
 		cy2 = yHi
 	}
 
@@ -1576,6 +1637,40 @@ func absUint64(v int64) uint64 {
 		return uint64(-v)
 	}
 	return uint64(v)
+}
+
+func mulDivFloorInt64(a, b, c int64) int64 {
+	if a == 0 || b == 0 || c == 0 {
+		return 0
+	}
+	neg := (a < 0) != (b < 0)
+	if c < 0 {
+		neg = !neg
+	}
+	ua := absUint64(a)
+	ub := absUint64(b)
+	uc := absUint64(c)
+	hi, lo := bits.Mul64(ua, ub)
+	if hi >= uc {
+		if neg {
+			return math.MinInt64
+		}
+		return math.MaxInt64
+	}
+	q, r := bits.Div64(hi, lo, uc)
+	if neg {
+		if q >= 1<<63 || (r != 0 && q == 1<<63-1) {
+			return math.MinInt64
+		}
+		if r != 0 {
+			q++
+		}
+		return -int64(q)
+	}
+	if q >= 1<<63 {
+		return math.MaxInt64
+	}
+	return int64(q)
 }
 
 func mulDivInt64(a, b, c int64) int64 {

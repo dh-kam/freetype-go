@@ -1,13 +1,18 @@
 package sfnt
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
+	"math"
+	"runtime"
 	"sync"
 	"testing"
 
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
+	"github.com/dh-kam/freetype-go/truetype"
 )
 
 func buildAdversarialTTF(glyphInstr []byte) []byte {
@@ -653,7 +658,8 @@ func TestCompositeMetricsGlyphIndexDepthCap(t *testing.T) {
 	}
 	face := loaded.(*Face)
 	var active activeGlyphSet
-	got, ok := face.compositeMetricsGlyphIndex(0, &active, 0)
+	var compCount int
+	got, ok := face.compositeMetricsGlyphIndex(0, &active, 0, &compCount)
 	if !ok {
 		t.Fatal("expected chain to resolve at depth boundary")
 	}
@@ -976,7 +982,8 @@ func TestGlyphLoad_H8SingleGlyphCapScratchCapAndStreamingCompositeMetrics(t *tes
 		face := loaded.(*Face)
 		stream.readBytes = 0
 		var active activeGlyphSet
-		got, ok := face.compositeMetricsGlyphIndex(0, &active, 0)
+		var compCount int
+		got, ok := face.compositeMetricsGlyphIndex(0, &active, 0, &compCount)
 		if !ok || got != 1 {
 			t.Fatalf("compositeMetricsGlyphIndex(0) = (%d, %v), want (1, true)", got, ok)
 		}
@@ -1295,4 +1302,1198 @@ func TestLSFNT_GetGlyphSlotIsolationNilGuardsAndHdmxCaps(t *testing.T) {
 			t.Fatal("expected parseHdmx to reject records exceeding maxHdmxTotalBytes")
 		}
 	})
+}
+
+func buildSimpleGvarTable(axisCount int, glyphData [][]byte) []byte {
+	hdrSize := 20 + (len(glyphData)+1)*4
+	buf := new(bytes.Buffer)
+	binary.Write(buf, binary.BigEndian, uint16(1))              // major
+	binary.Write(buf, binary.BigEndian, uint16(0))              // minor
+	binary.Write(buf, binary.BigEndian, uint16(axisCount))      // axisCount
+	binary.Write(buf, binary.BigEndian, uint16(0))              // sharedTupleCount
+	binary.Write(buf, binary.BigEndian, uint32(0))              // sharedTuplesOffset
+	binary.Write(buf, binary.BigEndian, uint16(len(glyphData))) // glyphCount
+	binary.Write(buf, binary.BigEndian, uint16(1))              // flags = uint32 offsets
+	binary.Write(buf, binary.BigEndian, uint32(hdrSize))        // glyphDataArrayOffset
+
+	var off uint32
+	for _, gd := range glyphData {
+		binary.Write(buf, binary.BigEndian, off)
+		off += uint32(len(gd))
+	}
+	binary.Write(buf, binary.BigEndian, off)
+	for _, gd := range glyphData {
+		buf.Write(gd)
+	}
+	return buf.Bytes()
+}
+
+func buildTestFvarAxes(axisCount int) []byte {
+	buf := new(bytes.Buffer)
+	binary.Write(buf, binary.BigEndian, uint16(1))         // major
+	binary.Write(buf, binary.BigEndian, uint16(0))         // minor
+	binary.Write(buf, binary.BigEndian, uint16(16))        // axesArrayOffset
+	binary.Write(buf, binary.BigEndian, uint16(2))         // reserved
+	binary.Write(buf, binary.BigEndian, uint16(axisCount)) // axisCount
+	binary.Write(buf, binary.BigEndian, uint16(20))        // axisSize
+	binary.Write(buf, binary.BigEndian, uint16(0))         // instanceCount
+	binary.Write(buf, binary.BigEndian, uint16(4+axisCount*4))
+	for i := 0; i < axisCount; i++ {
+		binary.Write(buf, binary.BigEndian, uint32(0x77676874+i)) // 'wght'+i
+		binary.Write(buf, binary.BigEndian, int32(100<<16))
+		binary.Write(buf, binary.BigEndian, int32(400<<16))
+		binary.Write(buf, binary.BigEndian, int32(900<<16))
+		binary.Write(buf, binary.BigEndian, uint16(0))
+		binary.Write(buf, binary.BigEndian, uint16(256+i))
+	}
+	return buf.Bytes()
+}
+
+func TestSFNT_C3_GvarAxisMismatchAndCompositeSharedBudget(t *testing.T) {
+	t.Run("gvar_axis_count_mismatch_ignored", func(t *testing.T) {
+		g0 := simpleOnePointGlyphData(10, 10, nil)
+		glyf, loca := buildGlyfAndLongLoca(g0)
+		font := buildMinimalSFNT(t, []sfntTestTable{
+			{tag: "head", data: buildTestHead(1000, 1)},
+			{tag: "maxp", data: buildTestMaxp(1)},
+			{tag: "hhea", data: buildTestHhea(1)},
+			{tag: "hmtx", data: buildTestHmtx([]HMetric{{AdvanceWidth: 500}})},
+			{tag: "loca", data: loca},
+			{tag: "glyf", data: glyf},
+			{tag: "fvar", data: buildTestFvarAxes(1)},
+			{tag: "gvar", data: buildSimpleGvarTable(2, [][]byte{{}})}, // 2 axes != 1 axis in fvar
+		})
+		loaded, err := NewLoader(core.NewSystem()).LoadFace(&mockStream{data: font})
+		if err != nil {
+			t.Fatalf("LoadFace failed: %v", err)
+		}
+		face := loaded.(*Face)
+		if face.varEngine == nil {
+			t.Fatal("expected varEngine from valid fvar")
+		}
+		if face.varEngine.Gvar != nil {
+			t.Fatal("expected mismatched gvar.AxisCount != len(fvar.Axes) to be ignored")
+		}
+	})
+
+	t.Run("composite_glyph_shares_gvar_budget_across_components", func(t *testing.T) {
+		// Simple glyph 0: 500 points (compact repeat flags, 0 delta bytes in glyf).
+		const numPts = 500
+		g0 := make([]byte, 10+2+2+4)
+		binary.BigEndian.PutUint16(g0[0:2], 1)
+		binary.BigEndian.PutUint16(g0[10:12], uint16(numPts-1))
+		binary.BigEndian.PutUint16(g0[12:14], 0)
+		g0[14], g0[15] = 0x39, 249
+		g0[16], g0[17] = 0x39, 249
+
+		// Composite glyph 1: 100 components all referencing glyph 0 (50,000 pts <= 65535).
+		const compCount = 100
+		g1 := make([]byte, 10+compCount*6)
+		binary.BigEndian.PutUint16(g1[0:2], 0xFFFF)
+		for i := 0; i < compCount; i++ {
+			off := 10 + i*6
+			flags := uint16(ARGS_ARE_XY_VALUES)
+			if i+1 < compCount {
+				flags |= MORE_COMPONENTS
+			}
+			binary.BigEndian.PutUint16(g1[off:off+2], flags)
+			binary.BigEndian.PutUint16(g1[off+2:off+4], 0)
+		}
+
+		// gvar glyph 0: 400 active tuples on 504 points (500 + 4 phantoms) -> ~201,600 ops per component.
+		// Individually << 16,000,000, but 100 components -> ~20,160,000 > 16,000,000!
+		const numTuples = 400
+		zeroRunBytes := (numPts + 4 + 63) / 64 // 8 bytes per axis
+		tuplePayload := bytes.Repeat([]byte{0xBF}, zeroRunBytes*2)
+		gvar0 := new(bytes.Buffer)
+		binary.Write(gvar0, binary.BigEndian, uint16(numTuples))
+		binary.Write(gvar0, binary.BigEndian, uint16(4+numTuples*6))
+		for i := 0; i < numTuples; i++ {
+			binary.Write(gvar0, binary.BigEndian, uint16(len(tuplePayload)))
+			binary.Write(gvar0, binary.BigEndian, uint16(0x8000)) // embedded peak
+			binary.Write(gvar0, binary.BigEndian, int16(16384))   // peak = 1.0
+		}
+		for i := 0; i < numTuples; i++ {
+			gvar0.Write(tuplePayload)
+		}
+
+		glyf, loca := buildGlyfAndLongLoca(g0, g1)
+		font := buildMinimalSFNT(t, []sfntTestTable{
+			{tag: "head", data: buildTestHead(1000, 1)},
+			{tag: "maxp", data: buildTestMaxp(2)},
+			{tag: "hhea", data: buildTestHhea(2)},
+			{tag: "hmtx", data: buildTestHmtx([]HMetric{{AdvanceWidth: 500}, {AdvanceWidth: 500}})},
+			{tag: "loca", data: loca},
+			{tag: "glyf", data: glyf},
+			{tag: "fvar", data: buildTestFvarAxes(1)},
+			{tag: "gvar", data: buildSimpleGvarTable(1, [][]byte{gvar0.Bytes(), {}})},
+		})
+		loaded, err := NewLoader(core.NewSystem()).LoadFace(&mockStream{data: font})
+		if err != nil {
+			t.Fatalf("LoadFace failed: %v", err)
+		}
+		face := loaded.(*Face)
+
+		// At default coords (0.0), composite loads cleanly via all-zero fast-path.
+		if _, err := face.LoadGlyph(1, api.LoadNoScale); err != nil {
+			t.Fatalf("LoadGlyph composite at origin failed: %v", err)
+		}
+
+		// At non-zero coords, simple glyph 0 alone succeeds, but 100-component composite exceeds shared budget!
+		if err := face.SetVariationNormalizedCoordinates([]float32{1.0}); err != nil {
+			t.Fatalf("SetVariationNormalizedCoordinates failed: %v", err)
+		}
+		if _, err := face.LoadGlyph(0, api.LoadNoScale); err != nil {
+			t.Fatalf("LoadGlyph simple glyph 0 at coord=1.0 failed: %v", err)
+		}
+		if _, err := face.LoadGlyph(1, api.LoadNoScale); err == nil {
+			t.Fatal("expected composite glyph to exceed shared gvar work budget across components")
+		}
+	})
+}
+
+func TestSFNT_H2_CompositeSharedTrueTypeVMBudget(t *testing.T) {
+	// fpgm defines function 0: 20 x SVTCA[y] (0x00) + ENDF (0x2D).
+	fpgm := append([]byte{0xB0, 0x00, 0x2C}, bytes.Repeat([]byte{0x00}, 20)...)
+	fpgm = append(fpgm, 0x2D)
+
+	// Glyph 0 program: PUSHW 2000 (count), PUSHB 0 (funcID), LOOPCALL (0x2A) -> ~42,000 steps.
+	// Succeeds individually, but 30 components -> ~1,260,000 > defaultGlyphInstructionBudget (1,000,000).
+	loopInstr := []byte{
+		0xB8, 0x07, 0xD0, // PUSHW[0] = 2000
+		0xB0, 0x00, // PUSHB[0] = 0
+		0x2A, // LOOPCALL
+	}
+	// Glyph 2 program: infinite jump loop PUSHW[0] -3, JMPR (0x1C) jumping from IP=3 back to IP=0.
+	infLoopInstr := []byte{0xB8, 0xFF, 0xFD, 0x1C}
+
+	g0 := simpleOnePointGlyphData(10, 20, loopInstr)
+	g2 := simpleOnePointGlyphData(10, 20, infLoopInstr)
+
+	buildComp := func(target uint16, count int) []byte {
+		g := make([]byte, 10+count*6)
+		binary.BigEndian.PutUint16(g[0:2], 0xFFFF)
+		for i := 0; i < count; i++ {
+			off := 10 + i*6
+			flags := uint16(ARGS_ARE_XY_VALUES)
+			if i+1 < count {
+				flags |= MORE_COMPONENTS
+			}
+			binary.BigEndian.PutUint16(g[off:off+2], flags)
+			binary.BigEndian.PutUint16(g[off+2:off+4], target)
+		}
+		return g
+	}
+	g1 := buildComp(0, 30) // 30 * ~42k = 1.26M > 1M
+	g3 := buildComp(2, 50) // 50 infinite-loop components
+
+	glyf, loca := buildGlyfAndLongLoca(g0, g1, g2, g3)
+	font := buildMinimalSFNT(t, []sfntTestTable{
+		{tag: "head", data: buildTestHead(1000, 1)},
+		{tag: "maxp", data: buildTestMaxp(4)},
+		{tag: "hhea", data: buildTestHhea(4)},
+		{tag: "hmtx", data: buildTestHmtx([]HMetric{{AdvanceWidth: 500}, {AdvanceWidth: 500}, {AdvanceWidth: 500}, {AdvanceWidth: 500}})},
+		{tag: "fpgm", data: fpgm},
+		{tag: "loca", data: loca},
+		{tag: "glyf", data: glyf},
+	})
+	loaded, err := NewLoader(core.NewSystem()).LoadFace(&mockStream{data: font})
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	face := loaded.(*Face)
+	if err := face.SetPixelSizes(16, 16); err != nil {
+		t.Fatalf("SetPixelSizes failed: %v", err)
+	}
+
+	// Single component glyph 0 succeeds even in LoadPedantic.
+	if _, err := face.LoadGlyph(0, api.LoadPedantic); err != nil {
+		t.Fatalf("LoadGlyph(0, LoadPedantic) failed: %v", err)
+	}
+
+	// 30-component composite glyph 1 exceeds shared 1M VM budget in LoadPedantic.
+	if _, err := face.LoadGlyph(1, api.LoadPedantic); !errors.Is(err, truetype.ErrInstructionBudgetExceeded) {
+		t.Fatalf("LoadGlyph(1, LoadPedantic) err = %v, want ErrInstructionBudgetExceeded", err)
+	}
+
+	// Non-pedantic mode cleanly skips remaining component hinting once shared budget hits 0.
+	if _, err := face.LoadGlyph(1, api.LoadDefault); err != nil {
+		t.Fatalf("LoadGlyph(1, LoadDefault) unexpectedly failed: %v", err)
+	}
+
+	// 50-component infinite-loop composite fails in LoadPedantic and succeeds quickly in LoadDefault.
+	if _, err := face.LoadGlyph(3, api.LoadPedantic); !errors.Is(err, truetype.ErrInstructionBudgetExceeded) {
+		t.Fatalf("LoadGlyph(3, LoadPedantic) err = %v, want ErrInstructionBudgetExceeded", err)
+	}
+	if _, err := face.LoadGlyph(3, api.LoadDefault); err != nil {
+		t.Fatalf("LoadGlyph(3, LoadDefault) unexpectedly failed: %v", err)
+	}
+}
+
+type rangeWatchStream struct {
+	data         []byte
+	watchedStart int64
+	watchedEnd   int64
+	watchedReads int
+}
+
+func (s *rangeWatchStream) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off >= int64(len(s.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, s.data[off:])
+	if off < s.watchedEnd && off+int64(n) > s.watchedStart {
+		s.watchedReads++
+	}
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (s *rangeWatchStream) Size() int64 {
+	return int64(len(s.data))
+}
+
+func TestSFNT_H3_NonVariableFontDoesNotParseCompanionVarTables(t *testing.T) {
+	g0 := simpleOnePointGlyphData(10, 10, nil)
+	glyf, loca := buildGlyfAndLongLoca(g0)
+	// Valid minimal HVAR/VVAR/gvar tables present WITHOUT an fvar table.
+	hvar := make([]byte, 32)
+	binary.BigEndian.PutUint16(hvar[0:2], 1)
+	binary.BigEndian.PutUint32(hvar[4:8], 20)
+	binary.BigEndian.PutUint16(hvar[20:22], 1)
+	binary.BigEndian.PutUint32(hvar[22:26], 8)
+	binary.BigEndian.PutUint16(hvar[28:30], 1)
+
+	vvar := make([]byte, 36)
+	binary.BigEndian.PutUint16(vvar[0:2], 1)
+	binary.BigEndian.PutUint32(vvar[4:8], 24)
+	binary.BigEndian.PutUint16(vvar[24:26], 1)
+	binary.BigEndian.PutUint32(vvar[26:30], 8)
+	binary.BigEndian.PutUint16(vvar[32:34], 1)
+
+	font := buildMinimalSFNT(t, []sfntTestTable{
+		{tag: "head", data: buildTestHead(1000, 1)},
+		{tag: "maxp", data: buildTestMaxp(1)},
+		{tag: "hhea", data: buildTestHhea(1)},
+		{tag: "hmtx", data: buildTestHmtx([]HMetric{{AdvanceWidth: 500}})},
+		{tag: "loca", data: loca},
+		{tag: "glyf", data: glyf},
+		{tag: "gvar", data: buildSimpleGvarTable(1, [][]byte{{}})},
+		{tag: "HVAR", data: hvar},
+		{tag: "VVAR", data: vvar},
+	})
+
+	// Locate HVAR offset from directory to watch reads on it.
+	numTables := int(binary.BigEndian.Uint16(font[4:6]))
+	var watchStart, watchEnd int64
+	for i := 0; i < numTables; i++ {
+		rec := 12 + i*16
+		tag := string(font[rec : rec+4])
+		if tag == "gvar" || tag == "HVAR" || tag == "VVAR" {
+			off := int64(binary.BigEndian.Uint32(font[rec+8 : rec+12]))
+			ln := int64(binary.BigEndian.Uint32(font[rec+12 : rec+16]))
+			if watchStart == 0 || off < watchStart {
+				watchStart = off
+			}
+			if off+ln > watchEnd {
+				watchEnd = off + ln
+			}
+		}
+	}
+	stream := &rangeWatchStream{data: font, watchedStart: watchStart, watchedEnd: watchEnd}
+	loaded, err := NewLoader(core.NewSystem()).LoadFace(stream)
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	face := loaded.(*Face)
+	if face.varEngine != nil {
+		t.Fatal("expected nil varEngine when fvar is absent")
+	}
+	if stream.watchedReads != 0 {
+		t.Fatalf("non-variable font read companion variation tables %d times, want 0", stream.watchedReads)
+	}
+}
+
+func TestSFNT_H5_NilDecoderSkipsExtractionAndMultiFormatBombValidation(t *testing.T) {
+	t.Run("nil_decoder_does_not_extract_sbix_or_cblc", func(t *testing.T) {
+		bigPayload := make([]byte, 64<<10)
+		sbixBytes := sbixWithStrikes([]sbixStrikeFixture{{ppem: 24, payload: bigPayload}})
+		sbixStream := &countingNonBytesStream{data: sbixBytes}
+		sbix, err := parseSbix(sbixStream)
+		if err != nil {
+			t.Fatalf("parseSbix failed: %v", err)
+		}
+
+		cblcBytes := cblcWithStrikes([]cblcStrikeFixture{{
+			firstGlyph:      0,
+			lastGlyph:       0,
+			ppem:            24,
+			imageDataOffset: 0,
+			imageDataLength: uint32(len(bigPayload)),
+		}})
+		cblcStream := &countingNonBytesStream{data: cblcBytes}
+		cbdtStream := &countingNonBytesStream{data: bigPayload}
+		cblc, err := parseCBLC(cblcStream)
+		if err != nil {
+			t.Fatalf("parseCBLC failed: %v", err)
+		}
+		cbdt, err := parseCBDT(cbdtStream)
+		if err != nil {
+			t.Fatalf("parseCBDT failed: %v", err)
+		}
+
+		fontBytes := buildMinimalTTFWithSquareGlyph(t, 1000, 50, 0, 500, 600, 600)
+		sys := core.NewSystemWithServices(nil, nil, nil) // decoder == nil
+		loaded, err := NewLoader(sys).LoadFace(core.NewMemoryStream(fontBytes))
+		if err != nil {
+			t.Fatalf("LoadFace failed: %v", err)
+		}
+		face := loaded.(*Face)
+		face.sbix = &sbix
+		face.cblc = &cblc
+		face.cbdt = &cbdt
+		_ = face.SetPixelSizes(24, 24)
+
+		sbixStream.readCalls, sbixStream.readBytes = 0, 0
+		cblcStream.readCalls, cblcStream.readBytes = 0, 0
+		cbdtStream.readCalls, cbdtStream.readBytes = 0, 0
+
+		if _, err := face.LoadGlyph(0, api.LoadDefault); err != nil {
+			t.Fatalf("LoadGlyph with nil decoder failed: %v", err)
+		}
+		if sbixStream.readCalls != 0 || cblcStream.readCalls != 0 || cbdtStream.readCalls != 0 {
+			t.Fatalf("expected 0 embedded bitmap reads when decoder==nil, got sbix=%d cblc=%d cbdt=%d",
+				sbixStream.readCalls, cblcStream.readCalls, cbdtStream.readCalls)
+		}
+	})
+
+	t.Run("multi_format_pre_decode_bomb_validation", func(t *testing.T) {
+		makePNG := func(w, h uint32, bitDepth, colorType byte) []byte {
+			b := make([]byte, 29)
+			copy(b[0:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+			binary.BigEndian.PutUint32(b[8:12], 13)
+			copy(b[12:16], "IHDR")
+			binary.BigEndian.PutUint32(b[16:20], w)
+			binary.BigEndian.PutUint32(b[20:24], h)
+			b[24] = bitDepth
+			b[25] = colorType
+			return b
+		}
+		makeJPEG := func(marker byte, precision byte, w, h uint16) []byte {
+			b := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, marker, 0x00, 0x0B, precision}
+			b = binary.BigEndian.AppendUint16(b, h)
+			b = binary.BigEndian.AppendUint16(b, w)
+			b = append(b, 3, 1, 0x11, 0)
+			return b
+		}
+		makeGIF := func(w, h uint16) []byte {
+			b := make([]byte, 13)
+			copy(b[0:6], "GIF89a")
+			binary.LittleEndian.PutUint16(b[6:8], w)
+			binary.LittleEndian.PutUint16(b[8:10], h)
+			return b
+		}
+		makeWebPVP8 := func(w, h uint16) []byte {
+			b := make([]byte, 30)
+			copy(b[0:4], "RIFF")
+			copy(b[8:12], "WEBP")
+			copy(b[12:16], "VP8 ")
+			b[23], b[24], b[25] = 0x9D, 0x01, 0x2A
+			binary.LittleEndian.PutUint16(b[26:28], w)
+			binary.LittleEndian.PutUint16(b[28:30], h)
+			return b
+		}
+		makeWebPVP8L := func(w, h uint32) []byte {
+			b := make([]byte, 25)
+			copy(b[0:4], "RIFF")
+			copy(b[8:12], "WEBP")
+			copy(b[12:16], "VP8L")
+			b[20] = 0x2F
+			bits := (w - 1) | ((h - 1) << 14)
+			binary.LittleEndian.PutUint32(b[21:25], bits)
+			return b
+		}
+		makeWebPVP8X := func(w, h uint32) []byte {
+			b := make([]byte, 30)
+			copy(b[0:4], "RIFF")
+			copy(b[8:12], "WEBP")
+			copy(b[12:16], "VP8X")
+			w1, h1 := w-1, h-1
+			b[24], b[25], b[26] = byte(w1), byte(w1>>8), byte(w1>>16)
+			b[27], b[28], b[29] = byte(h1), byte(h1>>8), byte(h1>>16)
+			return b
+		}
+		makeBMP := func(w, h int32) []byte {
+			b := make([]byte, 54)
+			b[0], b[1] = 'B', 'M'
+			binary.LittleEndian.PutUint32(b[14:18], 40)
+			binary.LittleEndian.PutUint32(b[18:22], uint32(w))
+			binary.LittleEndian.PutUint32(b[22:26], uint32(h))
+			binary.LittleEndian.PutUint16(b[28:30], 32)
+			return b
+		}
+		makeTIFF := func(le bool, w, h uint32, bps uint16, indirectRGB bool) []byte {
+			var bo binary.ByteOrder = binary.BigEndian
+			b := make([]byte, 8+2+3*12+6)
+			if le {
+				bo = binary.LittleEndian
+				copy(b[0:4], []byte{'I', 'I', 0x2a, 0x00})
+			} else {
+				copy(b[0:4], []byte{'M', 'M', 0x00, 0x2a})
+			}
+			bo.PutUint32(b[4:8], 8)
+			bo.PutUint16(b[8:10], 3)
+			putEntry := func(idx int, tag, ftype uint16, count, val uint32) {
+				off := 10 + idx*12
+				bo.PutUint16(b[off:off+2], tag)
+				bo.PutUint16(b[off+2:off+4], ftype)
+				bo.PutUint32(b[off+4:off+8], count)
+				if ftype == 3 && count == 1 {
+					bo.PutUint16(b[off+8:off+10], uint16(val))
+				} else {
+					bo.PutUint32(b[off+8:off+12], val)
+				}
+			}
+			putEntry(0, 256, 4, 1, w)
+			putEntry(1, 257, 4, 1, h)
+			if indirectRGB {
+				bpsOff := uint32(10 + 3*12)
+				putEntry(2, 258, 3, 3, bpsOff)
+				bo.PutUint16(b[bpsOff:bpsOff+2], bps)
+				bo.PutUint16(b[bpsOff+2:bpsOff+4], bps)
+				bo.PutUint16(b[bpsOff+4:bpsOff+6], bps)
+			} else {
+				putEntry(2, 258, 3, 1, uint32(bps))
+			}
+			return b
+		}
+
+		cases := []struct {
+			name    string
+			payload []byte
+			wantOK  bool
+		}{
+			{"png_8bit_3000x3000_ok", makePNG(3000, 3000, 8, 6), true},      // 36 MiB <= 64 MiB
+			{"png_16bit_3000x3000_bomb", makePNG(3000, 3000, 16, 6), false}, // 72 MiB > 64 MiB
+			{"jpeg_sof0_ok", makeJPEG(0xC0, 8, 128, 128), true},
+			{"jpeg_sof2_bomb", makeJPEG(0xC2, 8, 5000, 5000), false},
+			{"jpeg_12bit_bomb", makeJPEG(0xC1, 12, 3000, 3000), false},
+			{"jpeg_truncated", []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02}, false},
+			{"gif_ok", makeGIF(128, 128), true},
+			{"gif_bomb", makeGIF(5000, 5000), false},
+			{"gif_truncated", []byte("GIF89a\x10"), false},
+			{"webp_vp8_ok", makeWebPVP8(128, 128), true},
+			{"webp_vp8_bomb", makeWebPVP8(5000, 5000), false},
+			{"webp_vp8l_ok", makeWebPVP8L(128, 128), true},
+			{"webp_vp8l_bomb", makeWebPVP8L(5000, 5000), false},
+			{"webp_vp8x_ok", makeWebPVP8X(128, 128), true},
+			{"webp_vp8x_bomb", makeWebPVP8X(5000, 5000), false},
+			{"bmp_ok", makeBMP(128, 128), true},
+			{"bmp_topdown_ok", makeBMP(128, -128), true},
+			{"bmp_bomb", makeBMP(5000, 5000), false},
+			{"bmp_min_int32_height", makeBMP(128, math.MinInt32), false},
+			{"tiff_le_8bit_rgb_ok", makeTIFF(true, 3000, 3000, 8, true), true},
+			{"tiff_le_16bit_rgb_bomb", makeTIFF(true, 3000, 3000, 16, true), false},
+			{"tiff_be_bomb", makeTIFF(false, 5000, 5000, 8, false), false},
+			{"tiff_truncated", []byte{'I', 'I', 0x2a, 0x00, 0x00}, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := isSafeEncodedImagePayload(tc.payload); got != tc.wantOK {
+					t.Fatalf("isSafeEncodedImagePayload(%s) = %v, want %v", tc.name, got, tc.wantOK)
+				}
+			})
+		}
+
+		// End-to-end sbix check: JPEG bomb must be rejected before decoder.Decode runs.
+		jpegBomb := makeJPEG(0xC0, 8, 5000, 5000)
+		sbixData := sbixWithStrikes([]sbixStrikeFixture{{ppem: 24, payload: jpegBomb}})
+		fontBytes := buildMinimalTTFWithSquareGlyph(t, 1000, 50, 0, 500, 600, 600)
+		dec := &failIfCalledDecoder{}
+		sys := core.NewSystemWithServices(nil, nil, nil)
+		sys.SetImageDecoder(dec)
+		loaded, err := NewLoader(sys).LoadFace(core.NewMemoryStream(fontBytes))
+		if err != nil {
+			t.Fatalf("LoadFace failed: %v", err)
+		}
+		face := loaded.(*Face)
+		sbix, err := parseSbix(&mockStream{data: sbixData})
+		if err != nil {
+			t.Fatalf("parseSbix failed: %v", err)
+		}
+		face.sbix = &sbix
+		_ = face.SetPixelSizes(24, 24)
+		if _, err := face.LoadGlyph(0, api.LoadDefault); err != nil {
+			t.Fatalf("LoadGlyph failed: %v", err)
+		}
+		if dec.called {
+			t.Fatal("ImageDecoder.Decode was called for an unsafe JPEG bomb payload")
+		}
+	})
+}
+
+func TestSFNT_M2_CBLCIndexSubTableArrayBinarySearch(t *testing.T) {
+	// Build CBLC with 4096 sorted single-glyph indexSubTableArray entries:
+	// [0,0], [2,2], [4,4], ..., [8190,8190] (even glyph IDs only, leaving gaps for miss checks).
+	const numSubTables = 4096
+	cblcBuf := new(bytes.Buffer)
+	binary.Write(cblcBuf, binary.BigEndian, uint16(2)) // major
+	binary.Write(cblcBuf, binary.BigEndian, uint16(0)) // minor
+	binary.Write(cblcBuf, binary.BigEndian, uint32(1)) // numSizes
+
+	arrayOff := uint32(8 + 48)
+	// Subtable shared by all entries (format 2 constant size = 4 bytes at imageDataOffset = 0)
+	subTableRelOff := uint32(numSubTables * 8)
+	subTable := new(bytes.Buffer)
+	binary.Write(subTable, binary.BigEndian, uint16(2)) // indexFormat = 2
+	binary.Write(subTable, binary.BigEndian, uint16(5)) // imageFormat = 5 (raw)
+	binary.Write(subTable, binary.BigEndian, uint32(0)) // imageDataOffset = 0
+	binary.Write(subTable, binary.BigEndian, uint32(4)) // imageSize = 4
+	subTable.Write(make([]byte, 8))
+
+	// Size record
+	binary.Write(cblcBuf, binary.BigEndian, arrayOff)
+	binary.Write(cblcBuf, binary.BigEndian, subTableRelOff+uint32(subTable.Len()))
+	binary.Write(cblcBuf, binary.BigEndian, uint32(numSubTables))
+	binary.Write(cblcBuf, binary.BigEndian, uint32(0))
+	cblcBuf.Write(make([]byte, 24))
+	binary.Write(cblcBuf, binary.BigEndian, uint16(0))
+	binary.Write(cblcBuf, binary.BigEndian, uint16((numSubTables-1)*2))
+	cblcBuf.Write([]byte{16, 16, 8, 1})
+
+	for i := 0; i < numSubTables; i++ {
+		gid := uint16(i * 2)
+		binary.Write(cblcBuf, binary.BigEndian, gid)
+		binary.Write(cblcBuf, binary.BigEndian, gid)
+		binary.Write(cblcBuf, binary.BigEndian, subTableRelOff)
+	}
+	cblcBuf.Write(subTable.Bytes())
+
+	cblcStream := &countingNonBytesStream{data: cblcBuf.Bytes()}
+	cblc, err := parseCBLC(cblcStream)
+	if err != nil {
+		t.Fatalf("parseCBLC failed: %v", err)
+	}
+	cbdt, err := parseCBDT(&mockStream{data: []byte("OKAY")})
+	if err != nil {
+		t.Fatalf("parseCBDT failed: %v", err)
+	}
+
+	// Worst case for linear scan: very last entry (gid = 8190).
+	cblcStream.readCalls = 0
+	got, err := GetCBLCImageAtPPEM(cblc, cbdt, (numSubTables-1)*2, 16)
+	if err != nil {
+		t.Fatalf("GetCBLCImageAtPPEM(last) failed: %v", err)
+	}
+	if string(got) != "OKAY" {
+		t.Fatalf("GetCBLCImageAtPPEM(last) = %q, want OKAY", got)
+	}
+	if cblcStream.readCalls > 64 {
+		t.Fatalf("CBLC indexSubTableArray lookup took %d stream reads (expected O(log N) <= 64)", cblcStream.readCalls)
+	}
+
+	// First entry, middle entry, and gap miss checks.
+	if got, err := GetCBLCImageAtPPEM(cblc, cbdt, 0, 16); err != nil || string(got) != "OKAY" {
+		t.Fatalf("GetCBLCImageAtPPEM(0) = (%q, %v), want (OKAY, nil)", got, err)
+	}
+	if got, err := GetCBLCImageAtPPEM(cblc, cbdt, 2048, 16); err != nil || string(got) != "OKAY" {
+		t.Fatalf("GetCBLCImageAtPPEM(2048) = (%q, %v), want (OKAY, nil)", got, err)
+	}
+	if got, err := GetCBLCImageAtPPEM(cblc, cbdt, 2049, 16); err != nil || got != nil {
+		t.Fatalf("GetCBLCImageAtPPEM(gap 2049) = (%q, %v), want (nil, nil)", got, err)
+	}
+}
+
+func TestSFNT_M3_CompositeMetricsSharedBudgetAndShapeAvoidsRedundantRescan(t *testing.T) {
+	t.Run("compositeMetricsGlyphIndex_shares_component_budget_across_depths", func(t *testing.T) {
+		// 5-deep chain of composites each with 300 components (5 * 300 = 1500 > maxCompositeGlyphComponents = 1024),
+		// with USE_MY_METRICS on the last component pointing to the next level.
+		const (
+			levels      = 5
+			perLevel    = 300
+			leafGlyphID = levels
+		)
+		glyphs := make([][]byte, levels+1)
+		hmetrics := make([]HMetric, levels+1)
+		for lvl := 0; lvl < levels; lvl++ {
+			g := make([]byte, 10+perLevel*6)
+			binary.BigEndian.PutUint16(g[0:2], 0xFFFF)
+			for c := 0; c < perLevel; c++ {
+				off := 10 + c*6
+				flags := uint16(ARGS_ARE_XY_VALUES)
+				target := uint16(leafGlyphID)
+				if c+1 < perLevel {
+					flags |= MORE_COMPONENTS
+				} else {
+					flags |= USE_MY_METRICS
+					target = uint16(lvl + 1)
+				}
+				binary.BigEndian.PutUint16(g[off:off+2], flags)
+				binary.BigEndian.PutUint16(g[off+2:off+4], target)
+			}
+			glyphs[lvl] = g
+			hmetrics[lvl] = HMetric{AdvanceWidth: uint16(100 + lvl)}
+		}
+		glyphs[leafGlyphID] = simpleOnePointGlyphData(10, 10, nil)
+		hmetrics[leafGlyphID] = HMetric{AdvanceWidth: 999}
+
+		glyf, loca := buildGlyfAndLongLoca(glyphs...)
+		font := buildMinimalSFNT(t, []sfntTestTable{
+			{tag: "head", data: buildTestHead(1000, 1)},
+			{tag: "maxp", data: buildTestMaxp(uint16(levels + 1))},
+			{tag: "hhea", data: buildTestHhea(uint16(levels + 1))},
+			{tag: "hmtx", data: buildTestHmtx(hmetrics)},
+			{tag: "loca", data: loca},
+			{tag: "glyf", data: glyf},
+		})
+		loaded, err := NewLoader(core.NewSystem()).LoadFace(&mockStream{data: font})
+		if err != nil {
+			t.Fatalf("LoadFace failed: %v", err)
+		}
+		face := loaded.(*Face)
+		var active activeGlyphSet
+		var compCount int
+		got, ok := face.compositeMetricsGlyphIndex(0, &active, 0, &compCount)
+		if !ok {
+			t.Fatal("expected compositeMetricsGlyphIndex to resolve at budget boundary")
+		}
+		if got == leafGlyphID {
+			t.Fatalf("compositeMetricsGlyphIndex traversed all %d*%d components past shared cap %d",
+				levels, perLevel, maxCompositeGlyphComponents)
+		}
+		if compCount > maxCompositeGlyphComponents+1 {
+			t.Fatalf("componentCount = %d, exceeded shared cap %d", compCount, maxCompositeGlyphComponents)
+		}
+	})
+
+	t.Run("shape_avoids_redundant_composite_metrics_scan", func(t *testing.T) {
+		g0 := simpleOnePointGlyphData(0, 0, nil)
+		g2 := simpleOnePointGlyphData(10, 10, nil)
+		// Composite glyph 1 with USE_MY_METRICS pointing to glyph 2 (hmtx[1]=500, hmtx[2]=900).
+		g1 := make([]byte, 16)
+		binary.BigEndian.PutUint16(g1[0:2], 0xFFFF)
+		binary.BigEndian.PutUint16(g1[10:12], ARGS_ARE_XY_VALUES|USE_MY_METRICS)
+		binary.BigEndian.PutUint16(g1[12:14], 2)
+
+		glyf, loca := buildGlyfAndLongLoca(g0, g1, g2)
+		f4 := makeCMapFormat4Range('A', 'A', -int16('A')+1)
+		cmapData := make([]byte, 12+len(f4))
+		binary.BigEndian.PutUint16(cmapData[2:4], 1)
+		binary.BigEndian.PutUint16(cmapData[4:6], 3)
+		binary.BigEndian.PutUint16(cmapData[6:8], 1)
+		binary.BigEndian.PutUint32(cmapData[8:12], 12)
+		copy(cmapData[12:], f4)
+
+		font := buildMinimalSFNT(t, []sfntTestTable{
+			{tag: "head", data: buildTestHead(1000, 1)},
+			{tag: "maxp", data: buildTestMaxp(3)},
+			{tag: "hhea", data: buildTestHhea(3)},
+			{tag: "hmtx", data: buildTestHmtx([]HMetric{{AdvanceWidth: 400}, {AdvanceWidth: 500}, {AdvanceWidth: 900}})},
+			{tag: "cmap", data: cmapData},
+			{tag: "loca", data: loca},
+			{tag: "glyf", data: glyf},
+		})
+		stream := &countingNonBytesStream{data: font}
+		loaded, err := NewLoader(core.NewSystem()).LoadFace(stream)
+		if err != nil {
+			t.Fatalf("LoadFace failed: %v", err)
+		}
+		face := loaded.(*Face)
+		if err := face.SetPixelSizes(20, 20); err != nil {
+			t.Fatalf("SetPixelSizes failed: %v", err)
+		}
+
+		stream.readCalls = 0
+		gids, pos := face.ShapeDetailed("AAAA")
+		if len(gids) != 4 || len(pos) != 4 {
+			t.Fatalf("ShapeDetailed(AAAA) got %d glyphs, want 4", len(gids))
+		}
+		if stream.readCalls != 0 {
+			t.Fatalf("ShapeDetailed performed %d stream reads (expected 0; must not rescan glyf/loca)", stream.readCalls)
+		}
+		wantAdv26 := face.scaleFUnitsX(500)
+		if pos[0].XAdvance != wantAdv26 {
+			t.Fatalf("ShapeDetailed XAdvance = %d, want %d", pos[0].XAdvance, wantAdv26)
+		}
+
+		// When loadedMetrics has a hinted override, Shape honors it without touching stream.
+		face.rememberLoadedMetrics(1, glyphMetrics26Dot6{advance: 1234, lsb: 0})
+		stream.readCalls = 0
+		_, pos2 := face.ShapeDetailed("A")
+		if stream.readCalls != 0 {
+			t.Fatalf("ShapeDetailed with loadedMetrics read stream %d times, want 0", stream.readCalls)
+		}
+		if pos2[0].XAdvance != 1234 {
+			t.Fatalf("ShapeDetailed XAdvance with loadedMetrics override = %d, want 1234", pos2[0].XAdvance)
+		}
+	})
+}
+
+func TestSFNT_2A1_StrictSimpleContoursAndCompositeContourCap(t *testing.T) {
+	t.Run("simple_glyph_rejects_duplicate_endPtsOfContours", func(t *testing.T) {
+		// 2 contours with duplicate endPtsOfContours = [0, 0] (not strictly ascending).
+		g0 := make([]byte, 10+4+2+1)
+		binary.BigEndian.PutUint16(g0[0:2], 2)   // numberOfContours = 2
+		binary.BigEndian.PutUint16(g0[10:12], 0) // endPts[0] = 0
+		binary.BigEndian.PutUint16(g0[12:14], 0) // endPts[1] = 0 (duplicate!)
+		binary.BigEndian.PutUint16(g0[14:16], 0) // instrLen = 0
+		g0[16] = 0x31                            // 1 point: on-curve, X-same, Y-same
+
+		glyf, loca := buildGlyfAndLongLoca(g0)
+		font := buildMinimalSFNT(t, []sfntTestTable{
+			{tag: "head", data: buildTestHead(1000, 1)},
+			{tag: "maxp", data: buildTestMaxp(1)},
+			{tag: "hhea", data: buildTestHhea(1)},
+			{tag: "hmtx", data: buildTestHmtx([]HMetric{{AdvanceWidth: 500}})},
+			{tag: "loca", data: loca},
+			{tag: "glyf", data: glyf},
+		})
+		loaded, err := NewLoader(core.NewSystem()).LoadFace(&mockStream{data: font})
+		if err != nil {
+			t.Fatalf("LoadFace failed: %v", err)
+		}
+		if _, err := loaded.LoadGlyph(0, api.LoadNoScale); err == nil {
+			t.Fatal("expected simple glyph with duplicate endPtsOfContours to be rejected")
+		}
+	})
+
+	t.Run("composite_glyph_enforces_contour_limit", func(t *testing.T) {
+		// Simple glyph 0 with 1000 single-point contours (1000 contours, 1000 points).
+		const nContours = 1000
+		g0 := make([]byte, 10+nContours*2+2+8)
+		binary.BigEndian.PutUint16(g0[0:2], nContours)
+		for i := 0; i < nContours; i++ {
+			binary.BigEndian.PutUint16(g0[10+i*2:12+i*2], uint16(i))
+		}
+		off := 10 + nContours*2
+		binary.BigEndian.PutUint16(g0[off:off+2], 0) // instrLen = 0
+		off += 2
+		for i := 0; i < 4; i++ {
+			g0[off+i*2] = 0x39
+			g0[off+i*2+1] = 249
+		}
+
+		// Composite glyph 1 merges glyph 0 66 times -> 66,000 contours > maxGlyphPoints (65535).
+		const comps = 66
+		g1 := make([]byte, 10+comps*6)
+		binary.BigEndian.PutUint16(g1[0:2], 0xFFFF)
+		for i := 0; i < comps; i++ {
+			cOff := 10 + i*6
+			flags := uint16(ARGS_ARE_XY_VALUES)
+			if i+1 < comps {
+				flags |= MORE_COMPONENTS
+			}
+			binary.BigEndian.PutUint16(g1[cOff:cOff+2], flags)
+			binary.BigEndian.PutUint16(g1[cOff+2:cOff+4], 0)
+		}
+
+		glyf, loca := buildGlyfAndLongLoca(g0, g1)
+		font := buildMinimalSFNT(t, []sfntTestTable{
+			{tag: "head", data: buildTestHead(1000, 1)},
+			{tag: "maxp", data: buildTestMaxp(2)},
+			{tag: "hhea", data: buildTestHhea(2)},
+			{tag: "hmtx", data: buildTestHmtx([]HMetric{{AdvanceWidth: 500}, {AdvanceWidth: 500}})},
+			{tag: "loca", data: loca},
+			{tag: "glyf", data: glyf},
+		})
+		loaded, err := NewLoader(core.NewSystem()).LoadFace(&mockStream{data: font})
+		if err != nil {
+			t.Fatalf("LoadFace failed: %v", err)
+		}
+		if _, err := loaded.LoadGlyph(1, api.LoadNoScale); err == nil {
+			t.Fatal("expected composite glyph exceeding contour/point cap to fail")
+		}
+	})
+}
+
+func TestSFNT_2A2_CompositeVMReuseEliminatesAllocChurnAndPreservesIsolation(t *testing.T) {
+	t.Run("large_maxp_and_cvt_composite_reuses_single_vm", func(t *testing.T) {
+		// Simple glyph 0 with 1 point and 1-byte RTG instruction (0x18).
+		g0 := simpleOnePointGlyphData(100, 100, []byte{0x18})
+
+		// Composite glyph 1 references glyph 0 512 times (all with hinting).
+		const comps = 512
+		g1 := make([]byte, 10+comps*6)
+		binary.BigEndian.PutUint16(g1[0:2], 0xFFFF)
+		for i := 0; i < comps; i++ {
+			off := 10 + i*6
+			flags := uint16(ARGS_ARE_XY_VALUES)
+			if i+1 < comps {
+				flags |= MORE_COMPONENTS
+			}
+			binary.BigEndian.PutUint16(g1[off:off+2], flags)
+			binary.BigEndian.PutUint16(g1[off+2:off+4], 0)
+		}
+
+		// maxp with huge MaxStackElements (65535) and cvt with 65536 entries (~512 KiB VM buffers).
+		// Without per-LoadGlyph VM reuse, 512 components would allocate > 270 MiB per LoadGlyph!
+		maxp := buildTestMaxp(2)
+		binary.BigEndian.PutUint16(maxp[18:20], 64)    // maxTwilightPoints
+		binary.BigEndian.PutUint16(maxp[20:22], 256)   // maxStorage
+		binary.BigEndian.PutUint16(maxp[26:28], 65535) // maxStackElements
+		cvt := make([]byte, maxCVTEntries*2)           // 65536 entries
+
+		glyf, loca := buildGlyfAndLongLoca(g0, g1)
+		font := buildMinimalSFNT(t, []sfntTestTable{
+			{tag: "head", data: buildTestHead(1000, 1)},
+			{tag: "maxp", data: maxp},
+			{tag: "hhea", data: buildTestHhea(2)},
+			{tag: "hmtx", data: buildTestHmtx([]HMetric{{AdvanceWidth: 500}, {AdvanceWidth: 500}})},
+			{tag: "cvt ", data: cvt},
+			{tag: "loca", data: loca},
+			{tag: "glyf", data: glyf},
+		})
+		loaded, err := NewLoader(core.NewSystem()).LoadFace(&mockStream{data: font})
+		if err != nil {
+			t.Fatalf("LoadFace failed: %v", err)
+		}
+		if err := loaded.SetPixelSizes(20, 20); err != nil {
+			t.Fatalf("SetPixelSizes failed: %v", err)
+		}
+
+		// Warm up once, then measure total heap bytes allocated for a single LoadGlyph.
+		if _, err := loaded.LoadGlyph(1, api.LoadDefault); err != nil {
+			t.Fatalf("warm LoadGlyph failed: %v", err)
+		}
+		face := loaded.(*Face)
+		face.ClearGlyphCache()
+
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		if _, err := loaded.LoadGlyph(1, api.LoadDefault); err != nil {
+			t.Fatalf("measured LoadGlyph failed: %v", err)
+		}
+		runtime.ReadMemStats(&after)
+		allocBytes := after.TotalAlloc - before.TotalAlloc
+		const maxAllowedBytes = 16 << 20 // 16 MiB generous ceiling vs ~278 MiB pre-fix churn
+		if allocBytes > maxAllowedBytes {
+			t.Fatalf("composite LoadGlyph allocated %d bytes (%.1f MiB), want <= %d bytes (VM not reused across components)",
+				allocBytes, float64(allocBytes)/(1<<20), maxAllowedBytes)
+		}
+	})
+
+	t.Run("reused_vm_isolates_storage_cvt_twilight_and_gs_between_components", func(t *testing.T) {
+		// prep sets Storage[0] = 64 (1 pixel) and CVT[0] = 128 (2 pixels).
+		// PUSHB[3]: 0, 64, WS(0x42), 0, 128, WCVTP(0x44)
+		prep := []byte{
+			0xB1, 0, 64, 0x42, // Storage[0] = 64
+			0xB1, 0, 128, 0x44, // CVT[0] = 128
+		}
+		// Component 1 (glyph 0): clobbers Storage[0]=5000, Storage[1]=777, CVT[0]=9000,
+		// sets ZP0=0 & writes twilight point 0, sets SVTCA[y], SLOOP 5, leaves values on stack.
+		comp1Instr := []byte{
+			0xB2, 0, 100, 1, // PUSHB 0, 100, 1
+			0xB1, 0, 200, 0x42, // Storage[0] = 200
+			0xB1, 1, 200, 0x42, // Storage[1] = 200
+			0xB1, 0, 250, 0x44, // CVT[0] = 250
+			0xB0, 0, 0x10, // SZP0 0 (twilight)
+			0xB1, 0, 100, 0x38, // SHPIX on twilight point 0
+			0x00,          // SVTCA[y]
+			0xB0, 5, 0x17, // SLOOP 5
+		}
+		// Component 2 (glyph 1): reads Storage[0], Storage[1], CVT[0] and shifts point 0
+		// along X by (Storage[0] + Storage[1] + CVT[0]) using SHPIX (default X free vector!).
+		// If isolated from comp1: Storage[0]=64, Storage[1]=0, CVT[0]=128 => dx = 192.
+		// If leaked from comp1: Storage[0]=200, Storage[1]=200, CVT[0]=250 => dx = 650 (or shifted along Y!).
+		comp2Instr := []byte{
+			0xB0, 0, // point 0
+			0xB0, 0, 0x43, // RS(0) -> 64
+			0xB0, 1, 0x43, // RS(1) -> 0
+			0x60,          // ADD
+			0xB0, 0, 0x45, // RCVT(0) -> 128
+			0x60, // ADD -> 192
+			0x38, // SHPIX (uses ZP2=1, FreeVector=X, Loop=1)
+		}
+
+		g0 := simpleOnePointGlyphData(0, 0, comp1Instr)
+		g1 := simpleOnePointGlyphData(0, 0, comp2Instr)
+		// Composite glyph 2: component 0 (glyph 0) followed by component 1 (glyph 1).
+		g2 := make([]byte, 10+12)
+		binary.BigEndian.PutUint16(g2[0:2], 0xFFFF)
+		binary.BigEndian.PutUint16(g2[10:12], ARGS_ARE_XY_VALUES|MORE_COMPONENTS)
+		binary.BigEndian.PutUint16(g2[12:14], 0)
+		binary.BigEndian.PutUint16(g2[16:18], ARGS_ARE_XY_VALUES)
+		binary.BigEndian.PutUint16(g2[18:20], 1)
+
+		maxp := buildTestMaxp(3)
+		binary.BigEndian.PutUint16(maxp[18:20], 16) // maxTwilightPoints
+		binary.BigEndian.PutUint16(maxp[20:22], 16) // maxStorage
+		binary.BigEndian.PutUint16(maxp[26:28], 64) // maxStackElements
+		cvt := make([]byte, 4)
+
+		glyf, loca := buildGlyfAndLongLoca(g0, g1, g2)
+		font := buildMinimalSFNT(t, []sfntTestTable{
+			{tag: "head", data: buildTestHead(1000, 1)},
+			{tag: "maxp", data: maxp},
+			{tag: "hhea", data: buildTestHhea(3)},
+			{tag: "hmtx", data: buildTestHmtx([]HMetric{{AdvanceWidth: 500}, {AdvanceWidth: 500}, {AdvanceWidth: 500}})},
+			{tag: "cvt ", data: cvt},
+			{tag: "prep", data: prep},
+			{tag: "loca", data: loca},
+			{tag: "glyf", data: glyf},
+		})
+		loaded, err := NewLoader(core.NewSystem()).LoadFace(&mockStream{data: font})
+		if err != nil {
+			t.Fatalf("LoadFace failed: %v", err)
+		}
+		if err := loaded.SetPixelSizes(20, 20); err != nil {
+			t.Fatalf("SetPixelSizes failed: %v", err)
+		}
+
+		// Load glyph 1 standalone to get ground-truth hinted point.
+		standalone, err := loaded.LoadGlyph(1, api.LoadTargetMono)
+		if err != nil {
+			t.Fatalf("standalone LoadGlyph(1) failed: %v", err)
+		}
+		wantPt := standalone.GetOutline().GetPoints()[0]
+		if wantPt.X != 192 || wantPt.Y != 0 {
+			t.Fatalf("standalone glyph 1 point = %+v, want {192, 0}", wantPt)
+		}
+
+		// Load composite glyph 2 (glyph 0 then glyph 1 reusing the VM).
+		compSlot, err := loaded.LoadGlyph(2, api.LoadTargetMono)
+		if err != nil {
+			t.Fatalf("composite LoadGlyph(2) failed: %v", err)
+		}
+		pts := compSlot.GetOutline().GetPoints()
+		if len(pts) != 2 {
+			t.Fatalf("composite point count = %d, want 2", len(pts))
+		}
+		if pts[1] != wantPt {
+			t.Fatalf("composite component 2 point = %+v, want %+v (VM state leaked across components!)", pts[1], wantPt)
+		}
+	})
+}
+
+func TestSFNT_2A3_ImagePayloadBombHardening(t *testing.T) {
+	appendRIFFChunk := func(dst []byte, tag string, body []byte) []byte {
+		dst = append(dst, tag[:4]...)
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(body)))
+		dst = append(dst, body...)
+		if len(body)&1 == 1 {
+			dst = append(dst, 0)
+		}
+		return dst
+	}
+	makeWebPVP8Body := func(w, h uint16) []byte {
+		b := make([]byte, 10)
+		b[3], b[4], b[5] = 0x9D, 0x01, 0x2A
+		binary.LittleEndian.PutUint16(b[6:8], w)
+		binary.LittleEndian.PutUint16(b[8:10], h)
+		return b
+	}
+	makeWebPVP8LBody := func(w, h uint32) []byte {
+		b := make([]byte, 5)
+		b[0] = 0x2F
+		bits := (w - 1) | ((h - 1) << 14)
+		binary.LittleEndian.PutUint32(b[1:5], bits)
+		return b
+	}
+	makeWebPANMFBody := func(w, h uint32, nested []byte) []byte {
+		b := make([]byte, 16)
+		w1, h1 := w-1, h-1
+		b[6], b[7], b[8] = byte(w1), byte(w1>>8), byte(w1>>16)
+		b[9], b[10], b[11] = byte(h1), byte(h1>>8), byte(h1>>16)
+		return append(b, nested...)
+	}
+	makeWebPVP8XWithChunks := func(canvasW, canvasH uint32, chunks []byte) []byte {
+		vp8x := make([]byte, 10)
+		w1, h1 := canvasW-1, canvasH-1
+		vp8x[4], vp8x[5], vp8x[6] = byte(w1), byte(w1>>8), byte(w1>>16)
+		vp8x[7], vp8x[8], vp8x[9] = byte(h1), byte(h1>>8), byte(h1>>16)
+		body := append([]byte("WEBP"), appendRIFFChunk(nil, "VP8X", vp8x)...)
+		body = append(body, chunks...)
+		out := append([]byte("RIFF"), binary.LittleEndian.AppendUint32(nil, uint32(len(body)))...)
+		return append(out, body...)
+	}
+	makeJPEGCustom := func(marker byte, precision byte, w, h uint16, nComp byte) []byte {
+		b := []byte{0xFF, 0xD8, 0xFF, marker, 0x00, 0x08, precision}
+		b = binary.BigEndian.AppendUint16(b, h)
+		b = binary.BigEndian.AppendUint16(b, w)
+		b = append(b, nComp)
+		return b
+	}
+	makeTIFFCustom := func(w, h uint32, samplesPerPixel uint16, bps uint16, extraEntries int) []byte {
+		numEntries := 4 + extraEntries
+		b := make([]byte, 8+2+numEntries*12)
+		copy(b[0:4], []byte{'I', 'I', 0x2a, 0x00})
+		binary.LittleEndian.PutUint32(b[4:8], 8)
+		binary.LittleEndian.PutUint16(b[8:10], uint16(numEntries))
+		put := func(idx int, tag, ftype uint16, count, val uint32) {
+			off := 10 + idx*12
+			binary.LittleEndian.PutUint16(b[off:off+2], tag)
+			binary.LittleEndian.PutUint16(b[off+2:off+4], ftype)
+			binary.LittleEndian.PutUint32(b[off+4:off+8], count)
+			if ftype == 3 && count == 1 {
+				binary.LittleEndian.PutUint16(b[off+8:off+10], uint16(val))
+			} else {
+				binary.LittleEndian.PutUint32(b[off+8:off+12], val)
+			}
+		}
+		for i := 0; i < extraEntries; i++ {
+			put(i, 65000, 4, 1, 0)
+		}
+		put(extraEntries+0, 256, 4, 1, w)
+		put(extraEntries+1, 257, 4, 1, h)
+		put(extraEntries+2, 277, 3, 1, uint32(samplesPerPixel))
+		put(extraEntries+3, 258, 3, 1, uint32(bps))
+		return b
+	}
+
+	cases := []struct {
+		name    string
+		payload []byte
+		wantOK  bool
+	}{
+		// WebP VP8X chunk walking + odd padding + ANMF + chunk cap + overflow
+		{
+			name:    "webp_vp8x_small_canvas_valid_odd_iccp_and_vp8",
+			payload: makeWebPVP8XWithChunks(128, 128, append(appendRIFFChunk(nil, "ICCP", []byte{1, 2, 3}), appendRIFFChunk(nil, "VP8 ", makeWebPVP8Body(128, 128))...)),
+			wantOK:  true,
+		},
+		{
+			name:    "webp_vp8x_small_canvas_hiding_vp8_bomb",
+			payload: makeWebPVP8XWithChunks(1, 1, appendRIFFChunk(nil, "VP8 ", makeWebPVP8Body(5000, 5000))),
+			wantOK:  false,
+		},
+		{
+			name:    "webp_vp8x_odd_chunk_padding_before_vp8l_bomb",
+			payload: makeWebPVP8XWithChunks(1, 1, append(appendRIFFChunk(nil, "EXIF", []byte("odd")), appendRIFFChunk(nil, "VP8L", makeWebPVP8LBody(5000, 5000))...)),
+			wantOK:  false,
+		},
+		{
+			name:    "webp_vp8x_anmf_oversized_frame",
+			payload: makeWebPVP8XWithChunks(1, 1, appendRIFFChunk(nil, "ANMF", makeWebPANMFBody(5000, 5000, nil))),
+			wantOK:  false,
+		},
+		{
+			name:    "webp_vp8x_anmf_small_frame_hiding_nested_vp8_bomb",
+			payload: makeWebPVP8XWithChunks(1, 1, appendRIFFChunk(nil, "ANMF", makeWebPANMFBody(16, 16, appendRIFFChunk(nil, "VP8 ", makeWebPVP8Body(5000, 5000))))),
+			wantOK:  false,
+		},
+		{
+			name:    "webp_vp8x_anmf_valid",
+			payload: makeWebPVP8XWithChunks(64, 64, appendRIFFChunk(nil, "ANMF", makeWebPANMFBody(32, 32, appendRIFFChunk(nil, "VP8L", makeWebPVP8LBody(32, 32))))),
+			wantOK:  true,
+		},
+		{
+			name: "webp_vp8x_exceeds_chunk_limit",
+			payload: func() []byte {
+				var chunks []byte
+				for i := 0; i < 257; i++ {
+					chunks = appendRIFFChunk(chunks, "JUNK", nil)
+				}
+				return makeWebPVP8XWithChunks(16, 16, chunks)
+			}(),
+			wantOK: false,
+		},
+		{
+			name: "webp_vp8x_overflowing_chunk_size",
+			payload: func() []byte {
+				bad := append([]byte("VP8 "), 0xFF, 0xFF, 0xFF, 0xFF)
+				return makeWebPVP8XWithChunks(16, 16, bad)
+			}(),
+			wantOK: false,
+		},
+
+		// JPEG progressive SOF2 coefficient buffer accounting
+		{name: "jpeg_sof0_3comp_2500x2500_ok", payload: makeJPEGCustom(0xC0, 8, 2500, 2500, 3), wantOK: true},
+		{name: "jpeg_sof2_3comp_2500x2500_bomb", payload: makeJPEGCustom(0xC2, 8, 2500, 2500, 3), wantOK: false},
+		{name: "jpeg_sof2_3comp_128x128_ok", payload: makeJPEGCustom(0xC2, 8, 128, 128, 3), wantOK: true},
+		{name: "jpeg_sof0_zero_components_invalid", payload: makeJPEGCustom(0xC0, 8, 128, 128, 0), wantOK: false},
+
+		// TIFF fail-closed IFD count + SamplesPerPixel + >16-bit BitsPerSample
+		{name: "tiff_over_1024_ifd_entries_fail_closed", payload: makeTIFFCustom(64, 64, 3, 8, 1025), wantOK: false},
+		{name: "tiff_32bit_2500x2500_bomb", payload: makeTIFFCustom(2500, 2500, 4, 32, 0), wantOK: false},
+		{name: "tiff_8sample_16bit_2500x2500_bomb", payload: makeTIFFCustom(2500, 2500, 8, 16, 0), wantOK: false},
+		{name: "tiff_excessive_samples_per_pixel", payload: makeTIFFCustom(64, 64, 32, 8, 0), wantOK: false},
+		{name: "tiff_excessive_bits_per_sample", payload: makeTIFFCustom(64, 64, 3, 128, 0), wantOK: false},
+		{name: "tiff_32bit_small_ok", payload: makeTIFFCustom(128, 128, 4, 32, 0), wantOK: true},
+
+		// Known unparsed image/document containers rejected
+		{name: "bigtiff_le", payload: []byte{'I', 'I', 0x2b, 0x00, 8, 0, 0, 0}, wantOK: false},
+		{name: "bigtiff_be", payload: []byte{'M', 'M', 0x00, 0x2b, 0, 8, 0, 0}, wantOK: false},
+		{name: "isobmff_avif", payload: []byte{0, 0, 0, 0x1c, 'f', 't', 'y', 'p', 'a', 'v', 'i', 'f'}, wantOK: false},
+		{name: "jp2_box", payload: []byte{0, 0, 0, 0x0c, 'j', 'P', ' ', ' ', 0x0d, 0x0a, 0x87, 0x0a}, wantOK: false},
+		{name: "j2k_codestream", payload: []byte{0xFF, 0x4F, 0xFF, 0x51, 0, 0}, wantOK: false},
+		{name: "jxl_naked", payload: []byte{0xFF, 0x0A, 0x00, 0x00}, wantOK: false},
+		{name: "jxl_box", payload: []byte{0, 0, 0, 0x0c, 'J', 'X', 'L', ' ', 0x0d, 0x0a, 0x87, 0x0a}, wantOK: false},
+		{name: "qoi", payload: []byte("qoif\x00\x00\x00\x10\x00\x00\x00\x10"), wantOK: false},
+		{name: "pdf", payload: []byte("%PDF-1.7\n"), wantOK: false},
+		{name: "os2_bmp_BA", payload: []byte("BA\x00\x00\x00\x00"), wantOK: false},
+		{name: "os2_bmp_IC", payload: []byte("IC\x00\x00\x00\x00"), wantOK: false},
+		{name: "ico", payload: []byte{0, 0, 1, 0, 1, 0}, wantOK: false},
+		{name: "svg_with_bom_and_ws", payload: []byte("\xEF\xBB\xBF  \n<SVG xmlns=\"http://www.w3.org/2000/svg\"/>"), wantOK: false},
+		{name: "xml", payload: []byte("<?xml version=\"1.0\"?>"), wantOK: false},
+		{name: "ppm_p6", payload: []byte("P6\n10000 10000\n255\n"), wantOK: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isSafeEncodedImagePayload(tc.payload); got != tc.wantOK {
+				t.Fatalf("isSafeEncodedImagePayload(%s) = %v, want %v", tc.name, got, tc.wantOK)
+			}
+		})
+	}
+}
+
+type testStubGlyphRenderer struct {
+	subpixel bool
+}
+
+func (r *testStubGlyphRenderer) Profile() api.RenderProfile                          { return api.RenderProfileFreeType }
+func (r *testStubGlyphRenderer) SupportsSubpixelPositioning() bool                   { return r.subpixel }
+func (r *testStubGlyphRenderer) QuantizeSubpixelOffset(pos26Dot6 int32) (int, int32) { return 0, 0 }
+func (r *testStubGlyphRenderer) HintOutline(api.Outline, api.RenderRequest) error    { return nil }
+func (r *testStubGlyphRenderer) RenderOutline(api.Outline, api.RenderRequest) (api.Bitmap, error) {
+	return nil, nil
+}
+
+func TestSFNT_2A5_SystemSetGlyphRendererClearsLoadedMetrics(t *testing.T) {
+	fontBytes := buildMinimalTTFWithSquareGlyph(t, 1000, 50, 0, 500, 600, 600)
+	sys := core.NewSystemWithServices(nil, nil, nil)
+	sys.SetGlyphRenderer(&testStubGlyphRenderer{subpixel: false})
+
+	loaded, err := NewLoader(sys).LoadFace(core.NewMemoryStream(fontBytes))
+	if err != nil {
+		t.Fatalf("LoadFace failed: %v", err)
+	}
+	face := loaded.(*Face)
+	if err := face.SetPixelSizes(20, 20); err != nil {
+		t.Fatalf("SetPixelSizes failed: %v", err)
+	}
+
+	// Prime sysGensInitialized via LoadGlyph, then inject a synthetic loadedMetrics override.
+	if _, err := face.LoadGlyph(0, api.LoadDefault); err != nil {
+		t.Fatalf("LoadGlyph failed: %v", err)
+	}
+	face.rememberLoadedMetrics(0, glyphMetrics26Dot6{advance: 9999, lsb: 111})
+	if adv, _, err := face.GetGlyphMetrics(0); err != nil || adv != 9999 {
+		t.Fatalf("GetGlyphMetrics before renderer swap = (%d, %v), want (9999, nil)", adv, err)
+	}
+
+	// Swapping renderer on System must invalidate f.loadedMetrics immediately!
+	sys.SetGlyphRenderer(&testStubGlyphRenderer{subpixel: true})
+	advAfter, _, err := face.GetGlyphMetrics(0)
+	if err != nil {
+		t.Fatalf("GetGlyphMetrics after renderer swap failed: %v", err)
+	}
+	if advAfter == 9999 {
+		t.Fatal("GetGlyphMetrics returned stale loadedMetrics after System.SetGlyphRenderer")
+	}
+	if face.loadedMetrics != nil {
+		t.Fatal("expected face.loadedMetrics to be cleared after System.SetGlyphRenderer")
+	}
+
+	// Also verify LoadGlyph path clears loadedMetrics when System.SetGlyphRenderer changes.
+	face.rememberLoadedMetrics(0, glyphMetrics26Dot6{advance: 8888, lsb: 222})
+	sys.SetGlyphRenderer(&testStubGlyphRenderer{subpixel: false})
+	if _, err := face.LoadGlyph(1, api.LoadNoHinting); err != nil {
+		t.Fatalf("LoadGlyph(1) after renderer swap failed: %v", err)
+	}
+	if _, stale := face.loadedMetrics[0]; stale {
+		t.Fatal("expected LoadGlyph to clear stale loadedMetrics[0] after System.SetGlyphRenderer")
+	}
 }

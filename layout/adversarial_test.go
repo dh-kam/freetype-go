@@ -2,6 +2,7 @@ package layout
 
 import (
 	"encoding/binary"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1255,4 +1256,1037 @@ func TestGPOS_Adversarial32BitOverflowSafety(t *testing.T) {
 	if matched, _ := gpos.applyPairPosSubtablesAt([]parsedPairPosSubtable{st}, []int{10, 20}, positions, 0, 1, newGPOSSession(2)); matched {
 		t.Fatal("expected PairPos Format 2 with huge class product to fail bounds check cleanly")
 	}
+}
+
+func TestParseLookupList_C1_OverlappingRawSubtableBudgetAndCapHint(t *testing.T) {
+	// C-1a: 64 distinct overlapping LookupTable offsets, each declaring 10,000 duplicate
+	// subtable offsets (640,000 raw > maxLookupListTotalSubtables = 262,144, though only 64
+	// after deduplication). ParseLookupList must enforce the raw budget BEFORE allocating/looping.
+	t.Run("overlapping_raw_subtable_budget_rejected", func(t *testing.T) {
+		const numLookups = 64
+		const subCount = 10000
+		const stride = 6 // distinct LookupTable headers spaced 6 bytes apart
+		listSize := 2 + numLookups*2
+		headersStart := listSize
+		// Every LookupTable at headersStart + i*stride has count=subCount; ensure trailing buffer
+		// covers 6 + subCount*2 bytes past the last header.
+		data := make([]byte, headersStart+numLookups*stride+6+subCount*2+16)
+		binary.BigEndian.PutUint16(data[0:2], numLookups)
+		for i := 0; i < numLookups; i++ {
+			ltOff := headersStart + i*stride
+			binary.BigEndian.PutUint16(data[2+i*2:4+i*2], uint16(ltOff))
+			binary.BigEndian.PutUint16(data[ltOff:ltOff+2], 1)   // Type 1
+			binary.BigEndian.PutUint16(data[ltOff+2:ltOff+4], 0) // Flag 0
+			binary.BigEndian.PutUint16(data[ltOff+4:ltOff+6], subCount)
+		}
+		if _, err := ParseLookupList(data, 0); err == nil {
+			t.Fatal("expected ParseLookupList to reject raw subtable count exceeding maxLookupListTotalSubtables")
+		}
+	})
+
+	// C-1b: Single LookupTable with 4,096 duplicate subtable offsets must cap initial slice capacity
+	// so deduplicated lookups never retain huge unused backing arrays.
+	t.Run("deduplicated_lookup_caps_backing_slice_capacity", func(t *testing.T) {
+		const subCount = 4096
+		ltOff := 4
+		data := make([]byte, ltOff+6+subCount*2+8)
+		binary.BigEndian.PutUint16(data[0:2], 1)
+		binary.BigEndian.PutUint16(data[2:4], uint16(ltOff))
+		binary.BigEndian.PutUint16(data[ltOff:ltOff+2], 1)
+		binary.BigEndian.PutUint16(data[ltOff+4:ltOff+6], subCount)
+		subRel := uint16(6 + subCount*2)
+		for i := 0; i < subCount; i++ {
+			binary.BigEndian.PutUint16(data[ltOff+6+i*2:ltOff+8+i*2], subRel)
+		}
+
+		ll, err := ParseLookupList(data, 0)
+		if err != nil {
+			t.Fatalf("ParseLookupList failed: %v", err)
+		}
+		lt := ll.Lookups[0]
+		if len(lt.subtableOffsets) != 1 || len(lt.SubtableOffsets) != 1 {
+			t.Fatalf("expected deduplicated len=1, got (%d, %d)", len(lt.subtableOffsets), len(lt.SubtableOffsets))
+		}
+		if cap(lt.subtableOffsets) > 64 || cap(lt.SubtableOffsets) > 64 {
+			t.Fatalf("expected capped capacity <= 64, got (%d, %d)", cap(lt.subtableOffsets), cap(lt.SubtableOffsets))
+		}
+	})
+}
+
+func TestLayout_H4a_ContextNullAndDuplicateRuleLoopBudget(t *testing.T) {
+	// H-4a: In all 4 context/chaining-context Format 1 & 2 parsers, inner rule loops
+	// must consume budget unconditionally BEFORE ruleRel==0, seenRule, or ruleCache checks.
+	const ruleCount = 20000
+	buildSubtable := func(format uint16, chained bool, duplicateRel bool) []byte {
+		headerSize := 6
+		if format == 2 && !chained {
+			headerSize = 8
+		} else if format == 2 && chained {
+			headerSize = 12
+		}
+		covOff := headerSize + 2
+		ruleSetOff := covOff + 6
+		ruleOff := ruleSetOff + 2 + ruleCount*2
+		data := make([]byte, ruleOff+16)
+		binary.BigEndian.PutUint16(data[0:2], format)
+		binary.BigEndian.PutUint16(data[2:4], uint16(covOff))
+		if format == 1 {
+			binary.BigEndian.PutUint16(data[4:6], 1)
+			binary.BigEndian.PutUint16(data[6:8], uint16(ruleSetOff))
+		} else if !chained {
+			binary.BigEndian.PutUint16(data[4:6], 0)
+			binary.BigEndian.PutUint16(data[6:8], 1)
+			binary.BigEndian.PutUint16(data[8:10], uint16(ruleSetOff))
+		} else {
+			binary.BigEndian.PutUint16(data[4:6], 0)
+			binary.BigEndian.PutUint16(data[6:8], 0)
+			binary.BigEndian.PutUint16(data[8:10], 0)
+			binary.BigEndian.PutUint16(data[10:12], 1)
+			binary.BigEndian.PutUint16(data[12:14], uint16(ruleSetOff))
+		}
+		putCoverageFormat1(data, covOff, 10)
+		binary.BigEndian.PutUint16(data[ruleSetOff:ruleSetOff+2], ruleCount)
+		if duplicateRel {
+			rel := uint16(ruleOff - ruleSetOff)
+			for i := 0; i < ruleCount; i++ {
+				binary.BigEndian.PutUint16(data[ruleSetOff+2+i*2:ruleSetOff+4+i*2], rel)
+			}
+			// Invalid rule (glyphCount/inputCount=0) so ruleCache stores nil on first visit.
+		}
+		return data
+	}
+
+	cases := []struct {
+		name    string
+		format  uint16
+		chained bool
+	}{
+		{"ContextF1", 1, false},
+		{"ContextF2", 2, false},
+		{"ChainContextF1", 1, true},
+		{"ChainContextF2", 2, true},
+	}
+	for _, tc := range cases {
+		for _, dup := range []bool{false, true} {
+			mode := "null"
+			if dup {
+				mode = "dup"
+			}
+			t.Run(tc.name+"_"+mode, func(t *testing.T) {
+				data := buildSubtable(tc.format, tc.chained, dup)
+				meta := newLayoutMetaCache()
+				meta.remainingContextElements = 500
+				if tc.chained {
+					_, _ = parseChainingContextSubtableDataCached(data, 0, &meta)
+				} else {
+					_, _ = parseContextSubtableDataCached(data, 0, &meta)
+				}
+				if meta.remainingContextElements != 0 {
+					t.Fatalf("expected budget (500) to be drained to 0 by %d %s rules, got remaining=%d",
+						ruleCount, mode, meta.remainingContextElements)
+				}
+			})
+		}
+	}
+}
+
+func TestLayout_H4b_LazyMatchAllocationContextAndLigature(t *testing.T) {
+	// 1. contextSubstRule.matchIndexesBudgeted must reject immediately when len(input) > limit-index
+	//    and grow lazily from stackBuf[:1] with zero heap allocations on mismatch.
+	const ruleLen = 16384
+	matchers := make([]glyphMatcher, ruleLen)
+	matchers[0] = exactGlyphMatcher(10)
+	for i := 1; i < ruleLen; i++ {
+		matchers[i] = exactGlyphMatcher(99)
+	}
+	rule := &contextSubstRule{input: matchers}
+
+	shortGlyphs := []int{10, 20}
+	if _, ok := rule.matchIndexesBudgeted(nil, nil, shortGlyphs, 0, len(shortGlyphs), nil); ok {
+		t.Fatal("expected short input mismatch")
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, _ = rule.matchIndexesBudgeted(nil, nil, shortGlyphs, 0, len(shortGlyphs), nil)
+	}); allocs != 0 {
+		t.Fatalf("short input fast-reject allocated %.1f times, want 0", allocs)
+	}
+
+	longGlyphs := make([]int, ruleLen+16)
+	longGlyphs[0] = 10
+	for i := 1; i < len(longGlyphs); i++ {
+		longGlyphs[i] = 20 // mismatches at i=1
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, _ = rule.matchIndexesBudgeted(nil, nil, longGlyphs, 0, len(longGlyphs), nil)
+	}); allocs != 0 {
+		t.Fatalf("mismatched long context rule allocated %.1f times, want 0", allocs)
+	}
+
+	// 2. GSUB.firstLigatureSubstitutionFrom must grow compBuf lazily from stackIndexes[:1]
+	//    with zero heap allocations on mismatch against a long ligature.
+	const compCount = 8192
+	ligData := make([]byte, 32+compCount*2)
+	binary.BigEndian.PutUint16(ligData[0:2], 1)  // format 1
+	binary.BigEndian.PutUint16(ligData[2:4], 8)  // cov at 8
+	binary.BigEndian.PutUint16(ligData[4:6], 1)  // ligSetCount = 1
+	binary.BigEndian.PutUint16(ligData[6:8], 16) // ligSet at 16
+	putCoverageFormat1(ligData, 8, 10)
+	binary.BigEndian.PutUint16(ligData[16:18], 1) // ligCount = 1
+	binary.BigEndian.PutUint16(ligData[18:20], 4) // lig at 20
+	binary.BigEndian.PutUint16(ligData[20:22], 77)
+	binary.BigEndian.PutUint16(ligData[22:24], compCount)
+	for j := 0; j < compCount-1; j++ {
+		binary.BigEndian.PutUint16(ligData[24+j*2:26+j*2], 99)
+	}
+	lookup := &LookupTable{Type: 4, SubtableOffsets: []uint16{0}}
+	gsub := &GSUB{
+		Data:       ligData,
+		LookupList: &LookupList{Lookups: []*LookupTable{lookup}},
+	}
+	subs := gsub.getLigatureSubstSubtables(lookup)
+	session := newGSUBSession(len(longGlyphs))
+	if allocs := testing.AllocsPerRun(50, func() {
+		session.opsLeft = 10000
+		if _, ok := gsub.firstLigatureSubstitutionFrom(lookup, subs, longGlyphs, 0, len(longGlyphs), session); ok {
+			t.Fatal("unexpected ligature match")
+		}
+	}); allocs != 0 {
+		t.Fatalf("mismatched long ligature allocated %.1f times, want 0", allocs)
+	}
+}
+
+func TestGSUB_H4c_NoOpLookupsZeroCopyAndCallerIsolation(t *testing.T) {
+	// Build a GSUB containing:
+	// - single subst 10 -> 11 (to check caller slice isolation)
+	// - multiple subst 99 -> [99, 99] (valid subtable, no match on glyph 5)
+	// - ligature subst [99, 98] -> 97 (valid subtable, no match on glyph 5)
+	// - zero-subtable lookups for types 1, 2, 3, 4, 5, 6, 8
+	// - invalid type 7 extension & unsupported type 99
+	data := make([]byte, 128)
+	// 0: SingleSubst 10 -> 11
+	binary.BigEndian.PutUint16(data[0:2], 1)
+	binary.BigEndian.PutUint16(data[2:4], 6)
+	binary.BigEndian.PutUint16(data[4:6], 1)
+	putCoverageFormat1(data, 6, 10)
+	// 32: MultipleSubst 99 -> [99, 99]
+	binary.BigEndian.PutUint16(data[32:34], 1)
+	binary.BigEndian.PutUint16(data[34:36], 8)
+	binary.BigEndian.PutUint16(data[36:38], 1)
+	binary.BigEndian.PutUint16(data[38:40], 14)
+	putCoverageFormat1(data, 40, 99)
+	binary.BigEndian.PutUint16(data[46:48], 2)
+	binary.BigEndian.PutUint16(data[48:50], 99)
+	binary.BigEndian.PutUint16(data[50:52], 99)
+	// 64: LigatureSubst [99, 98] -> 97
+	binary.BigEndian.PutUint16(data[64:66], 1)
+	binary.BigEndian.PutUint16(data[66:68], 8)
+	binary.BigEndian.PutUint16(data[68:70], 1)
+	binary.BigEndian.PutUint16(data[70:72], 14)
+	putCoverageFormat1(data, 72, 99)
+	binary.BigEndian.PutUint16(data[78:80], 1)
+	binary.BigEndian.PutUint16(data[80:82], 4)
+	binary.BigEndian.PutUint16(data[82:84], 97)
+	binary.BigEndian.PutUint16(data[84:86], 2)
+	binary.BigEndian.PutUint16(data[86:88], 98)
+
+	lSingle := &LookupTable{Type: 1, SubtableOffsets: []uint16{0}}
+	lMult := &LookupTable{Type: 2, SubtableOffsets: []uint16{32}}
+	lLig := &LookupTable{Type: 4, SubtableOffsets: []uint16{64}}
+	noOpLookups := []*LookupTable{
+		nil,
+		{Type: 7},
+		{Type: 99},
+		{Type: 1},
+		{Type: 2},
+		{Type: 3},
+		{Type: 4},
+		{Type: 5},
+		{Type: 6},
+		{Type: 8},
+		lMult,
+		lLig,
+	}
+	gsub := &GSUB{
+		Data:       data,
+		LookupList: &LookupList{Lookups: append([]*LookupTable{lSingle}, noOpLookups...)},
+	}
+
+	// Verify applyLookup does NOT mutate caller's input slice.
+	callerIn := []int{10, 20}
+	got := gsub.applyLookup(lSingle, callerIn)
+	if callerIn[0] != 10 {
+		t.Fatalf("applyLookup mutated caller input slice: %v", callerIn)
+	}
+	if len(got) != 2 || got[0] != 11 || got[1] != 20 {
+		t.Fatalf("applyLookup = %v, want [11 20]", got)
+	}
+
+	// Warm caches, then verify zero allocations and zero slice copies on no-op lookups.
+	buf := make([]int, 1024)
+	for i := range buf {
+		buf[i] = 5
+	}
+	session := newGSUBSession(len(buf))
+	for _, lt := range noOpLookups {
+		out := gsub.applyLookupSession(lt, buf, session)
+		if &out[0] != &buf[0] {
+			t.Fatalf("lookup %+v copied input buffer on no-op path", lt)
+		}
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		session.opsLeft = 100000
+		for _, lt := range noOpLookups {
+			buf = gsub.applyLookupSession(lt, buf, session)
+		}
+	}); allocs != 0 {
+		t.Fatalf("no-op lookups allocated %.1f times per pass, want 0", allocs)
+	}
+
+	// Verify full-buffer allocation in MultipleSubst / LigatureSubst is gated by ops budget.
+	bigBuf := make([]int, 4096)
+	bigBuf[0] = 99
+	bigBuf[1] = 98
+	tight := newGSUBSession(len(bigBuf))
+	tight.opsLeft = 100 // < 4096/16 + 1 = 257
+	if out := gsub.applyMultipleSubstSession(lMult, bigBuf, tight); &out[0] != &bigBuf[0] {
+		t.Fatal("expected MultipleSubst full-buffer copy to be rejected when budget < len/16+1")
+	}
+	tight.opsLeft = 100
+	if out := gsub.applyLigatureSubstSession(lLig, bigBuf, tight); &out[0] != &bigBuf[0] {
+		t.Fatal("expected LigatureSubst full-buffer copy to be rejected when budget < len/16+1")
+	}
+}
+
+func TestGSUB_H4d_ExecuteContextRuleInputIndexesRemapBudget(t *testing.T) {
+	// Build a MultipleSubst lookup (10 -> [10, 10]) invoked 200 times at the LAST glyph
+	// of a 4,000-glyph inputIndexes slice so tailCost is tiny (1 op), isolating the
+	// O(len(inputIndexes)) remap cost in executeContextRule.
+	data := make([]byte, 64)
+	binary.BigEndian.PutUint16(data[0:2], 1)
+	binary.BigEndian.PutUint16(data[2:4], 8)
+	binary.BigEndian.PutUint16(data[4:6], 1)
+	binary.BigEndian.PutUint16(data[6:8], 14)
+	putCoverageFormat1(data, 8, 10)
+	binary.BigEndian.PutUint16(data[14:16], 2)
+	binary.BigEndian.PutUint16(data[16:18], 10)
+	binary.BigEndian.PutUint16(data[18:20], 10)
+
+	gsub := &GSUB{
+		Data:       data,
+		LookupList: &LookupList{Lookups: []*LookupTable{{Type: 2, SubtableOffsets: []uint16{0}}}},
+	}
+
+	const n = 4000
+	glyphs := make([]int, n)
+	inputIndexes := make([]int, n)
+	for i := 0; i < n; i++ {
+		glyphs[i] = 1
+		inputIndexes[i] = i
+	}
+	glyphs[n-1] = 10
+
+	const numRecords = 200
+	records := make([]chainSubstRecord, numRecords)
+	for i := range records {
+		records[i] = chainSubstRecord{index: n - 1, lookupIndex: 0}
+	}
+	rule := &contextSubstRule{substRecords: records}
+
+	session := newGSUBSession(n)
+	session.opsLeft = 500 // enough for at most ~1 remap (4000/16+1 = 251 ops each)
+	res := gsub.executeContextRule(rule, inputIndexes, glyphs, 0, 0, session)
+	if session.opsLeft != 0 {
+		t.Fatalf("expected executeContextRule remap budget to drain opsLeft to 0, got %d", session.opsLeft)
+	}
+	// Each executed record adds 1 glyph; with opsLeft=500 and remap cost 251, at most 2 records can run.
+	if added := len(res.glyphs) - n; added > 2 {
+		t.Fatalf("expected remap budget to stop after <=2 expansions, got %d expansions", added)
+	}
+}
+
+func TestLayout_M4_MultiRunBiDiCachingBudgetAndConcurrency(t *testing.T) {
+	// Build a table with 4,000 lookups (only 2 active), 1,000 scripts, and 1,000 features
+	// including Arabic 'init' (10 -> 110) and Latin 'liga' (10,20 -> 99) in GSUB,
+	// plus Latin 'kern' (+50 XAdvance on 10) in GPOS.
+	const numLookups = 4000
+	const numScripts = 1000
+	const numFeatures = 1000
+
+	data := make([]byte, 512)
+	// 0: SingleSubst 10 -> 110 (Arabic init)
+	binary.BigEndian.PutUint16(data[0:2], 1)
+	binary.BigEndian.PutUint16(data[2:4], 6)
+	binary.BigEndian.PutUint16(data[4:6], 100)
+	putCoverageFormat1(data, 6, 10)
+
+	// 32: SingleSubst 10 -> 210 (Latin liga/ccmp)
+	binary.BigEndian.PutUint16(data[32:34], 1)
+	binary.BigEndian.PutUint16(data[34:36], 6)
+	binary.BigEndian.PutUint16(data[36:38], 200)
+	putCoverageFormat1(data, 38, 10)
+
+	// 64: GPOS SinglePosFormat1: glyph 10 -> XAdvance +50
+	binary.BigEndian.PutUint16(data[64:66], 1)
+	binary.BigEndian.PutUint16(data[66:68], 8) // cov at 72
+	binary.BigEndian.PutUint16(data[68:70], 0x0004)
+	binary.BigEndian.PutUint16(data[70:72], 50)
+	putCoverageFormat1(data, 72, 10)
+
+	// 96: FeatureTable A (1 lookup: index 0)
+	featOffA := 96
+	binary.BigEndian.PutUint16(data[featOffA:featOffA+2], 0)
+	binary.BigEndian.PutUint16(data[featOffA+2:featOffA+4], 1)
+	binary.BigEndian.PutUint16(data[featOffA+4:featOffA+6], 0)
+
+	// 112: FeatureTable B (1 lookup: index 1)
+	featOffB := 112
+	binary.BigEndian.PutUint16(data[featOffB:featOffB+2], 0)
+	binary.BigEndian.PutUint16(data[featOffB+2:featOffB+4], 1)
+	binary.BigEndian.PutUint16(data[featOffB+4:featOffB+6], 1)
+
+	// 128: ScriptTable Arab -> default LangSys at +4 (132): feature index 0 ('init')
+	arabScriptOff := 128
+	binary.BigEndian.PutUint16(data[arabScriptOff:arabScriptOff+2], 4)
+	binary.BigEndian.PutUint16(data[arabScriptOff+2:arabScriptOff+4], 0)
+	binary.BigEndian.PutUint16(data[arabScriptOff+4:arabScriptOff+6], 0)
+	binary.BigEndian.PutUint16(data[arabScriptOff+6:arabScriptOff+8], noRequiredFeature)
+	binary.BigEndian.PutUint16(data[arabScriptOff+8:arabScriptOff+10], 1)
+	binary.BigEndian.PutUint16(data[arabScriptOff+10:arabScriptOff+12], 0)
+
+	// 160: ScriptTable Latn -> default LangSys at +4 (164): feature index 1 ('ccmp'/'kern')
+	latnScriptOff := 160
+	binary.BigEndian.PutUint16(data[latnScriptOff:latnScriptOff+2], 4)
+	binary.BigEndian.PutUint16(data[latnScriptOff+2:latnScriptOff+4], 0)
+	binary.BigEndian.PutUint16(data[latnScriptOff+4:latnScriptOff+6], 0)
+	binary.BigEndian.PutUint16(data[latnScriptOff+6:latnScriptOff+8], noRequiredFeature)
+	binary.BigEndian.PutUint16(data[latnScriptOff+8:latnScriptOff+10], 1)
+	binary.BigEndian.PutUint16(data[latnScriptOff+10:latnScriptOff+12], 1)
+
+	scripts := make([]ScriptRecord, numScripts)
+	for i := 0; i < numScripts-2; i++ {
+		scripts[i] = ScriptRecord{Tag: 0x78787878, Offset: latnScriptOff} // dummy tags
+	}
+	scripts[numScripts-2] = ScriptRecord{Tag: TagScriptArab, Offset: arabScriptOff}
+	scripts[numScripts-1] = ScriptRecord{Tag: TagScriptLatn, Offset: latnScriptOff}
+
+	gsubFeatures := make([]FeatureRecord, numFeatures)
+	gposFeatures := make([]FeatureRecord, numFeatures)
+	for i := range gsubFeatures {
+		gsubFeatures[i] = FeatureRecord{Tag: 0x73733031, Offset: featOffA}
+		gposFeatures[i] = FeatureRecord{Tag: 0x73733031, Offset: featOffA}
+	}
+	gsubFeatures[0] = FeatureRecord{Tag: TagFeatInit, Offset: featOffA}
+	gsubFeatures[1] = FeatureRecord{Tag: TagFeatCcmp, Offset: featOffB}
+	gposFeatures[0] = FeatureRecord{Tag: 0x6d61726b, Offset: featOffA} // "mark" (inactive on empty)
+	gposFeatures[1] = FeatureRecord{Tag: 0x6b65726e, Offset: featOffB} // "kern"
+
+	gsubLookups := make([]*LookupTable, numLookups)
+	gposLookups := make([]*LookupTable, numLookups)
+	gsubLookups[0] = &LookupTable{Type: 1, SubtableOffsets: []uint16{0}}
+	gsubLookups[1] = &LookupTable{Type: 1, SubtableOffsets: []uint16{32}}
+	gposLookups[0] = &LookupTable{Type: 1}
+	gposLookups[1] = &LookupTable{Type: 1, SubtableOffsets: []uint16{64}}
+	for i := 2; i < numLookups; i++ {
+		gsubLookups[i] = &LookupTable{Type: 1}
+		gposLookups[i] = &LookupTable{Type: 1}
+	}
+
+	makeTables := func() (*GSUB, *GPOS) {
+		return &GSUB{
+				Data:        data,
+				ScriptList:  &ScriptList{Scripts: scripts},
+				FeatureList: &FeatureList{Features: gsubFeatures},
+				LookupList:  &LookupList{Lookups: gsubLookups},
+			}, &GPOS{
+				Data:        data,
+				ScriptList:  &ScriptList{Scripts: scripts},
+				FeatureList: &FeatureList{Features: gposFeatures},
+				LookupList:  &LookupList{Lookups: gposLookups},
+			}
+	}
+
+	// 1. Cache-miss budget exhaustion must NOT poison the cache!
+	gsub, gpos := makeTables()
+	tinyBudget := 5
+	outTiny, _ := gsub.SubstituteRunDetailedWithBudget([]int{10}, TagScriptLatn, DirLTR, nil, 0, &tinyBudget)
+	if tinyBudget != 0 || outTiny[0] != 10 {
+		t.Fatalf("expected tiny budget (5) to exhaust during script scan: budget=%d out=%v", tinyBudget, outTiny)
+	}
+	tinyPosBudget := 5
+	posTiny := make([]GlyphPosition, 1)
+	gpos.PositionDefaultDetailedForRunWithLigCompsBudgetInto([]int{10}, nil, TagScriptLatn, DirLTR, posTiny, &tinyPosBudget)
+	if tinyPosBudget != 0 || posTiny[0].XAdvance != 0 {
+		t.Fatalf("expected tiny GPOS budget (5) to exhaust during script scan: budget=%d pos=%+v", tinyPosBudget, posTiny[0])
+	}
+
+	// Now with normal budget, the unpoisoned cache must resolve and shape accurately!
+	fullBudget := 50000
+	outLatn, _ := gsub.SubstituteRunDetailedWithBudget([]int{10}, TagScriptLatn, DirLTR, nil, 0, &fullBudget)
+	if len(outLatn) != 1 || outLatn[0] != 210 {
+		t.Fatalf("Latn shaping after tiny-budget miss = %v, want [210]", outLatn)
+	}
+	outArab, _ := gsub.SubstituteRunDetailedWithBudget([]int{10}, TagScriptArab, DirRTL, []uint32{FeatureMaskInit}, 0, &fullBudget)
+	if len(outArab) != 1 || outArab[0] != 110 {
+		t.Fatalf("Arab shaping = %v, want [110]", outArab)
+	}
+	posLatn := make([]GlyphPosition, 1)
+	gposBudget := 50000
+	gpos.PositionDefaultDetailedForRunWithLigCompsBudgetInto([]int{10}, nil, TagScriptLatn, DirLTR, posLatn, &gposBudget)
+	if posLatn[0].XAdvance != 50 {
+		t.Fatalf("GPOS Latn XAdvance = %d, want 50", posLatn[0].XAdvance)
+	}
+	if !gpos.HasKernFeatureForScript(TagScriptLatn) {
+		t.Fatal("expected HasKernFeatureForScript(latn) == true")
+	}
+	if gpos.HasKernFeatureForScript(TagScriptArab) {
+		t.Fatal("expected HasKernFeatureForScript(arab) == false")
+	}
+
+	// 2. 2,000 alternating BiDi runs must hit the compact cache without scanning 4,000 inactive lookups.
+	start := time.Now()
+	const runs = 2000
+	runBudget := 200000
+	gposRunBudget := 200000
+	for i := 0; i < runs; i++ {
+		if i%2 == 0 {
+			o, _ := gsub.SubstituteRunDetailedWithBudget([]int{10}, TagScriptLatn, DirLTR, nil, 0, &runBudget)
+			if o[0] != 210 {
+				t.Fatalf("run %d Latn = %v, want [210]", i, o)
+			}
+			p := make([]GlyphPosition, 1)
+			gpos.PositionDefaultDetailedForRunWithLigCompsBudgetInto([]int{10}, nil, TagScriptLatn, DirLTR, p, &gposRunBudget)
+			if p[0].XAdvance != 50 || !gpos.HasKernFeatureForScript(TagScriptLatn) {
+				t.Fatalf("run %d GPOS Latn mismatch", i)
+			}
+		} else {
+			o, _ := gsub.SubstituteRunDetailedWithBudget([]int{10}, TagScriptArab, DirRTL, []uint32{FeatureMaskInit}, 0, &runBudget)
+			if o[0] != 110 {
+				t.Fatalf("run %d Arab = %v, want [110]", i, o)
+			}
+			p := make([]GlyphPosition, 1)
+			gpos.PositionDefaultDetailedForRunWithLigCompsBudgetInto([]int{10}, nil, TagScriptArab, DirRTL, p, &gposRunBudget)
+			if gpos.HasKernFeatureForScript(TagScriptArab) {
+				t.Fatalf("run %d GPOS Arab unexpected kern", i)
+			}
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("%d alternating BiDi runs took too long: %v", runs, elapsed)
+	}
+	// Each cached 1-glyph run with 1 active lookup should consume only a handful of ops (< 20),
+	// nowhere near 4,000 lookups * 2,000 runs.
+	if runBudget < 150000 || gposRunBudget < 150000 {
+		t.Fatalf("cached multi-run BiDi drained unexpected ops: gsubLeft=%d gposLeft=%d", runBudget, gposRunBudget)
+	}
+
+	// 3. Concurrent access under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				if (id+i)%2 == 0 {
+					o, _ := gsub.SubstituteRunDetailed([]int{10}, TagScriptLatn, DirLTR, nil)
+					if len(o) != 1 || o[0] != 210 {
+						t.Errorf("concurrent Latn = %v", o)
+						return
+					}
+					if !gpos.HasKernFeatureForScript(TagScriptLatn) {
+						t.Errorf("concurrent HasKern(latn) = false")
+						return
+					}
+				} else {
+					o, _ := gsub.SubstituteRunDetailed([]int{10}, TagScriptArab, DirRTL, []uint32{FeatureMaskInit})
+					if len(o) != 1 || o[0] != 110 {
+						t.Errorf("concurrent Arab = %v", o)
+						return
+					}
+					p := make([]GlyphPosition, 1)
+					gpos.PositionDefaultDetailedForRunInto([]int{10}, TagScriptArab, DirRTL, p)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestGSUB_2B1_CollectOutputGlyphsContextBudgetAndDedup(t *testing.T) {
+	// Helper to build a GSUB with 1 script (latn) -> 1 LangSys -> 1 feature referencing all lookups 0..numLookups-1.
+	buildGSUBWithLookups := func(data []byte, lookups []*LookupTable) *GSUB {
+		scriptOff := len(data)
+		langSysOff := scriptOff + 4
+		featOff := langSysOff + 8
+		featSize := 4 + len(lookups)*2
+		buf := make([]byte, featOff+featSize)
+		copy(buf, data)
+		// Script table at scriptOff: defaultLangSysOffset = 4, langSysCount = 0
+		binary.BigEndian.PutUint16(buf[scriptOff:scriptOff+2], 4)
+		binary.BigEndian.PutUint16(buf[scriptOff+2:scriptOff+4], 0)
+		// LangSys at langSysOff: lookupOrder=0, req=0xFFFF, featCount=1, featIdx[0]=0
+		binary.BigEndian.PutUint16(buf[langSysOff+2:langSysOff+4], 0xFFFF)
+		binary.BigEndian.PutUint16(buf[langSysOff+4:langSysOff+6], 1)
+		binary.BigEndian.PutUint16(buf[langSysOff+6:langSysOff+8], 0)
+		// Feature table at featOff: params=0, lookupCount=len(lookups), indices 0..len-1
+		binary.BigEndian.PutUint16(buf[featOff+2:featOff+4], uint16(len(lookups)))
+		for i := range lookups {
+			binary.BigEndian.PutUint16(buf[featOff+4+i*2:featOff+6+i*2], uint16(i))
+		}
+		return &GSUB{
+			Data:        buf,
+			ScriptList:  &ScriptList{Scripts: []ScriptRecord{{Tag: TagScriptLatn, Offset: scriptOff}}},
+			FeatureList: &FeatureList{Features: []FeatureRecord{{Tag: TagFeatLiga, Offset: featOff}}},
+			LookupList:  &LookupList{Lookups: lookups},
+		}
+	}
+
+	// Build a SingleSubst Format 1 subtable (12 bytes) at off in buf mapping glyph 10 -> outGlyph.
+	putSingleSubst := func(buf []byte, off int, outGlyph uint16) {
+		binary.BigEndian.PutUint16(buf[off:off+2], 1)             // format 1
+		binary.BigEndian.PutUint16(buf[off+2:off+4], 6)           // cov at +6
+		binary.BigEndian.PutUint16(buf[off+4:off+6], outGlyph-10) // delta
+		binary.BigEndian.PutUint16(buf[off+6:off+8], 1)           // cov format 1
+		binary.BigEndian.PutUint16(buf[off+8:off+10], 1)          // glyphCount = 1
+		binary.BigEndian.PutUint16(buf[off+10:off+12], 10)        // glyph[0] = 10
+	}
+
+	// Build a valid ContextSubst Format 1 subtable at off with 1 minimal ruleSet at index 0
+	// and ruleSetCount-1 empty ruleSets (offsets 0).
+	// Size = 6 + ruleSetCount*2 + 6 (coverage) + 4 (SubRuleSet) + 4 (SubRule) = 20 + ruleSetCount*2.
+	putSparseContextF1 := func(buf []byte, off int, ruleSetCount int) {
+		covRel := 6 + ruleSetCount*2
+		ruleSetRel := covRel + 6
+		binary.BigEndian.PutUint16(buf[off:off+2], 1)
+		binary.BigEndian.PutUint16(buf[off+2:off+4], uint16(covRel))
+		binary.BigEndian.PutUint16(buf[off+4:off+6], uint16(ruleSetCount))
+		binary.BigEndian.PutUint16(buf[off+6:off+8], uint16(ruleSetRel)) // ruleSets[0] valid
+		covOff := off + covRel
+		binary.BigEndian.PutUint16(buf[covOff:covOff+2], 1)
+		binary.BigEndian.PutUint16(buf[covOff+2:covOff+4], 1)
+		binary.BigEndian.PutUint16(buf[covOff+4:covOff+6], 10)
+		rsOff := off + ruleSetRel
+		binary.BigEndian.PutUint16(buf[rsOff:rsOff+2], 1)   // subRuleCount = 1
+		binary.BigEndian.PutUint16(buf[rsOff+2:rsOff+4], 4) // subRule[0] at +4
+		binary.BigEndian.PutUint16(buf[rsOff+4:rsOff+6], 1) // glyphCount = 1
+		binary.BigEndian.PutUint16(buf[rsOff+6:rsOff+8], 0) // substCount = 0
+	}
+
+	hasGlyph := func(glyphs []int, want int) bool {
+		for _, g := range glyphs {
+			if g == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Shared contextual subtable referenced by 2,000 lookups is deduplicated via seenRuleSetTables
+	//    so it traverses its 10,000 ruleSets once and still reaches the trailing SingleSubst lookup.
+	t.Run("shared_context_subtable_deduped_across_lookups", func(t *testing.T) {
+		const (
+			sharedLookups = 2000
+			ruleSetCount  = 10000
+			sentinelGlyph = 777
+		)
+		ctxSize := 20 + ruleSetCount*2
+		data := make([]byte, ctxSize+12)
+		putSparseContextF1(data, 0, ruleSetCount)
+		putSingleSubst(data, ctxSize, sentinelGlyph)
+
+		lookups := make([]*LookupTable, sharedLookups+1)
+		for i := 0; i < sharedLookups; i++ {
+			lookups[i] = &LookupTable{Type: 5, subtableOffsets: []int{0}}
+		}
+		lookups[sharedLookups] = &LookupTable{Type: 1, subtableOffsets: []int{ctxSize}}
+
+		gsub := buildGSUBWithLookups(data, lookups)
+		if subs := gsub.getContextualSubtables(lookups[0], false); len(subs) != 1 || len(subs[0].ruleSets) != ruleSetCount {
+			t.Fatalf("expected valid parsed context subtable with %d ruleSets, got len(subs)=%d", ruleSetCount, len(subs))
+		}
+		start := time.Now()
+		got := gsub.CollectOutputGlyphsForScripts([]uint32{TagScriptLatn})
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("shared contextual CollectOutputGlyphsForScripts took too long: %v", elapsed)
+		}
+		if !hasGlyph(got, sentinelGlyph) {
+			t.Fatalf("expected shared contextual subtable dedup to preserve budget and collect sentinel glyph %d, got %v", sentinelGlyph, got)
+		}
+	})
+
+	// 2. Distinct contextual subtables with empty ruleSets exceeding maxCollectSteps (262,144)
+	//    must consume steps at the top of `for _, rules := range st.ruleSets` and stop early.
+	t.Run("distinct_empty_rule_sets_consume_step_budget", func(t *testing.T) {
+		const (
+			numCtxLookups = 30
+			ruleSetCount  = 10000 // 30 * 10,000 = 300,000 > maxCollectSteps (262,144)
+			sentinelGlyph = 888
+		)
+		ctxSize := 20 + ruleSetCount*2
+		data := make([]byte, numCtxLookups*ctxSize+12)
+		lookups := make([]*LookupTable, numCtxLookups+1)
+		for i := 0; i < numCtxLookups; i++ {
+			off := i * ctxSize
+			putSparseContextF1(data, off, ruleSetCount)
+			lookups[i] = &LookupTable{Type: 5, subtableOffsets: []int{off}}
+		}
+		singleOff := numCtxLookups * ctxSize
+		putSingleSubst(data, singleOff, sentinelGlyph)
+		lookups[numCtxLookups] = &LookupTable{Type: 1, subtableOffsets: []int{singleOff}}
+
+		gsub := buildGSUBWithLookups(data, lookups)
+		if subs := gsub.getContextualSubtables(lookups[0], false); len(subs) != 1 || len(subs[0].ruleSets) != ruleSetCount {
+			t.Fatalf("expected valid parsed context subtable with %d ruleSets, got len(subs)=%d", ruleSetCount, len(subs))
+		}
+		got := gsub.CollectOutputGlyphsForScripts([]uint32{TagScriptLatn})
+		if hasGlyph(got, sentinelGlyph) {
+			t.Fatalf("expected 300,000 empty ruleSets to exhaust step budget before reaching sentinel glyph %d", sentinelGlyph)
+		}
+	})
+
+	// 3. Duplicate ruleSets across distinct ruleSet tables, nil rules, and duplicate rules
+	//    must each consume step budget unconditionally at the top of both loops.
+	t.Run("dup_rule_sets_nil_rules_and_dup_rules_consume_step_budget", func(t *testing.T) {
+		const (
+			numCtxLookups = 30
+			entriesEach   = 10000 // 30 * 10,000 = 300,000 > maxCollectSteps (262,144)
+			sentinelGlyph = 999
+		)
+		sharedRule := &contextSubstRule{}
+		sharedRuleSlice := []*contextSubstRule{sharedRule}
+
+		modes := []string{"dup_rule_sets", "nil_rules", "dup_rules"}
+		for _, mode := range modes {
+			t.Run(mode, func(t *testing.T) {
+				data := make([]byte, 12)
+				putSingleSubst(data, 0, sentinelGlyph)
+
+				lookups := make([]*LookupTable, numCtxLookups+1)
+				for i := 0; i < numCtxLookups; i++ {
+					lookups[i] = &LookupTable{Type: 5}
+				}
+				lookups[numCtxLookups] = &LookupTable{Type: 1, subtableOffsets: []int{0}}
+				gsub := buildGSUBWithLookups(data, lookups)
+
+				cache := gsub.ensureCacheLocked()
+				for i := 0; i < numCtxLookups; i++ {
+					var rs [][]*contextSubstRule
+					switch mode {
+					case "dup_rule_sets":
+						rs = make([][]*contextSubstRule, entriesEach)
+						for j := range rs {
+							rs[j] = sharedRuleSlice
+						}
+					case "nil_rules":
+						rules := make([]*contextSubstRule, entriesEach)
+						rs = [][]*contextSubstRule{rules}
+					case "dup_rules":
+						rules := make([]*contextSubstRule, entriesEach)
+						for j := range rules {
+							rules[j] = sharedRule
+						}
+						rs = [][]*contextSubstRule{rules}
+					}
+					cache.lookupContext[lookups[i]] = []parsedContextSubtable{
+						{valid: true, format: 1, ruleSets: rs},
+					}
+				}
+
+				got := gsub.CollectOutputGlyphsForScripts([]uint32{TagScriptLatn})
+				if hasGlyph(got, sentinelGlyph) {
+					t.Fatalf("mode %s: expected 300,000 entries to exhaust step budget before reaching sentinel glyph %d", mode, sentinelGlyph)
+				}
+			})
+		}
+	})
+}
+
+func TestLayout_2B3_BudgetedFeatureSelectionAndHasKern(t *testing.T) {
+	// Helper: build minimal Script(defaultLangSys -> featureIdx) + Feature(lookupIdx) + SingleSubst(in->out) / SinglePos(xAdv).
+	buildSingleSubstBytes := func(inGlyph, outGlyph uint16) []byte {
+		b := make([]byte, 12)
+		binary.BigEndian.PutUint16(b[0:2], 1)
+		binary.BigEndian.PutUint16(b[2:4], 6)
+		binary.BigEndian.PutUint16(b[4:6], outGlyph-inGlyph)
+		binary.BigEndian.PutUint16(b[6:8], 1)
+		binary.BigEndian.PutUint16(b[8:10], 1)
+		binary.BigEndian.PutUint16(b[10:12], inGlyph)
+		return b
+	}
+	buildSinglePosBytes := func(glyph uint16, xAdv int16) []byte {
+		b := make([]byte, 14)
+		binary.BigEndian.PutUint16(b[0:2], 1)            // Format 1
+		binary.BigEndian.PutUint16(b[2:4], 8)            // Coverage at +8
+		binary.BigEndian.PutUint16(b[4:6], 0x0004)       // ValueFormat: XAdvance
+		binary.BigEndian.PutUint16(b[6:8], uint16(xAdv)) // XAdvance
+		binary.BigEndian.PutUint16(b[8:10], 1)           // Cov format 1
+		binary.BigEndian.PutUint16(b[10:12], 1)          // count 1
+		binary.BigEndian.PutUint16(b[12:14], glyph)      // glyph
+		return b
+	}
+
+	// 1. GPOS.HasKernFeatureForScript: bounded by minLayoutOpBudget and must NOT cache incomplete results.
+	t.Run("has_kern_budget_and_no_cache_poisoning", func(t *testing.T) {
+		const (
+			scriptOff = 0
+			langOff   = 4
+			featOff   = 12
+			posOff    = 18
+		)
+		data := make([]byte, posOff+14)
+		binary.BigEndian.PutUint16(data[scriptOff:scriptOff+2], 4)
+		binary.BigEndian.PutUint16(data[langOff+2:langOff+4], 0xFFFF)
+		binary.BigEndian.PutUint16(data[langOff+4:langOff+6], 1)
+		binary.BigEndian.PutUint16(data[langOff+6:langOff+8], 0)
+		binary.BigEndian.PutUint16(data[featOff+2:featOff+4], 1)
+		binary.BigEndian.PutUint16(data[featOff+4:featOff+6], 0)
+		copy(data[posOff:], buildSinglePosBytes(10, 50))
+
+		const dummyScripts = minLayoutOpBudget + 2000
+		scripts := make([]ScriptRecord, dummyScripts+1)
+		for i := 0; i < dummyScripts; i++ {
+			scripts[i] = ScriptRecord{Tag: 0x61616161, Offset: scriptOff}
+		}
+		scripts[dummyScripts] = ScriptRecord{Tag: TagScriptLatn, Offset: scriptOff}
+
+		gpos := &GPOS{
+			Data:        data,
+			ScriptList:  &ScriptList{Scripts: scripts},
+			FeatureList: &FeatureList{Features: []FeatureRecord{{Tag: 0x6b65726e, Offset: featOff}}},
+			LookupList:  &LookupList{Lookups: []*LookupTable{{Type: 1, subtableOffsets: []int{posOff}}}},
+		}
+
+		// Exhausts budget during script scan -> returns false and MUST NOT cache false.
+		if gpos.HasKernFeatureForScript(TagScriptLatn) {
+			t.Fatal("expected HasKernFeatureForScript to stop early when script scan exceeds minLayoutOpBudget")
+		}
+		if gpos.cache != nil {
+			if _, cached := gpos.cache.hasKern[TagScriptLatn]; cached {
+				t.Fatal("HasKernFeatureForScript cached incomplete result after budget exhaustion")
+			}
+		}
+
+		// Trimming scripts on the SAME GPOS instance must now resolve true and populate cache.
+		gpos.ScriptList.Scripts = scripts[dummyScripts:]
+		if !gpos.HasKernFeatureForScript(TagScriptLatn) {
+			t.Fatal("expected HasKernFeatureForScript to return true after unpoisoned retry")
+		}
+		if gpos.cache == nil || !gpos.cache.hasKern[TagScriptLatn] {
+			t.Fatal("expected completed HasKernFeatureForScript result to be cached")
+		}
+
+		// Fallback path (nil ScriptList, > minLayoutOpBudget features with kern at the end) must also bound & not cache.
+		const dummyFeats = minLayoutOpBudget + 500
+		feats := make([]FeatureRecord, dummyFeats+1)
+		for i := 0; i < dummyFeats; i++ {
+			feats[i] = FeatureRecord{Tag: 0x76657274, Offset: featOff} // 'vert'
+		}
+		feats[dummyFeats] = FeatureRecord{Tag: 0x6b65726e, Offset: featOff} // 'kern'
+		gposFallback := &GPOS{
+			Data:        data,
+			FeatureList: &FeatureList{Features: feats},
+			LookupList:  &LookupList{Lookups: []*LookupTable{{Type: 1, subtableOffsets: []int{posOff}}}},
+		}
+		if gposFallback.HasKernFeatureForScript(TagScriptLatn) {
+			t.Fatal("expected fallback HasKernFeatureForScript to stop when feature scan exceeds minLayoutOpBudget")
+		}
+		if gposFallback.cache != nil {
+			if _, cached := gposFallback.cache.hasKern[TagScriptLatn]; cached {
+				t.Fatal("fallback HasKernFeatureForScript cached incomplete result after budget exhaustion")
+			}
+		}
+	})
+
+	// 2. GSUB.SubstituteDefaultForScript preserves exact isDefaultGSUBFeatureTag semantics
+	//    (does NOT activate ltra/ltrm/rtla/vert, DOES activate liga + RequiredFeatureIndex)
+	//    and enforces session op budget during script/feature selection.
+	t.Run("substitute_default_for_script_semantics_and_budget", func(t *testing.T) {
+		var data []byte
+		appendSub := func(in, out uint16) int {
+			off := len(data)
+			data = append(data, buildSingleSubstBytes(in, out)...)
+			return off
+		}
+		offLiga := appendSub(10, 11)
+		offLtra := appendSub(11, 12)
+		offLtrm := appendSub(11, 13)
+		offRtla := appendSub(11, 14)
+		offVert := appendSub(11, 15)
+		offReq := appendSub(20, 21)
+
+		appendFeat := func(lookupIdx uint16) int {
+			off := len(data)
+			data = append(data, 0, 0, 0, 1, byte(lookupIdx>>8), byte(lookupIdx))
+			return off
+		}
+		fLiga := appendFeat(0)
+		fLtra := appendFeat(1)
+		fLtrm := appendFeat(2)
+		fRtla := appendFeat(3)
+		fVert := appendFeat(4)
+		fReq := appendFeat(5)
+
+		// Script latn: DefaultLangSys with req=0xFFFF, features=[0,1,2,3,4]
+		latnScriptOff := len(data)
+		data = append(data, 0, 4, 0, 0) // defaultLangSysOffset=4, langSysCount=0
+		data = append(data, 0, 0, 0xFF, 0xFF, 0, 5, 0, 0, 0, 1, 0, 2, 0, 3, 0, 4)
+
+		// Script DFLT: DefaultLangSys with req=5 (non-default tag 'reqf'), features=[]
+		dfltScriptOff := len(data)
+		data = append(data, 0, 4, 0, 0)
+		data = append(data, 0, 0, 0, 5, 0, 0)
+
+		features := []FeatureRecord{
+			{Tag: TagFeatLiga, Offset: fLiga},
+			{Tag: TagFeatLtra, Offset: fLtra},
+			{Tag: TagFeatLtrm, Offset: fLtrm},
+			{Tag: TagFeatRtla, Offset: fRtla},
+			{Tag: 0x76657274, Offset: fVert}, // 'vert'
+			{Tag: 0x72657166, Offset: fReq},  // 'reqf'
+		}
+		lookups := []*LookupTable{
+			{Type: 1, subtableOffsets: []int{offLiga}},
+			{Type: 1, subtableOffsets: []int{offLtra}},
+			{Type: 1, subtableOffsets: []int{offLtrm}},
+			{Type: 1, subtableOffsets: []int{offRtla}},
+			{Type: 1, subtableOffsets: []int{offVert}},
+			{Type: 1, subtableOffsets: []int{offReq}},
+		}
+
+		gsub := &GSUB{
+			Data: data,
+			ScriptList: &ScriptList{Scripts: []ScriptRecord{
+				{Tag: tagDefaultScriptUpper, Offset: dfltScriptOff},
+				{Tag: TagScriptLatn, Offset: latnScriptOff},
+			}},
+			FeatureList: &FeatureList{Features: features},
+			LookupList:  &LookupList{Lookups: lookups},
+		}
+
+		// Latn: only 'liga' applies (10 -> 11); ltra/ltrm/rtla/vert MUST NOT apply.
+		if got := gsub.SubstituteDefaultForScript([]int{10}, TagScriptLatn); len(got) != 1 || got[0] != 11 {
+			t.Fatalf("SubstituteDefaultForScript(latn) = %v, want [11] (exact isDefaultGSUBFeatureTag semantics)", got)
+		}
+		// DFLT: RequiredFeatureIndex (5 -> 20->21) applies even though tag 'reqf' is non-default.
+		if got := gsub.SubstituteDefaultForScript([]int{20}, 0); len(got) != 1 || got[0] != 21 {
+			t.Fatalf("SubstituteDefaultForScript(DFLT req) = %v, want [21]", got)
+		}
+
+		// Budget exhaustion: > minLayoutOpBudget scripts before latn must stop cleanly without applying liga.
+		const dummyScripts = minLayoutOpBudget + 2000
+		hugeScripts := make([]ScriptRecord, dummyScripts+1)
+		for i := 0; i < dummyScripts; i++ {
+			hugeScripts[i] = ScriptRecord{Tag: 0x61616161, Offset: latnScriptOff}
+		}
+		hugeScripts[dummyScripts] = ScriptRecord{Tag: TagScriptLatn, Offset: latnScriptOff}
+		gsubHuge := &GSUB{
+			Data:        data,
+			ScriptList:  &ScriptList{Scripts: hugeScripts},
+			FeatureList: &FeatureList{Features: features},
+			LookupList:  &LookupList{Lookups: lookups},
+		}
+		if got := gsubHuge.SubstituteDefaultForScript([]int{10}, TagScriptLatn); len(got) != 1 || got[0] != 10 {
+			t.Fatalf("SubstituteDefaultForScript with >minLayoutOpBudget scripts = %v, want [10]", got)
+		}
+	})
+
+	// 3. GSUB.Substitute and GPOS.PositionDetailedInto enforce session op budget across
+	//    both ScriptList selection and nil-ScriptList FeatureList fallback.
+	t.Run("substitute_and_position_detailed_into_budgeted", func(t *testing.T) {
+		const (
+			scriptOff = 0
+			langOff   = 4
+			featOff   = 12
+			subOff    = 18
+			posOff    = 30
+		)
+		data := make([]byte, posOff+14)
+		binary.BigEndian.PutUint16(data[scriptOff:scriptOff+2], 4)
+		binary.BigEndian.PutUint16(data[langOff+2:langOff+4], 0xFFFF)
+		binary.BigEndian.PutUint16(data[langOff+4:langOff+6], 1)
+		binary.BigEndian.PutUint16(data[langOff+6:langOff+8], 0)
+		binary.BigEndian.PutUint16(data[featOff+2:featOff+4], 1)
+		binary.BigEndian.PutUint16(data[featOff+4:featOff+6], 0)
+		copy(data[subOff:], buildSingleSubstBytes(10, 42))
+		copy(data[posOff:], buildSinglePosBytes(10, 75))
+
+		// Normal small table works for both.
+		smallScripts := &ScriptList{Scripts: []ScriptRecord{{Tag: tagDefaultScriptUpper, Offset: scriptOff}}}
+		gsubSmall := &GSUB{
+			Data:        data,
+			ScriptList:  smallScripts,
+			FeatureList: &FeatureList{Features: []FeatureRecord{{Tag: TagFeatLiga, Offset: featOff}}},
+			LookupList:  &LookupList{Lookups: []*LookupTable{{Type: 1, subtableOffsets: []int{subOff}}}},
+		}
+		if got := gsubSmall.Substitute([]int{10}); len(got) != 1 || got[0] != 42 {
+			t.Fatalf("normal GSUB.Substitute = %v, want [42]", got)
+		}
+		gposSmall := &GPOS{
+			Data:        data,
+			ScriptList:  smallScripts,
+			FeatureList: &FeatureList{Features: []FeatureRecord{{Tag: 0x6b65726e, Offset: featOff}}},
+			LookupList:  &LookupList{Lookups: []*LookupTable{{Type: 1, subtableOffsets: []int{posOff}}}},
+		}
+		pos := make([]GlyphPosition, 1)
+		gposSmall.PositionDetailedInto([]int{10}, pos)
+		if pos[0].XAdvance != 75 {
+			t.Fatalf("normal GPOS.PositionDetailedInto XAdvance = %d, want 75", pos[0].XAdvance)
+		}
+
+		// Oversized ScriptList (> minLayoutOpBudget scripts before DFLT) exhausts session budget.
+		const over = minLayoutOpBudget + 2000
+		hugeScripts := make([]ScriptRecord, over+1)
+		for i := 0; i < over; i++ {
+			hugeScripts[i] = ScriptRecord{Tag: 0x61616161, Offset: scriptOff}
+		}
+		hugeScripts[over] = ScriptRecord{Tag: tagDefaultScriptUpper, Offset: scriptOff}
+
+		gsubHugeScripts := &GSUB{
+			Data:        data,
+			ScriptList:  &ScriptList{Scripts: hugeScripts},
+			FeatureList: gsubSmall.FeatureList,
+			LookupList:  gsubSmall.LookupList,
+		}
+		if got := gsubHugeScripts.Substitute([]int{10}); len(got) != 1 || got[0] != 10 {
+			t.Fatalf("GSUB.Substitute with huge ScriptList = %v, want [10]", got)
+		}
+		gposHugeScripts := &GPOS{
+			Data:        data,
+			ScriptList:  &ScriptList{Scripts: hugeScripts},
+			FeatureList: gposSmall.FeatureList,
+			LookupList:  gposSmall.LookupList,
+		}
+		pos = make([]GlyphPosition, 1)
+		gposHugeScripts.PositionDetailedInto([]int{10}, pos)
+		if pos[0].XAdvance != 0 {
+			t.Fatalf("GPOS.PositionDetailedInto with huge ScriptList XAdvance = %d, want 0", pos[0].XAdvance)
+		}
+
+		// Oversized nil-ScriptList fallback (> minLayoutOpBudget features with active lookup only on last feature).
+		emptyFeatOff := len(data)
+		dataFallback := append(append([]byte(nil), data...), 0, 0, 0, 0) // 0 lookups
+		hugeFeats := make([]FeatureRecord, over+1)
+		for i := 0; i < over; i++ {
+			hugeFeats[i] = FeatureRecord{Tag: 0x61616161, Offset: emptyFeatOff}
+		}
+		hugeFeats[over] = FeatureRecord{Tag: TagFeatLiga, Offset: featOff}
+
+		gsubHugeFeats := &GSUB{
+			Data:        dataFallback,
+			FeatureList: &FeatureList{Features: hugeFeats},
+			LookupList:  gsubSmall.LookupList,
+		}
+		if got := gsubHugeFeats.Substitute([]int{10}); len(got) != 1 || got[0] != 10 {
+			t.Fatalf("GSUB.Substitute nil-ScriptList huge FeatureList = %v, want [10]", got)
+		}
+		gposHugeFeats := &GPOS{
+			Data:        dataFallback,
+			FeatureList: &FeatureList{Features: hugeFeats},
+			LookupList:  gposSmall.LookupList,
+		}
+		pos = make([]GlyphPosition, 1)
+		gposHugeFeats.PositionDetailedInto([]int{10}, pos)
+		if pos[0].XAdvance != 0 {
+			t.Fatalf("GPOS.PositionDetailedInto nil-ScriptList huge FeatureList XAdvance = %d, want 0", pos[0].XAdvance)
+		}
+	})
 }

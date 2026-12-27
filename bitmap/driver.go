@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
@@ -263,14 +264,15 @@ func NewFaceFromBDF(bdf *BDF) (*Face, error) {
 	}
 
 	pixelSize := bdf.PixelSize
-	if pixelSize <= 0 {
+	if pixelSize <= 0 || pixelSize > maxBDFBitmapDimension {
+		pixelSize = 0
 		if ps, ok := bdf.Properties["PIXEL_SIZE"]; ok {
-			if v, err := strconv.Atoi(strings.TrimSpace(ps)); err == nil && v > 0 {
+			if v, err := strconv.Atoi(strings.TrimSpace(ps)); err == nil && v > 0 && v <= maxBDFBitmapDimension {
 				pixelSize = v
 			}
 		}
 	}
-	if pixelSize <= 0 && bdf.FontBBX[1] > 0 {
+	if pixelSize <= 0 && bdf.FontBBX[1] > 0 && bdf.FontBBX[1] <= maxBDFBitmapDimension {
 		pixelSize = bdf.FontBBX[1]
 	}
 	if pixelSize <= 0 {
@@ -304,7 +306,7 @@ func NewFaceFromBDF(bdf *BDF) (*Face, error) {
 		}
 		gid := len(glyphs)
 		glyphs = append(glyphs, bdfGlyphToEntry(g))
-		if enc >= 0 {
+		if enc >= 0 && enc <= int(unicode.MaxRune) {
 			charMap[rune(enc)] = gid
 		}
 	}
@@ -319,14 +321,34 @@ func NewFaceFromBDF(bdf *BDF) (*Face, error) {
 	}, nil
 }
 
+func clampBDFDim(v int) int32 {
+	if v < 0 {
+		return 0
+	}
+	if v > maxBDFBitmapDimension {
+		return maxBDFBitmapDimension
+	}
+	return int32(v)
+}
+
+func clampBDFMetric(v int) int32 {
+	if v < minBDFMetricValue {
+		return minBDFMetricValue
+	}
+	if v > maxBDFMetricValue {
+		return maxBDFMetricValue
+	}
+	return int32(v)
+}
+
 func bdfGlyphToEntry(g *BDFGlyph) bitmapGlyphEntry {
-	w := int32(g.BBX[0])
-	h := int32(g.BBX[1])
-	xOff := int32(g.BBX[2])
-	yOff := int32(g.BBX[3])
+	w := clampBDFDim(g.BBX[0])
+	h := clampBDFDim(g.BBX[1])
+	xOff := clampBDFMetric(g.BBX[2])
+	yOff := clampBDFMetric(g.BBX[3])
 	adv := w
 	if g.HasDWidth {
-		adv = int32(g.DWidth[0])
+		adv = clampBDFMetric(g.DWidth[0])
 	}
 	top := h + yOff
 
@@ -399,23 +421,31 @@ func NewFaceFromPCF(pcf *PCF) (*Face, error) {
 	charMap := make(map[rune]int)
 	if pcf.Encodings != nil {
 		enc := pcf.Encodings
-		cols := int(enc.MaxCharOrByte2) - int(enc.MinCharOrByte2) + 1
-		for b1 := int(enc.MinByte1); b1 <= int(enc.MaxByte1); b1++ {
-			for b2 := int(enc.MinCharOrByte2); b2 <= int(enc.MaxCharOrByte2); b2++ {
-				idx := (b1-int(enc.MinByte1))*cols + (b2 - int(enc.MinCharOrByte2))
-				if idx < 0 || idx >= len(enc.GlyphIndices) {
-					continue
+		if enc.MinByte1 <= enc.MaxByte1 && enc.MinCharOrByte2 <= enc.MaxCharOrByte2 && len(enc.GlyphIndices) > 0 {
+			idx := 0
+		pcfEncodingLoop:
+			for b1 := int(enc.MinByte1); b1 <= int(enc.MaxByte1); b1++ {
+				for b2 := int(enc.MinCharOrByte2); b2 <= int(enc.MaxCharOrByte2); b2++ {
+					if idx >= len(enc.GlyphIndices) {
+						break pcfEncodingLoop
+					}
+					gid := int(enc.GlyphIndices[idx])
+					idx++
+					if gid == 0xFFFF || gid >= len(glyphs) {
+						continue
+					}
+					code := (b1 << 8) | b2
+					if code >= 0 && code <= int(unicode.MaxRune) {
+						charMap[rune(code)] = gid
+					}
 				}
-				gid := int(enc.GlyphIndices[idx])
-				if gid == 0xFFFF || gid >= len(glyphs) {
-					continue
-				}
-				charMap[rune((b1<<8)|b2)] = gid
 			}
 		}
 	} else {
 		for i := range glyphs {
-			charMap[rune(i)] = i
+			if i <= int(unicode.MaxRune) {
+				charMap[rune(i)] = i
+			}
 		}
 	}
 

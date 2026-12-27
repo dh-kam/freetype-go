@@ -88,9 +88,15 @@ func (f *Face) shapePreparedRunLocked(runRunes []rune, rawMasks []uint32, script
 		}
 	}
 
+	f.syncSystemGenerationsLocked()
 	outPositions := make([]ShapedPosition, len(glyphs))
 	for i, gid := range glyphs {
-		baseAdv26, _, _ := f.getGlyphMetricsLocked(gid)
+		var baseAdv26 int32
+		if metrics, ok := f.loadedMetrics[gid]; ok {
+			baseAdv26 = metrics.advance
+		} else {
+			baseAdv26 = f.scaleFUnitsX(origAdvFU[i])
+		}
 		deltaXAdvFU := gposPos[i].XAdvance - origAdvFU[i]
 		deltaYAdvFU := gposPos[i].YAdvance
 		gposXAdv26 := f.scaleFUnitsX(deltaXAdvFU)

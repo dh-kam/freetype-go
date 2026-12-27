@@ -32,6 +32,7 @@ func NewLoader(sys api.FreetypeSystem) api.Driver {
 type type1GlyphMetrics26Dot6 struct {
 	advance int32
 	lsb     int32
+	err     error
 }
 
 // Face adapts a parsed Type 1 font to the common api.Face interface.
@@ -413,7 +414,7 @@ func (f *Face) GetGlyphMetrics(glyphIndex int) (advance int32, lsb int32, err er
 
 func (f *Face) getGlyphMetricsLocked(glyphIndex int) (advance int32, lsb int32, err error) {
 	if metrics, ok := f.loadedMetrics[glyphIndex]; ok {
-		return metrics.advance, metrics.lsb, nil
+		return metrics.advance, metrics.lsb, metrics.err
 	}
 	name, err := f.glyphName(glyphIndex)
 	if err != nil {
@@ -421,6 +422,7 @@ func (f *Face) getGlyphMetricsLocked(glyphIndex int) (advance int32, lsb int32, 
 	}
 	sideBearing, width, _, err := f.effectiveFont().DecodeGlyphMetricsWithWeights(name, f.weightVector)
 	if err != nil {
+		f.rememberLoadedMetrics(glyphIndex, type1GlyphMetrics26Dot6{err: err})
 		return 0, 0, err
 	}
 	sideBearing, width, _ = f.companionHorizontalMetrics(name, sideBearing, width)

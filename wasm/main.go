@@ -352,6 +352,10 @@ func parseHheaMetrics(face *sfnt.Face) (ascender, descender, lineGap int16) {
 }
 
 func parseNameTable(face *sfnt.Face) (family, subfamily, fullName, version string) {
+	const (
+		maxNameRecordBytes = 4096
+		maxNameDecodeBytes = 64 << 10
+	)
 	data, ok := readTableBytes(face, "name", 2<<20)
 	if !ok || len(data) < 6 {
 		return "", "", "", ""
@@ -366,6 +370,7 @@ func parseNameTable(face *sfnt.Face) (family, subfamily, fullName, version strin
 		score int
 		value string
 	})
+	decodedBytes := 0
 
 	for i := 0; i < count; i++ {
 		recOff := 6 + i*12
@@ -382,27 +387,20 @@ func parseNameTable(face *sfnt.Face) (family, subfamily, fullName, version strin
 			continue
 		}
 
-		start := stringOffset + offset
-		end := start + length
-		if start < 0 || end > len(data) || start >= end {
-			continue
-		}
-		raw := data[start:end]
-
-		var decoded string
 		var score int
+		var isUTF16 bool
 		switch {
 		case platformID == 3 && (encodingID == 1 || encodingID == 10):
-			decoded = decodeUTF16BE(raw)
+			isUTF16 = true
 			score = 30
 			if languageID == 0x0409 {
 				score = 40
 			}
 		case platformID == 0:
-			decoded = decodeUTF16BE(raw)
+			isUTF16 = true
 			score = 25
 		case platformID == 1 && encodingID == 0:
-			decoded = decodeMacASCII(raw)
+			isUTF16 = false
 			score = 15
 			if languageID == 0 {
 				score = 20
@@ -410,16 +408,46 @@ func parseNameTable(face *sfnt.Face) (family, subfamily, fullName, version strin
 		default:
 			continue
 		}
+
+		if prev, exists := best[nameID]; exists && score <= prev.score {
+			continue
+		}
+
+		start := stringOffset + offset
+		end := start + length
+		if start < 0 || end > len(data) || start >= end {
+			continue
+		}
+		if length > maxNameRecordBytes {
+			length = maxNameRecordBytes
+			if isUTF16 {
+				length &^= 1
+			}
+			end = start + length
+			if start >= end {
+				continue
+			}
+		}
+		if decodedBytes+length > maxNameDecodeBytes {
+			continue
+		}
+		decodedBytes += length
+		raw := data[start:end]
+
+		var decoded string
+		if isUTF16 {
+			decoded = decodeUTF16BE(raw)
+		} else {
+			decoded = decodeMacASCII(raw)
+		}
 		decoded = strings.TrimSpace(strings.ReplaceAll(decoded, "\x00", ""))
 		if decoded == "" {
 			continue
 		}
-		if prev, exists := best[nameID]; !exists || score > prev.score {
-			best[nameID] = struct {
-				score int
-				value string
-			}{score: score, value: decoded}
-		}
+		best[nameID] = struct {
+			score int
+			value string
+		}{score: score, value: decoded}
 	}
 
 	family = best[16].value

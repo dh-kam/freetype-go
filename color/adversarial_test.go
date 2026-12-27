@@ -1103,3 +1103,383 @@ func TestRenderCOLRv1_H10_GradientColorLineMemoizationAndPaintGlyphVertexBudget(
 		}
 	})
 }
+
+func TestEvaluatePaint_C4_SharedColorLineMemoizedAndStopBudgetEnforced(t *testing.T) {
+	makeStops := func(n int) []ColorStop {
+		stops := make([]ColorStop, n)
+		for i := 0; i < n; i++ {
+			stops[i] = ColorStop{
+				StopOffset:   F2Dot14(float32(n-1-i) / float32(n)),
+				PaletteIndex: uint16(i & 1),
+				Alpha:        1,
+				VarIndexBase: NoVariationIndex,
+			}
+		}
+		return stops
+	}
+
+	// 1. 1,000 DISTINCT gradient Paint nodes sharing ONE 65,535-stop ColorLine must memoize
+	//    evaluateColorLine so EvaluatePaint avoids 65.5M stop allocations/sorts.
+	t.Run("shared_color_line_memoized_across_distinct_gradients", func(t *testing.T) {
+		sharedStops := makeStops(65535)
+		sharedLine := ColorLine{Extend: ExtendPad, ColorStops: sharedStops}
+
+		const numLeaves = 1000
+		buildTree := func(variable bool) Paint {
+			nodes := make([]Paint, numLeaves)
+			for i := 0; i < numLeaves; i++ {
+				if variable {
+					nodes[i] = &PaintVarLinearGradient{
+						ColorLine:    sharedLine,
+						X0:           int16(i),
+						X1:           100,
+						Y2:           100,
+						VarIndexBase: NoVariationIndex,
+					}
+				} else {
+					nodes[i] = &PaintLinearGradient{
+						ColorLine: sharedLine,
+						X0:        int16(i),
+						X1:        100,
+						Y2:        100,
+					}
+				}
+			}
+			for len(nodes) > 1 {
+				var next []Paint
+				for i := 0; i < len(nodes); i += 2 {
+					if i+1 < len(nodes) {
+						next = append(next, &PaintComposite{
+							SourcePaint:   nodes[i],
+							BackdropPaint: nodes[i+1],
+							CompositeMode: CompositeSrcOver,
+						})
+					} else {
+						next = append(next, nodes[i])
+					}
+				}
+				nodes = next
+			}
+			return nodes[0]
+		}
+
+		colr := &COLR{Version: 1}
+		for _, variable := range []bool{false, true} {
+			root := buildTree(variable)
+			eval, err := colr.EvaluatePaint(root, []float32{0.5})
+			if err != nil {
+				t.Fatalf("EvaluatePaint(variable=%v) failed on shared ColorLine tree: %v", variable, err)
+			}
+			// Walk down left and right spines to verify both leaves share the memoized ColorStops slice.
+			left, right := eval, eval
+			for {
+				comp, ok := left.(*PaintComposite)
+				if !ok {
+					break
+				}
+				left = comp.SourcePaint
+			}
+			for {
+				comp, ok := right.(*PaintComposite)
+				if !ok {
+					break
+				}
+				right = comp.BackdropPaint
+			}
+			lgL := left.(*PaintLinearGradient)
+			lgR := right.(*PaintLinearGradient)
+			if len(lgL.ColorLine.ColorStops) != 65535 {
+				t.Fatalf("unexpected stop count: %d", len(lgL.ColorLine.ColorStops))
+			}
+			if &lgL.ColorLine.ColorStops[0] != &lgR.ColorLine.ColorStops[0] {
+				t.Fatalf("expected memoized shared ColorStops backing slice (variable=%v)", variable)
+			}
+			if &lgL.ColorLine.ColorStops[0] == &sharedStops[0] {
+				t.Fatalf("evaluated ColorLine must not alias caller input stops slice")
+			}
+		}
+	})
+
+	// 2. Distinct ColorLines exceeding maxCOLREvaluatedColorStops must fail fast.
+	t.Run("distinct_color_lines_exceeding_budget_rejected", func(t *testing.T) {
+		const numGradients = 6 // 6 * 65,535 = 393,210 > maxCOLREvaluatedColorStops (262,144)
+		layers := make([]Paint, numGradients)
+		for i := range layers {
+			layers[i] = &PaintVarRadialGradient{
+				ColorLine:    ColorLine{Extend: ExtendPad, ColorStops: makeStops(65535)},
+				R1:           10,
+				VarIndexBase: NoVariationIndex,
+			}
+		}
+		colr := &COLR{
+			Version:   1,
+			LayerList: layers,
+		}
+		if _, err := colr.EvaluatePaint(&PaintColrLayers{FirstLayerIndex: 0, NumLayers: numGradients}, nil); err == nil {
+			t.Fatal("expected EvaluatePaint to reject distinct ColorLines exceeding maxCOLREvaluatedColorStops")
+		}
+	})
+}
+
+func TestCOLR_M5_ArrayCapsAndClipListBinarySearch(t *testing.T) {
+	// 1. Explicit array count caps in parseClipList, parseLayerList, parseDeltaSetIndexMap.
+	t.Run("array_count_caps", func(t *testing.T) {
+		// ClipList with numClips = maxCOLRClipRecords + 1
+		var clipBuf [5]byte
+		clipBuf[0] = 1
+		binary.BigEndian.PutUint32(clipBuf[1:5], maxCOLRClipRecords+1)
+		if _, err := parseClipList(&mockStream{data: clipBuf[:]}, 0); err == nil {
+			t.Fatal("expected parseClipList to reject numClips > maxCOLRClipRecords")
+		}
+
+		// LayerList with numLayers = maxCOLRLayerListEntries + 1
+		var layerBuf [4]byte
+		binary.BigEndian.PutUint32(layerBuf[0:4], maxCOLRLayerListEntries+1)
+		if _, err := parseLayerList(&mockStream{data: layerBuf[:]}, 0, nil); err == nil {
+			t.Fatal("expected parseLayerList to reject numLayers > maxCOLRLayerListEntries")
+		}
+
+		// DeltaSetIndexMap format 1 with mapCount = maxCOLRDeltaSetIndexMapEntries + 1
+		var mapBuf [6]byte
+		mapBuf[0] = 1 // format 1 (uint32 mapCount)
+		mapBuf[1] = 0 // 1-byte entries
+		binary.BigEndian.PutUint32(mapBuf[2:6], maxCOLRDeltaSetIndexMapEntries+1)
+		if _, err := parseDeltaSetIndexMap(&mockStream{data: mapBuf[:]}, 0); err == nil {
+			t.Fatal("expected parseDeltaSetIndexMap to reject mapCount > maxCOLRDeltaSetIndexMapEntries")
+		}
+	})
+
+	// 2. Sorted parsed ClipList uses O(log N) binary search directly.
+	t.Run("parsed_sorted_clip_list_binary_search", func(t *testing.T) {
+		const numClips = 4096
+		boxOff := uint32(5 + numClips*7)
+		var b bytes.Buffer
+		b.WriteByte(1) // format 1
+		_ = binary.Write(&b, binary.BigEndian, uint32(numClips))
+		for i := 0; i < numClips; i++ {
+			g := uint16(i * 4)
+			_ = binary.Write(&b, binary.BigEndian, g)
+			_ = binary.Write(&b, binary.BigEndian, g+1)
+			writeOffset24(&b, boxOff)
+		}
+		// Shared ClipBox format 1
+		b.WriteByte(1)
+		_ = binary.Write(&b, binary.BigEndian, int16(-10))
+		_ = binary.Write(&b, binary.BigEndian, int16(-20))
+		_ = binary.Write(&b, binary.BigEndian, int16(30))
+		_ = binary.Write(&b, binary.BigEndian, int16(40))
+
+		cl, err := parseClipList(&mockStream{data: b.Bytes()}, 0)
+		if err != nil {
+			t.Fatalf("parseClipList failed: %v", err)
+		}
+		if !cl.parsedSorted || cl.useSortedIndex {
+			t.Fatalf("expected parsedSorted=true useSortedIndex=false, got (%v, %v)", cl.parsedSorted, cl.useSortedIndex)
+		}
+		for i := 0; i < numClips; i++ {
+			g := uint16(i * 4)
+			if box, ok := cl.ClipBoxForGlyph(g); !ok || box.XMax != 30 {
+				t.Fatalf("ClipBoxForGlyph(%d) = (%+v, %v), want hit", g, box, ok)
+			}
+			if box, ok := cl.ClipBoxForGlyph(g + 1); !ok || box.XMax != 30 {
+				t.Fatalf("ClipBoxForGlyph(%d) = (%+v, %v), want hit", g+1, box, ok)
+			}
+			if _, ok := cl.ClipBoxForGlyph(g + 2); ok {
+				t.Fatalf("ClipBoxForGlyph(%d) unexpected hit", g+2)
+			}
+		}
+	})
+
+	// 3. Unsorted / overlapping / inverted / nil-box ClipList preserves exact first-match semantics via O(log N) index.
+	t.Run("parsed_unsorted_overlapping_clip_list_parity", func(t *testing.T) {
+		type spec struct {
+			start, end uint16
+			boxIdx     int // -1 for nil (offset 0)
+		}
+		specs := []spec{
+			{50, 60, 0},
+			{45, 55, -1}, // nil ClipBox (ignored in linear scan, must NOT shadow later box!)
+			{40, 65, 1},
+			{90, 80, 2}, // inverted, ignored
+			{10, 20, 2},
+			{65534, 65535, 0}, // boundary near uint16 max
+		}
+		boxesStart := uint32(5 + len(specs)*7)
+		var b bytes.Buffer
+		b.WriteByte(1)
+		_ = binary.Write(&b, binary.BigEndian, uint32(len(specs)))
+		for _, sp := range specs {
+			_ = binary.Write(&b, binary.BigEndian, sp.start)
+			_ = binary.Write(&b, binary.BigEndian, sp.end)
+			if sp.boxIdx < 0 {
+				writeOffset24(&b, 0)
+			} else {
+				writeOffset24(&b, boxesStart+uint32(sp.boxIdx)*9)
+			}
+		}
+		for idx := 0; idx < 3; idx++ {
+			b.WriteByte(1)
+			_ = binary.Write(&b, binary.BigEndian, int16(idx+1))
+			_ = binary.Write(&b, binary.BigEndian, int16(0))
+			_ = binary.Write(&b, binary.BigEndian, int16(100))
+			_ = binary.Write(&b, binary.BigEndian, int16(100))
+		}
+
+		cl, err := parseClipList(&mockStream{data: b.Bytes()}, 0)
+		if err != nil {
+			t.Fatalf("parseClipList(unsorted) failed: %v", err)
+		}
+		if !cl.useSortedIndex {
+			t.Fatal("expected unsorted/overlapping ClipList to set useSortedIndex=true")
+		}
+		ref := func(g uint16) (int16, bool) {
+			for _, rec := range cl.Records {
+				if g >= rec.StartGlyphID && g <= rec.EndGlyphID && rec.ClipBox != nil {
+					return rec.ClipBox.XMin, true
+				}
+			}
+			return 0, false
+		}
+		testGlyphs := make([]uint16, 0, 120)
+		for g := uint16(0); g <= 110; g++ {
+			testGlyphs = append(testGlyphs, g)
+		}
+		testGlyphs = append(testGlyphs, 65533, 65534, 65535)
+		for _, g := range testGlyphs {
+			wantXMin, wantOK := ref(g)
+			gotBox, gotOK := cl.ClipBoxForGlyph(g)
+			if gotOK != wantOK || (gotOK && gotBox.XMin != wantXMin) {
+				t.Fatalf("ClipBoxForGlyph(%d) = (%+v, %v), want (XMin=%d, %v)", g, gotBox, gotOK, wantXMin, wantOK)
+			}
+		}
+	})
+
+	// 4. Hand-constructed unsorted ClipList falls back cleanly to linear scan.
+	t.Run("hand_constructed_unsorted_clip_list", func(t *testing.T) {
+		b1 := &ClipBox{Format: 1, XMin: 1}
+		b2 := &ClipBox{Format: 1, XMin: 2}
+		cl := &ClipList{
+			Format: 1,
+			Records: []ClipRecord{
+				{StartGlyphID: 20, EndGlyphID: 30, ClipBox: b1},
+				{StartGlyphID: 5, EndGlyphID: 10, ClipBox: b2},
+			},
+		}
+		if got, ok := cl.ClipBoxForGlyph(7); !ok || got != b2 {
+			t.Fatalf("hand-constructed ClipBoxForGlyph(7) = (%+v, %v), want b2", got, ok)
+		}
+		if got, ok := cl.ClipBoxForGlyph(25); !ok || got != b1 {
+			t.Fatalf("hand-constructed ClipBoxForGlyph(25) = (%+v, %v), want b1", got, ok)
+		}
+	})
+}
+
+func TestCOLR_CPAL_L1_NilStreamAndNilReceiverSafety(t *testing.T) {
+	if _, err := ParseCPAL(nil); err == nil {
+		t.Fatal("expected ParseCPAL(nil) to return error")
+	}
+	if _, err := ParseCOLR(nil); err == nil {
+		t.Fatal("expected ParseCOLR(nil) to return error")
+	}
+	var nilCOLR *COLR
+	if layers, err := nilCOLR.GetLayers(1, nil, 0); layers != nil || err != nil {
+		t.Fatalf("(*COLR)(nil).GetLayers = (%v, %v), want (nil, nil)", layers, err)
+	}
+}
+
+type sparseBaseGlyphV1Stream struct {
+	numV1Records uint32
+	header       [38]byte // 34-byte COLR v1 header + 4-byte numBaseGlyphPaintRecords
+	paintOff     int64
+	paintData    [5]byte // PaintSolid (format 2)
+	readCalls    int
+}
+
+func newSparseBaseGlyphV1Stream(numV1Records uint32) *sparseBaseGlyphV1Stream {
+	s := &sparseBaseGlyphV1Stream{
+		numV1Records: numV1Records,
+		paintOff:     38 + int64(numV1Records)*6,
+	}
+	// COLR v1 header (34 bytes): version=1, baseGlyphListOffset=34.
+	binary.BigEndian.PutUint16(s.header[0:2], 1)
+	binary.BigEndian.PutUint32(s.header[14:18], 34)
+	// BaseGlyphList.numBaseGlyphPaintRecords at offset 34.
+	binary.BigEndian.PutUint32(s.header[34:38], numV1Records)
+	// Shared PaintSolid at paintOff: format=2, paletteIndex=0, alpha=1.0 (16384).
+	s.paintData[0] = 2
+	binary.BigEndian.PutUint16(s.paintData[1:3], 0)
+	binary.BigEndian.PutUint16(s.paintData[3:5], 16384)
+	return s
+}
+
+func (s *sparseBaseGlyphV1Stream) Size() int64 {
+	return s.paintOff + int64(len(s.paintData))
+}
+
+func (s *sparseBaseGlyphV1Stream) ReadAt(p []byte, off int64) (int, error) {
+	s.readCalls++
+	totalSize := s.Size()
+	if off < 0 || off >= totalSize {
+		return 0, nil
+	}
+	var recBuf [6]byte
+	paintRel := uint32(s.paintOff - 34)
+	n := 0
+	for n < len(p) && off+int64(n) < totalSize {
+		pos := off + int64(n)
+		if pos < int64(len(s.header)) {
+			copied := copy(p[n:], s.header[pos:])
+			n += copied
+		} else if pos < s.paintOff {
+			rel := pos - 38
+			recIdx := rel / 6
+			inRec := rel % 6
+			binary.BigEndian.PutUint16(recBuf[0:2], uint16(recIdx))
+			binary.BigEndian.PutUint32(recBuf[2:6], paintRel)
+			copied := copy(p[n:], recBuf[inRec:])
+			n += copied
+		} else {
+			copied := copy(p[n:], s.paintData[pos-s.paintOff:])
+			n += copied
+		}
+	}
+	return n, nil
+}
+
+func TestParseCOLR_2B2_BaseGlyphV1RecordsCap(t *testing.T) {
+	// 1. numV1Records > maxCOLRBaseGlyphV1Records (65,536) must be rejected immediately
+	//    even when the stream claims to have enough bytes.
+	t.Run("reject_over_cap", func(t *testing.T) {
+		st := newSparseBaseGlyphV1Stream(maxCOLRBaseGlyphV1Records + 1)
+		if _, err := ParseCOLR(st); err == nil {
+			t.Fatalf("expected ParseCOLR to reject numV1Records=%d", maxCOLRBaseGlyphV1Records+1)
+		}
+		if st.readCalls > 4 {
+			t.Fatalf("expected immediate cap rejection before scanning records, got %d ReadAt calls", st.readCalls)
+		}
+	})
+
+	// 2. numV1Records with high bit set (0x80000001) must be rejected cleanly
+	//    instead of wrapping int(numV1Records) negative on 32-bit platforms (GOARCH=386).
+	t.Run("reject_high_bit_32bit_wraparound", func(t *testing.T) {
+		st := newSparseBaseGlyphV1Stream(0x80000001)
+		if _, err := ParseCOLR(st); err == nil {
+			t.Fatal("expected ParseCOLR to reject numV1Records=0x80000001")
+		}
+		if st.readCalls > 4 {
+			t.Fatalf("expected immediate cap rejection for 0x80000001, got %d ReadAt calls", st.readCalls)
+		}
+	})
+
+	// 3. Exact boundary numV1Records == maxCOLRBaseGlyphV1Records (65,536) succeeds.
+	t.Run("accept_exact_cap", func(t *testing.T) {
+		st := newSparseBaseGlyphV1Stream(maxCOLRBaseGlyphV1Records)
+		colr, err := ParseCOLR(st)
+		if err != nil {
+			t.Fatalf("expected ParseCOLR to accept numV1Records=%d, got err: %v", maxCOLRBaseGlyphV1Records, err)
+		}
+		if len(colr.BaseGlyphV1Records) != maxCOLRBaseGlyphV1Records {
+			t.Fatalf("len(BaseGlyphV1Records) = %d, want %d", len(colr.BaseGlyphV1Records), maxCOLRBaseGlyphV1Records)
+		}
+	})
+}

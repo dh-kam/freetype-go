@@ -14,9 +14,11 @@ import (
 )
 
 const (
-	maxCFFVariationStoreEntries uint64 = 1 << 20
-	maxCFFFDArrayCount                 = 4096
-	maxCFFPrivateTotalBytes     int64  = 16 << 20
+	maxCFFVariationStoreEntries  uint64 = 1 << 20
+	maxCFFVariationAxes          uint64 = 256
+	maxCFFVariationRegionIndexes uint64 = 512
+	maxCFFFDArrayCount                  = 4096
+	maxCFFPrivateTotalBytes      int64  = 16 << 20
 )
 
 // Index represents a CFF INDEX structure.
@@ -76,10 +78,11 @@ type CFF struct {
 	VariationStore *VariationStore
 	Stream         api.Stream
 
-	varMu           sync.RWMutex
-	variationCoords []float64
-	stringPool      string
-	stringPoolPtr   *byte
+	varMu              sync.RWMutex
+	variationCoords    []float64
+	variationCoordsSet bool
+	stringPool         string
+	stringPoolPtr      *byte
 }
 
 // FontDict represents a CFF/CFF2 Font DICT and its corresponding Private DICT.
@@ -167,15 +170,144 @@ func (vs *VariationStore) BlendVector(index int, coords []float64) ([]float64, b
 	}
 
 	data := vs.ItemVariationData[index]
+	if len(data.RegionIndexes) > 0 && len(vs.Regions) == 0 {
+		return nil, false
+	}
 	vector := make([]float64, len(data.RegionIndexes))
+	var seen map[uint16]float64
+	if len(data.RegionIndexes) > 1 {
+		seen = make(map[uint16]float64, min(len(data.RegionIndexes), len(vs.Regions)))
+	}
 	for i, regionIndex := range data.RegionIndexes {
+		if seen != nil {
+			if scalar, ok := seen[regionIndex]; ok {
+				vector[i] = scalar
+				continue
+			}
+		}
 		scalar, ok := vs.RegionScalar(int(regionIndex), coords)
 		if !ok {
 			return nil, false
 		}
+		if seen != nil {
+			seen[regionIndex] = scalar
+		}
 		vector[i] = scalar
 	}
 	return vector, true
+}
+
+type regionIndexesKey struct {
+	ptr    *uint16
+	length int
+}
+
+type blendVectorCache struct {
+	varStore       *VariationStore
+	coords         []float64
+	regionScalars  map[uint16]float64
+	vectors        map[int][]float64
+	vectorsBySlice map[regionIndexesKey][]float64
+}
+
+func newBlendVectorCache(vs *VariationStore, coords []float64) *blendVectorCache {
+	return &blendVectorCache{
+		varStore: vs,
+		coords:   coords,
+	}
+}
+
+func (bc *blendVectorCache) blendVector(index int, charge func(int) error) ([]float64, error) {
+	if bc == nil || bc.varStore == nil || index < 0 {
+		return nil, fmt.Errorf("variation store index %d out of range in blend", index)
+	}
+	if bc.vectors != nil {
+		if vector, ok := bc.vectors[index]; ok {
+			return vector, nil
+		}
+	}
+
+	vs := bc.varStore
+	if index >= len(vs.ItemVariationData) {
+		k, ok := vs.ActiveRegionCount(index)
+		if !ok {
+			return nil, fmt.Errorf("variation store index %d out of range in blend", index)
+		}
+		if charge != nil {
+			if err := charge(k); err != nil {
+				return nil, err
+			}
+		}
+		vector := make([]float64, k)
+		if bc.vectors == nil {
+			bc.vectors = make(map[int][]float64)
+		}
+		bc.vectors[index] = vector
+		return vector, nil
+	}
+
+	data := vs.ItemVariationData[index]
+	k := len(data.RegionIndexes)
+	var sliceKey regionIndexesKey
+	if k > 0 {
+		sliceKey = regionIndexesKey{ptr: &data.RegionIndexes[0], length: k}
+		if bc.vectorsBySlice != nil {
+			if vector, ok := bc.vectorsBySlice[sliceKey]; ok {
+				if bc.vectors == nil {
+					bc.vectors = make(map[int][]float64)
+				}
+				bc.vectors[index] = vector
+				return vector, nil
+			}
+		}
+	}
+
+	if charge != nil {
+		if err := charge(k); err != nil {
+			return nil, err
+		}
+	}
+
+	vector := make([]float64, k)
+	for i, regionIndex := range data.RegionIndexes {
+		if bc.regionScalars != nil {
+			if scalar, ok := bc.regionScalars[regionIndex]; ok {
+				vector[i] = scalar
+				continue
+			}
+		}
+		if int(regionIndex) >= len(vs.Regions) {
+			clear(vector)
+			break
+		}
+		if charge != nil {
+			cost := len(vs.Regions[regionIndex].Axes)
+			if cost < 1 {
+				cost = 1
+			}
+			if err := charge(cost); err != nil {
+				return nil, err
+			}
+		}
+		scalar := variationRegionScalar(vs.Regions[regionIndex], bc.coords)
+		if bc.regionScalars == nil {
+			bc.regionScalars = make(map[uint16]float64, min(k, len(vs.Regions)))
+		}
+		bc.regionScalars[regionIndex] = scalar
+		vector[i] = scalar
+	}
+
+	if bc.vectors == nil {
+		bc.vectors = make(map[int][]float64)
+	}
+	bc.vectors[index] = vector
+	if k > 0 {
+		if bc.vectorsBySlice == nil {
+			bc.vectorsBySlice = make(map[regionIndexesKey][]float64)
+		}
+		bc.vectorsBySlice[sliceKey] = vector
+	}
+	return vector, nil
 }
 
 // FDSelect maps glyph IDs to CFF/CFF2 Font DICT indices.
@@ -523,6 +655,7 @@ func parseCFF2(stream api.Stream, offset int64, cff *CFF) (*CFF, error) {
 		return nil, errors.New("CFF2 FDSelect missing for multiple Font DICTs")
 	}
 
+	cff.variationCoordsSet = true
 	return cff, nil
 }
 
@@ -540,6 +673,7 @@ type privateDictCache struct {
 	privateDicts map[privateDictKey]PrivateDict
 	ranges       []privateDictRange
 	localSubrs   map[int64]Index
+	blendCache   *blendVectorCache
 	totalBytes   int64
 	dictOps      int
 }
@@ -616,6 +750,7 @@ func parsePrivateDictCached(stream api.Stream, tableOffset int64, operands []flo
 	}
 	key := privateDictKey{offset: absPrivOff, size: privSize}
 	var opsBudget *int
+	var blendCache *blendVectorCache
 	if cache != nil {
 		if cached, ok := cache.privateDicts[key]; ok {
 			return cached, nil
@@ -627,13 +762,19 @@ func parsePrivateDictCached(stream api.Stream, tableOffset int64, operands []flo
 			return PrivateDict{}, err
 		}
 		opsBudget = &cache.dictOps
+		if varStore != nil {
+			if cache.blendCache == nil || cache.blendCache.varStore != varStore {
+				cache.blendCache = newBlendVectorCache(varStore, nil)
+			}
+			blendCache = cache.blendCache
+		}
 	}
 
 	privData, err := readData(stream, absPrivOff, privSize)
 	if err != nil {
 		return PrivateDict{}, fmt.Errorf("failed to read Private DICT: %v", err)
 	}
-	privDict, err := parseDictWithBudget(privData, varStore, nil, opsBudget)
+	privDict, err := parseDictWithBudgetAndCache(privData, varStore, nil, opsBudget, blendCache)
 	if err != nil {
 		return PrivateDict{}, fmt.Errorf("failed to parse Private DICT: %v", err)
 	}
@@ -651,6 +792,9 @@ func parsePrivateDictCached(stream api.Stream, tableOffset int64, operands []flo
 		v, err := dictUint(vsIndex, 0, "Private DICT vsindex")
 		if err != nil {
 			return PrivateDict{}, err
+		}
+		if v > math.MaxInt {
+			return PrivateDict{}, fmt.Errorf("Private DICT vsindex out of range")
 		}
 		privateDict.VSIndex = int(v)
 	}
@@ -700,20 +844,71 @@ type rawSliceKey struct {
 	length int
 }
 
+func sanitizeVariationCoord(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
+func variationCoordsEqualSanitized(stored, incoming []float64) bool {
+	if len(stored) != len(incoming) {
+		return false
+	}
+	for i := range stored {
+		if stored[i] != sanitizeVariationCoord(incoming[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func variationCoordsEquivalent(a, b []float64) bool {
+	n := max(len(a), len(b))
+	for i := 0; i < n; i++ {
+		var va, vb float64
+		if i < len(a) {
+			va = sanitizeVariationCoord(a[i])
+		}
+		if i < len(b) {
+			vb = sanitizeVariationCoord(b[i])
+		}
+		if va != vb {
+			return false
+		}
+	}
+	return true
+}
+
 // SetVariationCoordinates sets normalized variation coordinates for CFF2 glyph loading.
 func (c *CFF) SetVariationCoordinates(coords []float64) {
 	if c == nil {
 		return
 	}
-	nextCoords := append([]float64(nil), coords...)
 	c.varMu.Lock()
 	defer c.varMu.Unlock()
+	if c.variationCoordsSet && variationCoordsEqualSanitized(c.variationCoords, coords) {
+		return
+	}
+	skipReparse := c.variationCoordsSet && variationCoordsEquivalent(c.variationCoords, coords)
+	var nextCoords []float64
+	if len(coords) > 0 {
+		nextCoords = make([]float64, len(coords))
+		for i, v := range coords {
+			nextCoords[i] = sanitizeVariationCoord(v)
+		}
+	}
 	c.variationCoords = nextCoords
+	c.variationCoordsSet = true
+	if skipReparse {
+		return
+	}
 	if c.Major == 2 && c.VariationStore != nil {
 		var reparsed map[rawSliceKey]map[int][]float64
 		if len(c.FontDicts) > 1 {
 			reparsed = make(map[rawSliceKey]map[int][]float64)
 		}
+		blendCache := newBlendVectorCache(c.VariationStore, nextCoords)
 		opsBudget := maxCFFDictOps
 		for i := range c.FontDicts {
 			raw := c.FontDicts[i].PrivateDict.rawData
@@ -727,7 +922,7 @@ func (c *CFF) SetVariationCoordinates(coords []float64) {
 					continue
 				}
 			}
-			if updated, err := parseDictWithBudget(raw, c.VariationStore, nextCoords, &opsBudget); err == nil {
+			if updated, err := parseDictWithBudgetAndCache(raw, c.VariationStore, nextCoords, &opsBudget, blendCache); err == nil {
 				c.FontDicts[i].PrivateDict.Dict = updated
 				if reparsed != nil {
 					reparsed[key] = updated
@@ -996,6 +1191,9 @@ func parseItemVariationStore(vs *VariationStore) error {
 	regOff := int(regionListOffset)
 	axisCount := uint64(binary.BigEndian.Uint16(data[regOff : regOff+2]))
 	regionCount := uint64(binary.BigEndian.Uint16(data[regOff+2 : regOff+4]))
+	if axisCount > maxCFFVariationAxes {
+		return fmt.Errorf("VariationStore axis count %d exceeds maximum %d", axisCount, maxCFFVariationAxes)
+	}
 	regionBytes := axisCount * regionCount * 6
 	if regionBytes > dataLen-regionListOffset-4 {
 		return io.ErrUnexpectedEOF
@@ -1074,6 +1272,9 @@ func parseItemVariationData(data []byte, regionCount uint64, remainingBudget uin
 	itemCount := uint64(binary.BigEndian.Uint16(data[0:2]))
 	wordDeltaPacked := binary.BigEndian.Uint16(data[2:4])
 	regionIndexCount := uint64(binary.BigEndian.Uint16(data[4:6]))
+	if regionIndexCount > maxCFFVariationRegionIndexes {
+		return ItemVariationData{}, 0, fmt.Errorf("VariationStore region index count %d exceeds maximum %d", regionIndexCount, maxCFFVariationRegionIndexes)
+	}
 	longWords := wordDeltaPacked&0x8000 != 0
 	wordDeltaCount := uint64(wordDeltaPacked & 0x7fff)
 	if wordDeltaCount > regionIndexCount {
@@ -1155,6 +1356,10 @@ func parseItemVariationData(data []byte, regionCount uint64, remainingBudget uin
 func variationRegionScalar(region VariationRegion, coords []float64) float64 {
 	scalar := 1.0
 	for i, axis := range region.Axes {
+		if math.IsNaN(axis.Start) || math.IsNaN(axis.Peak) || math.IsNaN(axis.End) ||
+			math.IsInf(axis.Start, 0) || math.IsInf(axis.Peak, 0) || math.IsInf(axis.End, 0) {
+			return 0
+		}
 		axisScalar := 1.0
 		coord := 0.0
 		if i < len(coords) {
@@ -1168,13 +1373,19 @@ func variationRegionScalar(region VariationRegion, coords []float64) float64 {
 			axisScalar = 1
 		case axis.Peak == 0:
 			axisScalar = 1
-		case coord < axis.Start || coord > axis.End:
+		case !(coord >= axis.Start && coord <= axis.End):
 			return 0
 		case coord == axis.Peak:
 			axisScalar = 1
 		case coord < axis.Peak:
+			if axis.Peak == axis.Start {
+				return 0
+			}
 			axisScalar = (coord - axis.Start) / (axis.Peak - axis.Start)
 		default:
+			if axis.End == axis.Peak {
+				return 0
+			}
 			axisScalar = (axis.End - coord) / (axis.End - axis.Peak)
 		}
 		scalar *= axisScalar

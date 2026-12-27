@@ -75,13 +75,21 @@ func (o *Outline) GetContours() []int {
 	return o.Contours
 }
 
+func mulFix64(a, b int32) int64 {
+	prod := int64(a) * int64(b)
+	if prod >= 0 {
+		return (prod + 0x8000) >> 16
+	}
+	return -((-prod + 0x8000) >> 16)
+}
+
 func (o *Outline) Scale(xScale, yScale int32) {
 	if o == nil {
 		return
 	}
 	for i := range o.Points {
-		o.Points[i].X = clampInt32((int64(o.Points[i].X) * int64(xScale)) >> 16)
-		o.Points[i].Y = clampInt32((int64(o.Points[i].Y) * int64(yScale)) >> 16)
+		o.Points[i].X = clampInt32(mulFix64(o.Points[i].X, xScale))
+		o.Points[i].Y = clampInt32(mulFix64(o.Points[i].Y, yScale))
 	}
 }
 
@@ -100,10 +108,12 @@ func (o *Outline) Transform(m *api.Matrix) {
 		return
 	}
 	for i := range o.Points {
-		x := int64(o.Points[i].X)
-		y := int64(o.Points[i].Y)
-		o.Points[i].X = clampInt32((x*int64(m.XX) + y*int64(m.XY)) >> 16)
-		o.Points[i].Y = clampInt32((x*int64(m.YX) + y*int64(m.YY)) >> 16)
+		x := o.Points[i].X
+		y := o.Points[i].Y
+		nx := mulFix64(x, m.XX) + mulFix64(y, m.XY)
+		ny := mulFix64(x, m.YX) + mulFix64(y, m.YY)
+		o.Points[i].X = clampInt32(nx)
+		o.Points[i].Y = clampInt32(ny)
 	}
 }
 

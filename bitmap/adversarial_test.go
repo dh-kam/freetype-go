@@ -7,6 +7,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode"
+
+	"github.com/dh-kam/freetype-go/api"
 )
 
 func TestParsePCF_RejectsForgedMetricCountWithoutOOM(t *testing.T) {
@@ -469,4 +472,299 @@ func TestPCF_ConcurrentGetBitmapsRaceSafe(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestBDF_L2_MetricBoundsAndEncodingValidation(t *testing.T) {
+	makeBDF := func(enc, dwidth, bbx string) string {
+		return strings.Join([]string{
+			"STARTFONT 2.1",
+			"SIZE 10 75 75",
+			"FONTBOUNDINGBOX 8 8 0 0",
+			"CHARS 1",
+			"STARTCHAR g",
+			"ENCODING " + enc,
+			"DWIDTH " + dwidth,
+			"BBX " + bbx,
+			"BITMAP",
+			"FF",
+			"ENDCHAR",
+			"ENDFONT",
+		}, "\n")
+	}
+
+	// 1. Out-of-bounds BBX xOff/yOff, DWIDTH dx/dy, and invalid ENCODING values are rejected.
+	invalidCases := []struct {
+		name   string
+		enc    string
+		dwidth string
+		bbx    string
+	}{
+		{"bbx_xoff_too_large", "65", "8 0", "8 1 100000000 0"},
+		{"bbx_xoff_too_small", "65", "8 0", "8 1 -100000000 0"},
+		{"bbx_yoff_too_large", "65", "8 0", "8 1 0 100000000"},
+		{"bbx_yoff_too_small", "65", "8 0", "8 1 0 -100000000"},
+		{"dwidth_x_too_large", "65", "100000000 0", "8 1 0 0"},
+		{"dwidth_x_too_small", "65", "-100000000 0", "8 1 0 0"},
+		{"dwidth_y_too_large", "65", "8 100000000", "8 1 0 0"},
+		{"dwidth_y_too_small", "65", "8 -100000000", "8 1 0 0"},
+		{"encoding_negative_invalid", "-2", "8 0", "8 1 0 0"},
+		{"encoding_above_max_rune", fmt.Sprintf("%d", int(unicode.MaxRune)+1), "8 0", "8 1 0 0"},
+		{"encoding_64bit_truncation_to_A", "4294967361", "8 0", "8 1 0 0"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			if _, err := ParseBDF(strings.NewReader(makeBDF(tc.enc, tc.dwidth, tc.bbx))); err == nil {
+				t.Fatalf("expected ParseBDF to reject %s", tc.name)
+			}
+		})
+	}
+
+	// 2. Valid boundary values (ENCODING -1 unencoded, MaxRune, and [-32768, 32767] metrics) succeed without overflow.
+	t.Run("valid_unencoded_and_boundary_metrics", func(t *testing.T) {
+		src := strings.Join([]string{
+			"STARTFONT 2.1",
+			"SIZE 10 75 75",
+			"CHARS 2",
+			"STARTCHAR unencoded",
+			"ENCODING -1",
+			"DWIDTH -32768 32767",
+			"BBX 8 1 -32768 32767",
+			"BITMAP",
+			"FF",
+			"ENDCHAR",
+			"STARTCHAR maxrune",
+			fmt.Sprintf("ENCODING %d", int(unicode.MaxRune)),
+			"DWIDTH 32767 -32768",
+			"BBX 8 1 32767 -32768",
+			"BITMAP",
+			"FF",
+			"ENDCHAR",
+			"ENDFONT",
+		}, "\n")
+		bdf, err := ParseBDF(strings.NewReader(src))
+		if err != nil {
+			t.Fatalf("ParseBDF valid boundaries failed: %v", err)
+		}
+		face, err := NewFaceFromBDF(bdf)
+		if err != nil {
+			t.Fatalf("NewFaceFromBDF failed: %v", err)
+		}
+		if gid, err := face.GetGlyphIndex(unicode.MaxRune); err != nil || gid == 0 {
+			t.Fatalf("GetGlyphIndex(MaxRune) = (%d, %v), want non-zero", gid, err)
+		}
+		// Check shift << 6 did not wrap signed int32 on boundary glyph 1 (unencoded) and 2 (maxrune).
+		adv1, lsb1, err := face.GetGlyphMetrics(1)
+		if err != nil || adv1 != int32(-32768)<<6 || lsb1 != int32(-32768)<<6 {
+			t.Fatalf("glyph 1 metrics = (%d, %d, %v)", adv1, lsb1, err)
+		}
+		slot1, err := face.LoadGlyph(1, api.LoadDefault)
+		if err != nil {
+			t.Fatalf("LoadGlyph(1) failed: %v", err)
+		}
+		m1, ok := api.GetGlyphSlotMetrics(slot1)
+		if !ok || m1.HoriBearingY != int32(1+32767)<<6 {
+			t.Fatalf("glyph 1 slot metrics = (%+v, %v), want HoriBearingY=%d", m1, ok, int32(1+32767)<<6)
+		}
+	})
+
+	// 3. Hand-constructed *BDF with extreme metrics/encoding must not overflow int32<<6 or hijack rune mappings.
+	t.Run("hand_constructed_bdf_clamped_and_encoding_guarded", func(t *testing.T) {
+		overRune := int(unicode.MaxRune) + 65
+		bdf := &BDF{
+			PixelSize: 16,
+			Glyphs: map[int]*BDFGlyph{
+				overRune: {
+					Name:      "huge",
+					Encoding:  overRune,
+					HasDWidth: true,
+					DWidth:    [2]int{1 << 28, 0},
+					BBX:       [4]int{8, 8, 1 << 28, 1 << 28},
+				},
+			},
+		}
+		face, err := NewFaceFromBDF(bdf)
+		if err != nil {
+			t.Fatalf("NewFaceFromBDF failed: %v", err)
+		}
+		if gid, _ := face.GetGlyphIndex(rune(overRune)); gid != 0 {
+			t.Fatalf("expected out-of-range encoding %d not to be mapped, got gid=%d", overRune, gid)
+		}
+		if gid, _ := face.GetGlyphIndex('A'); gid != 0 {
+			t.Fatalf("expected 'A' not to be hijacked, got gid=%d", gid)
+		}
+		adv, lsb, err := face.GetGlyphMetrics(1)
+		if err != nil || adv != int32(maxBDFMetricValue)<<6 || lsb != int32(maxBDFMetricValue)<<6 {
+			t.Fatalf("clamped metrics = (%d, %d, %v), want (%d, %d, nil)",
+				adv, lsb, err, int32(maxBDFMetricValue)<<6, int32(maxBDFMetricValue)<<6)
+		}
+		slot, err := face.LoadGlyph(1, api.LoadDefault)
+		if err != nil {
+			t.Fatalf("LoadGlyph(1) failed: %v", err)
+		}
+		m, ok := api.GetGlyphSlotMetrics(slot)
+		if !ok || m.HoriBearingY <= 0 {
+			t.Fatalf("expected clamped positive HoriBearingY without int32 shift wrap, got (%+v, %v)", m, ok)
+		}
+	})
+}
+
+func TestBitmap_2B4_BDFPixelSizeCapAndPCFEncodingLoopGuards(t *testing.T) {
+	// 1. NewFaceFromBDF ignores PIXEL_SIZE property exceeding maxBDFBitmapDimension.
+	t.Run("bdf_pixel_size_property_cap", func(t *testing.T) {
+		// Oversized PIXEL_SIZE falls back to FONTBOUNDINGBOX height (12).
+		srcWithBBX := strings.Join([]string{
+			"STARTFONT 2.1",
+			"FONTBOUNDINGBOX 8 12 0 -2",
+			"STARTPROPERTIES 1",
+			fmt.Sprintf("PIXEL_SIZE %d", maxBDFBitmapDimension+100000),
+			"ENDPROPERTIES",
+			"CHARS 1",
+			"STARTCHAR A",
+			"ENCODING 65",
+			"DWIDTH 8 0",
+			"BBX 8 1 0 0",
+			"BITMAP",
+			"FF",
+			"ENDCHAR",
+			"ENDFONT",
+		}, "\n")
+		bdf, err := ParseBDF(strings.NewReader(srcWithBBX))
+		if err != nil {
+			t.Fatalf("ParseBDF failed: %v", err)
+		}
+		face, err := NewFaceFromBDF(bdf)
+		if err != nil {
+			t.Fatalf("NewFaceFromBDF failed: %v", err)
+		}
+		if face.pixelWidth != 12 || face.pixelHeight != 12 || face.GetUnitsPerEm() != 12 {
+			t.Fatalf("oversized PIXEL_SIZE with FontBBX: got (%d, %d, upem=%d), want (12, 12, 12)",
+				face.pixelWidth, face.pixelHeight, face.GetUnitsPerEm())
+		}
+
+		// Oversized PIXEL_SIZE without FONTBOUNDINGBOX falls back to default 16.
+		srcNoBBX := strings.Join([]string{
+			"STARTFONT 2.1",
+			"STARTPROPERTIES 1",
+			fmt.Sprintf("PIXEL_SIZE %d", maxBDFBitmapDimension+1),
+			"ENDPROPERTIES",
+			"CHARS 0",
+			"ENDFONT",
+		}, "\n")
+		bdf2, err := ParseBDF(strings.NewReader(srcNoBBX))
+		if err != nil {
+			t.Fatalf("ParseBDF(no BBX) failed: %v", err)
+		}
+		face2, err := NewFaceFromBDF(bdf2)
+		if err != nil {
+			t.Fatalf("NewFaceFromBDF(no BBX) failed: %v", err)
+		}
+		if face2.pixelWidth != 16 || face2.pixelHeight != 16 || face2.GetUnitsPerEm() != 16 {
+			t.Fatalf("oversized PIXEL_SIZE without FontBBX: got (%d, %d, upem=%d), want (16, 16, 16)",
+				face2.pixelWidth, face2.pixelHeight, face2.GetUnitsPerEm())
+		}
+
+		// Exact boundary PIXEL_SIZE == maxBDFBitmapDimension is accepted.
+		srcExact := strings.Join([]string{
+			"STARTFONT 2.1",
+			"STARTPROPERTIES 1",
+			fmt.Sprintf("PIXEL_SIZE %d", maxBDFBitmapDimension),
+			"ENDPROPERTIES",
+			"CHARS 0",
+			"ENDFONT",
+		}, "\n")
+		bdf3, err := ParseBDF(strings.NewReader(srcExact))
+		if err != nil {
+			t.Fatalf("ParseBDF(exact cap) failed: %v", err)
+		}
+		face3, err := NewFaceFromBDF(bdf3)
+		if err != nil {
+			t.Fatalf("NewFaceFromBDF(exact cap) failed: %v", err)
+		}
+		if face3.pixelWidth != maxBDFBitmapDimension || face3.pixelHeight != maxBDFBitmapDimension || face3.GetUnitsPerEm() != uint16(maxBDFBitmapDimension) {
+			t.Fatalf("exact maxBDFBitmapDimension PIXEL_SIZE: got (%d, %d, upem=%d), want (%d, %d, %d)",
+				face3.pixelWidth, face3.pixelHeight, face3.GetUnitsPerEm(),
+				maxBDFBitmapDimension, maxBDFBitmapDimension, maxBDFBitmapDimension)
+		}
+	})
+
+	// 2. NewFaceFromPCF breaks immediately out of nested encoding loop when GlyphIndices is exhausted
+	//    (instead of spinning up to 65536*65536 = 4.29B iterations).
+	t.Run("pcf_encoding_loop_breaks_early", func(t *testing.T) {
+		pcf := &PCF{
+			Metrics: []PCFMetrics{
+				{Left: 0, Right: 8, Width: 8, Ascent: 8, Desent: 0},
+				{Left: 0, Right: 8, Width: 8, Ascent: 8, Desent: 0},
+			},
+			Encodings: &PCFEncoding{
+				MinByte1:       0,
+				MaxByte1:       0xFFFF,
+				MinCharOrByte2: 0,
+				MaxCharOrByte2: 0xFFFF,
+				GlyphIndices:   []uint16{0, 1},
+			},
+		}
+		face, err := NewFaceFromPCF(pcf)
+		if err != nil {
+			t.Fatalf("NewFaceFromPCF failed: %v", err)
+		}
+		if gid, _ := face.GetGlyphIndex(0); gid != 0 {
+			t.Fatalf("rune 0 gid = %d, want 0", gid)
+		}
+		if gid, _ := face.GetGlyphIndex(1); gid != 1 {
+			t.Fatalf("rune 1 gid = %d, want 1", gid)
+		}
+		if len(face.charToGlyph) != 2 {
+			t.Fatalf("len(charToGlyph) = %d, want 2", len(face.charToGlyph))
+		}
+
+		// Inverted byte2 range with huge byte1 range also terminates immediately.
+		pcfInv := &PCF{
+			Metrics: []PCFMetrics{{Left: 0, Right: 8, Width: 8, Ascent: 8, Desent: 0}},
+			Encodings: &PCFEncoding{
+				MinByte1:       0,
+				MaxByte1:       0xFFFF,
+				MinCharOrByte2: 10,
+				MaxCharOrByte2: 5,
+				GlyphIndices:   []uint16{0},
+			},
+		}
+		faceInv, err := NewFaceFromPCF(pcfInv)
+		if err != nil {
+			t.Fatalf("NewFaceFromPCF(inverted) failed: %v", err)
+		}
+		if len(faceInv.charToGlyph) != 0 {
+			t.Fatalf("expected empty charToGlyph for inverted range, got %d", len(faceInv.charToGlyph))
+		}
+	})
+
+	// 3. NewFaceFromPCF guards code <= unicode.MaxRune before inserting into charMap.
+	t.Run("pcf_encoding_guards_max_rune", func(t *testing.T) {
+		pcf := &PCF{
+			Metrics: []PCFMetrics{
+				{Left: 0, Right: 8, Width: 8, Ascent: 8, Desent: 0},
+				{Left: 0, Right: 8, Width: 8, Ascent: 8, Desent: 0},
+				{Left: 0, Right: 8, Width: 8, Ascent: 8, Desent: 0},
+			},
+			Encodings: &PCFEncoding{
+				MinByte1:       0x10FF,
+				MaxByte1:       0x1100,
+				MinCharOrByte2: 0xFF,
+				MaxCharOrByte2: 0xFF,
+				GlyphIndices:   []uint16{1, 2},
+			},
+		}
+		face, err := NewFaceFromPCF(pcf)
+		if err != nil {
+			t.Fatalf("NewFaceFromPCF failed: %v", err)
+		}
+		if gid, _ := face.GetGlyphIndex(unicode.MaxRune); gid != 1 {
+			t.Fatalf("GetGlyphIndex(MaxRune) = %d, want 1", gid)
+		}
+		if gid, _ := face.GetGlyphIndex(rune(0x1100FF)); gid != 0 {
+			t.Fatalf("expected code 0x1100FF (> MaxRune) not to be mapped, got gid=%d", gid)
+		}
+		if len(face.charToGlyph) != 1 {
+			t.Fatalf("len(charToGlyph) = %d, want 1", len(face.charToGlyph))
+		}
+	})
 }

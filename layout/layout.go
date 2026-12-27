@@ -8,14 +8,16 @@ import (
 )
 
 const (
-	maxLayoutNestingDepth      = 32
-	maxContextRulesPerSubtable = 65536
-	maxContextSubtableElements = 131072
-	maxTableContextElements    = 524288
-	maxTableMetaEntries        = 1 << 20
-	minLayoutOpBudget          = 65536
-	maxLayoutOpBudget          = 4 << 20
-	layoutOpBudgetPerGlyph     = 1024
+	maxLayoutNestingDepth       = 32
+	maxContextRulesPerSubtable  = 65536
+	maxContextSubtableElements  = 131072
+	maxTableContextElements     = 524288
+	maxTableMetaEntries         = 1 << 20
+	maxLookupListTotalSubtables = 1 << 18
+	maxCachedScriptPlans        = 256
+	minLayoutOpBudget           = 65536
+	maxLayoutOpBudget           = 4 << 20
+	layoutOpBudgetPerGlyph      = 1024
 )
 
 func consumeOpPtr(opsLeft *int) bool {
@@ -230,95 +232,145 @@ type ScriptRecord struct {
 }
 
 func (sl *ScriptList) selectFeatureIndices(data []byte, scriptTag, languageTag uint32, featureCount int) ([]int, bool) {
-	req, indices, ok := sl.selectFeatureIndicesWithRequired(data, scriptTag, languageTag, featureCount)
+	indices, ok, _ := sl.selectFeatureIndicesBudgeted(data, scriptTag, languageTag, featureCount, nil)
+	return indices, ok
+}
+
+func (sl *ScriptList) selectFeatureIndicesBudgeted(data []byte, scriptTag, languageTag uint32, featureCount int, opsLeft *int) ([]int, bool, bool) {
+	req, indices, ok, complete := sl.selectFeatureIndicesWithRequiredBudgeted(data, scriptTag, languageTag, featureCount, opsLeft)
+	if !complete {
+		return nil, false, false
+	}
 	if !ok {
-		return nil, false
+		return nil, false, true
 	}
 	if req < 0 {
-		return indices, true
+		return indices, true, true
 	}
-	combined := make([]int, 0, len(indices)+1)
+	combined := make([]int, 0, min(len(indices)+1, 64))
 	combined = append(combined, req)
 	for _, idx := range indices {
+		if !consumeOpPtr(opsLeft) {
+			return combined, true, false
+		}
 		if idx != req {
 			combined = append(combined, idx)
 		}
 	}
-	return combined, true
+	return combined, true, true
 }
 
 func (sl *ScriptList) selectFeatureIndicesWithRequired(data []byte, scriptTag, languageTag uint32, featureCount int) (int, []int, bool) {
+	req, indices, ok, _ := sl.selectFeatureIndicesWithRequiredBudgeted(data, scriptTag, languageTag, featureCount, nil)
+	return req, indices, ok
+}
+
+func (sl *ScriptList) selectFeatureIndicesWithRequiredBudgeted(data []byte, scriptTag, languageTag uint32, featureCount int, opsLeft *int) (int, []int, bool, bool) {
 	if sl == nil || len(sl.Scripts) == 0 || featureCount <= 0 {
-		return -1, nil, false
+		return -1, nil, false, true
 	}
 
-	script, ok := sl.selectScript(scriptTag)
+	script, ok, complete := sl.selectScriptBudgeted(scriptTag, opsLeft)
+	if !complete {
+		return -1, nil, false, false
+	}
 	if !ok {
-		return -1, nil, false
+		return -1, nil, false, true
 	}
 
-	langSysOffset, ok := selectLangSysOffset(data, script.Offset, languageTag)
+	langSysOffset, ok, complete := selectLangSysOffsetBudgeted(data, script.Offset, languageTag, opsLeft)
+	if !complete {
+		return -1, nil, false, false
+	}
 	if !ok {
-		return -1, nil, false
+		return -1, nil, false, true
 	}
 
-	return parseLangSysFeatureIndicesWithRequired(data, langSysOffset, featureCount)
+	return parseLangSysFeatureIndicesWithRequiredBudgeted(data, langSysOffset, featureCount, opsLeft)
 }
 
 func (sl *ScriptList) selectScript(scriptTag uint32) (ScriptRecord, bool) {
-	if scriptTag != 0 {
-		for _, script := range sl.Scripts {
-			if script.Tag == scriptTag {
-				return script, true
+	script, ok, _ := sl.selectScriptBudgeted(scriptTag, nil)
+	return script, ok
+}
+
+func (sl *ScriptList) selectScriptBudgeted(scriptTag uint32, opsLeft *int) (ScriptRecord, bool, bool) {
+	if sl == nil || len(sl.Scripts) == 0 {
+		return ScriptRecord{}, false, true
+	}
+	var dfltUpper, dfltLower ScriptRecord
+	hasUpper, hasLower := false, false
+	for _, script := range sl.Scripts {
+		if !consumeOpPtr(opsLeft) {
+			return ScriptRecord{}, false, false
+		}
+		if scriptTag != 0 && script.Tag == scriptTag {
+			return script, true, true
+		}
+		if !hasUpper && script.Tag == tagDefaultScriptUpper {
+			dfltUpper = script
+			hasUpper = true
+			if scriptTag == 0 {
+				return dfltUpper, true, true
 			}
+		} else if !hasLower && script.Tag == tagDefaultScriptLower {
+			dfltLower = script
+			hasLower = true
 		}
 	}
-
-	for _, fallbackTag := range []uint32{tagDefaultScriptUpper, tagDefaultScriptLower} {
-		for _, script := range sl.Scripts {
-			if script.Tag == fallbackTag {
-				return script, true
-			}
-		}
+	if hasUpper {
+		return dfltUpper, true, true
 	}
-
+	if hasLower {
+		return dfltLower, true, true
+	}
 	if scriptTag == 0 {
-		return sl.Scripts[0], true
+		return sl.Scripts[0], true, true
 	}
-	return ScriptRecord{}, false
+	return ScriptRecord{}, false, true
 }
 
 func selectLangSysOffset(data []byte, scriptOffset int, languageTag uint32) (int, bool) {
+	off, ok, _ := selectLangSysOffsetBudgeted(data, scriptOffset, languageTag, nil)
+	return off, ok
+}
+
+func selectLangSysOffsetBudgeted(data []byte, scriptOffset int, languageTag uint32, opsLeft *int) (int, bool, bool) {
 	if !hasBytesAt(data, scriptOffset, 4) {
-		return 0, false
+		return 0, false, true
 	}
 	d := data[scriptOffset:]
 	defaultLangSysOffset := binary.BigEndian.Uint16(d[0:2])
 	langSysCount := binary.BigEndian.Uint16(d[2:4])
 	if !hasBytesAt(data, scriptOffset, 4+int(langSysCount)*6) {
-		return 0, false
+		return 0, false, true
 	}
 
-	var firstLangSysRel uint16
-	for i := 0; i < int(langSysCount); i++ {
-		rec := 4 + i*6
-		tag := binary.BigEndian.Uint32(d[rec : rec+4])
-		rel := binary.BigEndian.Uint16(d[rec+4 : rec+6])
-		if i == 0 {
-			firstLangSysRel = rel
-		}
-		if languageTag != 0 && tag == languageTag {
-			return resolveLangSysOffset(scriptOffset, rel)
+	if languageTag != 0 {
+		for i := 0; i < int(langSysCount); i++ {
+			if !consumeOpPtr(opsLeft) {
+				return 0, false, false
+			}
+			rec := 4 + i*6
+			tag := binary.BigEndian.Uint32(d[rec : rec+4])
+			if tag == languageTag {
+				rel := binary.BigEndian.Uint16(d[rec+4 : rec+6])
+				off, ok := resolveLangSysOffset(scriptOffset, rel)
+				return off, ok, true
+			}
 		}
 	}
 
 	if defaultLangSysOffset != 0 {
-		return resolveLangSysOffset(scriptOffset, defaultLangSysOffset)
+		off, ok := resolveLangSysOffset(scriptOffset, defaultLangSysOffset)
+		return off, ok, true
 	}
 	if languageTag == 0 && langSysCount > 0 {
-		return resolveLangSysOffset(scriptOffset, firstLangSysRel)
+		firstLangSysRel := binary.BigEndian.Uint16(d[8:10])
+		off, ok := resolveLangSysOffset(scriptOffset, firstLangSysRel)
+		return off, ok, true
 	}
-	return 0, false
+	return 0, false, true
 }
 
 func resolveLangSysOffset(scriptOffset int, rel uint16) (int, bool) {
@@ -326,14 +378,19 @@ func resolveLangSysOffset(scriptOffset int, rel uint16) (int, bool) {
 }
 
 func parseLangSysFeatureIndicesWithRequired(data []byte, langSysOffset int, featureCount int) (int, []int, bool) {
+	req, indices, ok, _ := parseLangSysFeatureIndicesWithRequiredBudgeted(data, langSysOffset, featureCount, nil)
+	return req, indices, ok
+}
+
+func parseLangSysFeatureIndicesWithRequiredBudgeted(data []byte, langSysOffset int, featureCount int, opsLeft *int) (int, []int, bool, bool) {
 	if !hasBytesAt(data, langSysOffset, 6) {
-		return -1, nil, false
+		return -1, nil, false, true
 	}
 	d := data[langSysOffset:]
 	requiredFeatureIndex := binary.BigEndian.Uint16(d[2:4])
 	featureIndexCount := binary.BigEndian.Uint16(d[4:6])
 	if !hasBytesAt(data, langSysOffset, 6+int(featureIndexCount)*2) {
-		return -1, nil, false
+		return -1, nil, false, true
 	}
 
 	req := -1
@@ -347,6 +404,9 @@ func parseLangSysFeatureIndicesWithRequired(data []byte, langSysOffset int, feat
 	seen := make(map[int]bool)
 	var indices []int
 	for i := 0; i < int(featureIndexCount); i++ {
+		if !consumeOpPtr(opsLeft) {
+			return req, indices, true, false
+		}
 		idx := int(binary.BigEndian.Uint16(d[6+i*2 : 8+i*2]))
 		if idx >= 0 && idx < featureCount && !seen[idx] {
 			indices = append(indices, idx)
@@ -354,7 +414,7 @@ func parseLangSysFeatureIndicesWithRequired(data []byte, langSysOffset int, feat
 		}
 	}
 
-	return req, indices, true
+	return req, indices, true, true
 }
 
 // FeatureList represents the FeatureList table in GSUB/GPOS.
@@ -844,18 +904,30 @@ func ParseFeatureList(data []byte, offset uint16) (*FeatureList, error) {
 }
 
 func defaultFeatureIndices(scriptList *ScriptList, featureList *FeatureList, data []byte) []int {
+	indices, _ := defaultFeatureIndicesBudgeted(scriptList, featureList, data, nil)
+	return indices
+}
+
+func defaultFeatureIndicesBudgeted(scriptList *ScriptList, featureList *FeatureList, data []byte, opsLeft *int) ([]int, bool) {
 	if featureList == nil || len(featureList.Features) == 0 {
-		return nil
+		return nil, true
 	}
-	if indices, ok := scriptList.selectFeatureIndices(data, 0, 0, len(featureList.Features)); ok {
-		return indices
+	indices, ok, complete := scriptList.selectFeatureIndicesBudgeted(data, 0, 0, len(featureList.Features), opsLeft)
+	if !complete {
+		return nil, false
+	}
+	if ok {
+		return indices, true
 	}
 
-	indices := make([]int, len(featureList.Features))
-	for i := range indices {
-		indices[i] = i
+	indices = make([]int, 0, min(len(featureList.Features), 64))
+	for i := range featureList.Features {
+		if !consumeOpPtr(opsLeft) {
+			return indices, false
+		}
+		indices = append(indices, i)
 	}
-	return indices
+	return indices, true
 }
 
 // OpenType standard default-on horizontal GSUB feature tags.
@@ -964,17 +1036,30 @@ func defaultShapingFeatureIndices(scriptList *ScriptList, featureList *FeatureLi
 }
 
 func defaultShapingFeatureIndicesForScript(scriptList *ScriptList, featureList *FeatureList, data []byte, scriptTag uint32, allowTag func(uint32) bool) []int {
+	filtered, _ := defaultShapingFeatureIndicesForScriptBudgeted(scriptList, featureList, data, scriptTag, allowTag, nil)
+	return filtered
+}
+
+func defaultShapingFeatureIndicesForScriptBudgeted(scriptList *ScriptList, featureList *FeatureList, data []byte, scriptTag uint32, allowTag func(uint32) bool, opsLeft *int) ([]int, bool) {
 	if featureList == nil || len(featureList.Features) == 0 {
-		return nil
+		return nil, true
 	}
-	if req, indices, ok := scriptList.selectFeatureIndicesWithRequired(data, scriptTag, 0, len(featureList.Features)); ok {
-		filtered := make([]int, 0, len(indices)+1)
-		seen := make(map[int]bool, len(indices)+1)
+	req, indices, ok, complete := scriptList.selectFeatureIndicesWithRequiredBudgeted(data, scriptTag, 0, len(featureList.Features), opsLeft)
+	if !complete {
+		return nil, false
+	}
+	if ok {
+		capHint := min(len(indices)+1, 64)
+		filtered := make([]int, 0, capHint)
+		seen := make(map[int]bool, capHint)
 		if req >= 0 && req < len(featureList.Features) {
 			filtered = append(filtered, req)
 			seen[req] = true
 		}
 		for _, idx := range indices {
+			if !consumeOpPtr(opsLeft) {
+				return filtered, false
+			}
 			if idx < 0 || idx >= len(featureList.Features) || seen[idx] {
 				continue
 			}
@@ -983,16 +1068,19 @@ func defaultShapingFeatureIndicesForScript(scriptList *ScriptList, featureList *
 				seen[idx] = true
 			}
 		}
-		return filtered
+		return filtered, true
 	}
 
-	filtered := make([]int, 0, len(featureList.Features))
+	filtered := make([]int, 0, min(len(featureList.Features), 64))
 	for i, feat := range featureList.Features {
+		if !consumeOpPtr(opsLeft) {
+			return filtered, false
+		}
 		if allowTag(feat.Tag) {
 			filtered = append(filtered, i)
 		}
 	}
-	return filtered
+	return filtered, true
 }
 
 func (fl *FeatureList) GetFeatureLookups(data []byte, index int) []uint16 {
@@ -1051,21 +1139,23 @@ func (fl *FeatureList) featureHasLookups(data []byte, index int) bool {
 	return count > 0 && hasBytesAt(data, off, 4+count*2)
 }
 
-func collectActiveLookups(fl *FeatureList, data []byte, featureIndices []int, numLookups int, opsLeft *int) ([]bool, bool) {
+func collectActiveLookupIndices(fl *FeatureList, data []byte, featureIndices []int, numLookups int, opsLeft *int) ([]int, bool) {
 	if fl == nil || numLookups <= 0 || len(featureIndices) == 0 {
-		return nil, false
+		return nil, true
 	}
-	activeLookups := make([]bool, numLookups)
-	activeCount := 0
+	seenLookup := make(map[int]struct{})
+	var active []int
 	var seenFeatureOff map[int]struct{}
 	if len(featureIndices) > 1 {
 		seenFeatureOff = make(map[int]struct{})
 	}
+	complete := true
 	for _, fIdx := range featureIndices {
-		if activeCount >= numLookups {
+		if len(active) >= numLookups {
 			break
 		}
 		if !consumeOpPtr(opsLeft) {
+			complete = false
 			break
 		}
 		if fIdx < 0 || fIdx >= len(fl.Features) {
@@ -1084,20 +1174,24 @@ func collectActiveLookups(fl *FeatureList, data []byte, featureIndices []int, nu
 				budgetOK = false
 				return false
 			}
-			if lIdx >= 0 && lIdx < numLookups && !activeLookups[lIdx] {
-				activeLookups[lIdx] = true
-				activeCount++
-				if activeCount >= numLookups {
-					return false
+			if lIdx >= 0 && lIdx < numLookups {
+				if _, exists := seenLookup[lIdx]; !exists {
+					seenLookup[lIdx] = struct{}{}
+					active = append(active, lIdx)
+					if len(active) >= numLookups {
+						return false
+					}
 				}
 			}
 			return true
 		})
 		if !budgetOK {
+			complete = false
 			break
 		}
 	}
-	return activeLookups, activeCount > 0
+	sort.Ints(active)
+	return active, complete
 }
 
 func ParseLookupList(data []byte, offset uint16) (*LookupList, error) {
@@ -1109,10 +1203,9 @@ func ParseLookupList(data []byte, offset uint16) (*LookupList, error) {
 	if !hasTableBytes(data, offset, 2+int(count)*2) {
 		return nil, fmt.Errorf("lookup list too short")
 	}
-	const maxLookupListTotalSubtables = 1 << 18
 	lookups := make([]*LookupTable, int(count))
 	lookupCache := make(map[int]*LookupTable)
-	totalSubtables := 0
+	remainingSubtables := maxLookupListTotalSubtables
 	for i := 0; i < int(count); i++ {
 		off := binary.BigEndian.Uint16(d[2+i*2 : 4+i*2])
 		lookupOffset, ok := resolveOffset(int(offset), off)
@@ -1123,13 +1216,9 @@ func ParseLookupList(data []byte, offset uint16) (*LookupList, error) {
 			lookups[i] = cached
 			continue
 		}
-		lookup, err := parseLookupTableAt(data, lookupOffset)
+		lookup, err := parseLookupTableAt(data, lookupOffset, &remainingSubtables)
 		if err != nil {
 			return nil, err
-		}
-		totalSubtables += len(lookup.subtableOffsets)
-		if totalSubtables > maxLookupListTotalSubtables {
-			return nil, fmt.Errorf("lookup list total subtables exceed limit %d", maxLookupListTotalSubtables)
 		}
 		lookupCache[lookupOffset] = lookup
 		lookups[i] = lookup
@@ -1138,10 +1227,10 @@ func ParseLookupList(data []byte, offset uint16) (*LookupList, error) {
 }
 
 func ParseLookupTable(data []byte, offset uint16) (*LookupTable, error) {
-	return parseLookupTableAt(data, int(offset))
+	return parseLookupTableAt(data, int(offset), nil)
 }
 
-func parseLookupTableAt(data []byte, offset int) (*LookupTable, error) {
+func parseLookupTableAt(data []byte, offset int, remainingSubtables *int) (*LookupTable, error) {
 	if !hasBytesAt(data, offset, 6) {
 		return nil, fmt.Errorf("lookup table too short")
 	}
@@ -1154,12 +1243,19 @@ func parseLookupTableAt(data []byte, offset int) (*LookupTable, error) {
 	if !hasBytesAt(data, offset, 6+int(count)*2) {
 		return nil, fmt.Errorf("lookup table too short for subtables")
 	}
+	if remainingSubtables != nil {
+		if int(count) > *remainingSubtables {
+			return nil, fmt.Errorf("lookup list total subtables exceed limit %d", maxLookupListTotalSubtables)
+		}
+		*remainingSubtables -= int(count)
+	}
 	if count > 0 {
-		lt.SubtableOffsets = make([]uint16, 0, int(count))
-		lt.subtableOffsets = make([]int, 0, int(count))
+		hint := min(int(count), 64)
+		lt.SubtableOffsets = make([]uint16, 0, hint)
+		lt.subtableOffsets = make([]int, 0, hint)
 		var seen map[int]struct{}
 		if count > 1 {
-			seen = make(map[int]struct{}, int(count))
+			seen = make(map[int]struct{}, hint)
 		}
 		for i := 0; i < int(count); i++ {
 			subtableOffset := binary.BigEndian.Uint16(d[6+i*2 : 8+i*2])
@@ -1501,7 +1597,7 @@ func (r *contextSubstRule) matchIndexesBudgeted(gdef *GDEF, lookup *LookupTable,
 	if limit > len(glyphs) {
 		limit = len(glyphs)
 	}
-	if r == nil || len(r.input) == 0 || index < 0 || index >= limit {
+	if r == nil || len(r.input) == 0 || index < 0 || index >= limit || len(r.input) > limit-index {
 		return nil, false
 	}
 	// Fast reject on first input glyph before any slice allocation or GDEF lookup.
@@ -1513,13 +1609,8 @@ func (r *contextSubstRule) matchIndexesBudgeted(gdef *GDEF, lookup *LookupTable,
 		return nil, false
 	}
 	var stackBuf [8]int
-	var inputIndexes []int
-	if len(r.input) <= len(stackBuf) {
-		inputIndexes = stackBuf[:len(r.input)]
-	} else {
-		inputIndexes = make([]int, len(r.input))
-	}
-	inputIndexes[0] = index
+	stackBuf[0] = index
+	inputIndexes := stackBuf[:1]
 	curr := index
 	for i := 1; i < len(r.input); i++ {
 		if !consumeOpPtr(opsLeft) {
@@ -1533,7 +1624,7 @@ func (r *contextSubstRule) matchIndexesBudgeted(gdef *GDEF, lookup *LookupTable,
 		if matcher == nil || !matcher.matchesGlyph(glyphs[curr]) {
 			return nil, false
 		}
-		inputIndexes[i] = curr
+		inputIndexes = append(inputIndexes, curr)
 	}
 	// Backtrack sequence is stored in reverse order: backtrack[0] immediately precedes input[0].
 	curr = index
@@ -1802,6 +1893,9 @@ func parseContextFormat1Data(data []byte, off int, meta *layoutMetaCache, budget
 		rules := make([]*contextSubstRule, 0, capHint)
 		seenRule := make(map[int]struct{})
 		for i := 0; i < int(subRuleCount) && totalParsedRules < maxContextRulesPerSubtable && !budget.exhausted(); i++ {
+			if !budget.consume(1) {
+				break
+			}
 			ruleRel := binary.BigEndian.Uint16(data[setOffset+2+i*2 : setOffset+4+i*2])
 			if ruleRel == 0 {
 				continue
@@ -1827,10 +1921,6 @@ func parseContextFormat1Data(data []byte, off int, meta *layoutMetaCache, budget
 				}
 				rule = &parsed
 				ruleCache[ruleOffset] = rule
-			} else if rule != nil {
-				if !budget.consume(1) {
-					break
-				}
 			}
 			if rule == nil {
 				continue
@@ -1922,6 +2012,9 @@ func parseContextFormat2Data(data []byte, off int, meta *layoutMetaCache, budget
 		rules := make([]*contextSubstRule, 0, capHint)
 		seenRule := make(map[int]struct{})
 		for i := 0; i < int(subClassRuleCount) && totalParsedRules < maxContextRulesPerSubtable && !budget.exhausted(); i++ {
+			if !budget.consume(1) {
+				break
+			}
 			ruleRel := binary.BigEndian.Uint16(data[setOffset+2+i*2 : setOffset+4+i*2])
 			if ruleRel == 0 {
 				continue
@@ -1947,10 +2040,6 @@ func parseContextFormat2Data(data []byte, off int, meta *layoutMetaCache, budget
 				}
 				rule = &parsed
 				ruleCache[ruleOffset] = rule
-			} else if rule != nil {
-				if !budget.consume(1) {
-					break
-				}
 			}
 			if rule == nil {
 				continue
@@ -2080,6 +2169,9 @@ func parseChainingContextFormat1Data(data []byte, off int, meta *layoutMetaCache
 		rules := make([]*contextSubstRule, 0, capHint)
 		seenRule := make(map[int]struct{})
 		for i := 0; i < int(chainSubRuleCount) && totalParsedRules < maxContextRulesPerSubtable && !budget.exhausted(); i++ {
+			if !budget.consume(1) {
+				break
+			}
 			ruleRel := binary.BigEndian.Uint16(data[setOffset+2+i*2 : setOffset+4+i*2])
 			if ruleRel == 0 {
 				continue
@@ -2105,10 +2197,6 @@ func parseChainingContextFormat1Data(data []byte, off int, meta *layoutMetaCache
 				}
 				rule = &parsed
 				ruleCache[ruleOffset] = rule
-			} else if rule != nil {
-				if !budget.consume(1) {
-					break
-				}
 			}
 			if rule == nil {
 				continue
@@ -2208,6 +2296,9 @@ func parseChainingContextFormat2Data(data []byte, off int, meta *layoutMetaCache
 		rules := make([]*contextSubstRule, 0, capHint)
 		seenRule := make(map[int]struct{})
 		for i := 0; i < int(chainSubClassRuleCount) && totalParsedRules < maxContextRulesPerSubtable && !budget.exhausted(); i++ {
+			if !budget.consume(1) {
+				break
+			}
 			ruleRel := binary.BigEndian.Uint16(data[setOffset+2+i*2 : setOffset+4+i*2])
 			if ruleRel == 0 {
 				continue
@@ -2233,10 +2324,6 @@ func parseChainingContextFormat2Data(data []byte, off int, meta *layoutMetaCache
 				}
 				rule = &parsed
 				ruleCache[ruleOffset] = rule
-			} else if rule != nil {
-				if !budget.consume(1) {
-					break
-				}
 			}
 			if rule == nil {
 				continue

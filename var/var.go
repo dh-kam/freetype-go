@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
+	"sync"
 
 	"github.com/dh-kam/freetype-go/api"
 )
@@ -19,8 +21,12 @@ const (
 
 	maxVarTableStreamBytes  = 256 << 20
 	maxGvarSharedTupleBytes = 32 << 20
-	maxGvarTuplePointOps    = 16_000_000
-	maxCvarTupleDeltaOps    = 16_000_000
+	// MaxGvarTuplePointOps bounds cumulative gvar tuple/point operations across a glyph (or composite glyph tree).
+	MaxGvarTuplePointOps = 16_000_000
+	maxGvarTuplePointOps = MaxGvarTuplePointOps
+	maxCvarTupleDeltaOps = 16_000_000
+	maxVariationAxes     = 256
+	maxIVSRegionIndices  = 4096
 )
 
 // Fixed is a 16.16 fixed-point number.
@@ -90,6 +96,9 @@ func ParseAvar(s api.Stream) (*AvarTable, error) {
 	axisCount, err := readUint16(s, 6)
 	if err != nil {
 		return nil, err
+	}
+	if axisCount > maxVariationAxes {
+		return nil, fmt.Errorf("avar axis count %d exceeds maximum %d", axisCount, maxVariationAxes)
 	}
 	if !hasRange(s, 8, int64(axisCount)*2) {
 		return nil, errors.New("avar segment map truncated")
@@ -362,11 +371,15 @@ func (ve *VariationEngine) ApplyMetricDelta(valueTag uint32, value int32) int32 
 }
 
 func (ve *VariationEngine) ApplyVariation(glyphIndex int, outline api.Outline) error {
+	return ve.ApplyVariationWithBudget(glyphIndex, outline, nil)
+}
+
+func (ve *VariationEngine) ApplyVariationWithBudget(glyphIndex int, outline api.Outline, remainingOps *int64) error {
 	if outline == nil {
 		return nil
 	}
 	points := outline.GetPoints()
-	deltas, err := ve.GetGlyphDeltas(glyphIndex, points, outline.GetContours())
+	deltas, err := ve.GetGlyphDeltasWithBudget(glyphIndex, points, outline.GetContours(), remainingOps)
 	if err != nil {
 		return err
 	}
@@ -378,12 +391,27 @@ func (ve *VariationEngine) ApplyVariation(glyphIndex int, outline api.Outline) e
 }
 
 func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, contours []int) ([]api.Vector, error) {
+	return ve.GetGlyphDeltasWithBudget(glyphIndex, points, contours, nil)
+}
+
+func (ve *VariationEngine) GetGlyphDeltasWithBudget(glyphIndex int, points []api.Vector, contours []int, remainingOps *int64) ([]api.Vector, error) {
 	deltas := make([]api.Vector, len(points))
 	if ve.Gvar == nil {
 		return deltas, nil
 	}
 	if glyphIndex < 0 || glyphIndex >= len(ve.Gvar.GlyphDataOffsets)-1 {
 		return nil, fmt.Errorf("glyph index %d out of range", glyphIndex)
+	}
+	if coordsAllZero(ve.Coords, ve.Gvar.AxisCount) {
+		return deltas, nil
+	}
+
+	if remainingOps == nil {
+		localBudget := int64(maxGvarTuplePointOps)
+		remainingOps = &localBudget
+	}
+	if *remainingOps < 0 {
+		return nil, errors.New("gvar glyph variation work budget exceeded")
 	}
 
 	startOffset := ve.Gvar.GlyphDataOffsets[glyphIndex]
@@ -435,6 +463,14 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 		if next > glyphEnd {
 			return nil, errors.New("gvar shared point numbers exceed glyph variation data")
 		}
+		if unpackedPoints != nil {
+			sharedCost := int64(len(unpackedPoints))
+			if sharedCost > *remainingOps {
+				*remainingOps = 0
+				return nil, errors.New("gvar glyph variation work budget exceeded")
+			}
+			*remainingOps -= sharedCost
+		}
 		sharedPointIndices = unpackedPoints
 		currDataOffset = next
 	}
@@ -451,7 +487,6 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 	var peakScratch []float32
 	var startScratch []float32
 	var endScratch []float32
-	var totalTuplePointOps int64
 
 	for i := 0; i < int(count); i++ {
 		if currHeaderOffset+4 > sharedDataOffset {
@@ -466,6 +501,21 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 			return nil, err
 		}
 		currHeaderOffset += 4
+
+		// Charge axis-evaluation cost before evaluating the scalar so zero-scalar tuples
+		// cannot bypass the work budget.
+		axisCost := int64(ve.Gvar.AxisCount)
+		if tupleIndex&0x4000 != 0 {
+			axisCost *= 3
+		}
+		if axisCost < 1 {
+			axisCost = 1
+		}
+		if axisCost > *remainingOps {
+			*remainingOps = 0
+			return nil, errors.New("gvar glyph variation work budget exceeded")
+		}
+		*remainingOps -= axisCost
 
 		var peakTuple []float32
 		var intermediateStart []float32
@@ -494,6 +544,13 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 				return nil, errors.New("gvar shared tuple index out of range")
 			}
 			peakTuple = ve.SharedTuples[sharedIndex]
+			if extra := int64(len(peakTuple)) - int64(ve.Gvar.AxisCount); extra > 0 {
+				if extra > *remainingOps {
+					*remainingOps = 0
+					return nil, errors.New("gvar glyph variation work budget exceeded")
+				}
+				*remainingOps -= extra
+			}
 		}
 
 		if tupleIndex&0x4000 != 0 { // INTERMEDIATE_REGION
@@ -549,20 +606,28 @@ func (ve *VariationEngine) GetGlyphDeltas(glyphIndex int, points []api.Vector, c
 		tupleEnd := tupleDataOffset + int64(variationDataSize)
 		var nextDataOffset int64
 		var tupleWork int64
-		deltaValsScratch, nextDataOffset, tupleWork, err = ve.unpackDeltasInto(s, tupleDataOffset, tupleEnd, numPoints, tupleIndex, sharedPointIndices, tupleDeltasX, tupleDeltasY, touched, deltaValsScratch, maxGvarTuplePointOps-totalTuplePointOps)
+		deltaValsScratch, nextDataOffset, tupleWork, err = ve.unpackDeltasInto(s, tupleDataOffset, tupleEnd, numPoints, tupleIndex, sharedPointIndices, tupleDeltasX, tupleDeltasY, touched, deltaValsScratch, *remainingOps)
 		if err != nil {
+			if tupleWork > *remainingOps {
+				*remainingOps = 0
+			}
 			return nil, err
 		}
-		totalTuplePointOps += tupleWork
-		if totalTuplePointOps > maxGvarTuplePointOps {
-			return nil, errors.New("gvar glyph variation work budget exceeded")
-		}
+		*remainingOps -= tupleWork
 		if nextDataOffset > tupleEnd {
 			return nil, errors.New("gvar unpacked tuple deltas exceed variationDataSize")
 		}
 		currDataOffset = tupleEnd
 
-		interpRefs = interpolateUntouchedDeltasInto(points, contours, tupleDeltasX, tupleDeltasY, touched, interpRefs)
+		if len(points) > 0 && len(contours) > 0 {
+			contourCost := int64(len(contours))
+			if contourCost > *remainingOps {
+				*remainingOps = 0
+				return nil, errors.New("gvar glyph variation work budget exceeded")
+			}
+			*remainingOps -= contourCost
+			interpRefs = interpolateUntouchedDeltasInto(points, contours, tupleDeltasX, tupleDeltasY, touched, interpRefs)
+		}
 		for j := 0; j < numPoints; j++ {
 			deltasX[j] += tupleDeltasX[j] * scalar
 			deltasY[j] += tupleDeltasY[j] * scalar
@@ -687,7 +752,6 @@ func interpolateUntouchedDeltaAxis(points []api.Vector, contours []int, deltas [
 			end = len(points) - 1
 		}
 		if end < start {
-			start = end + 1
 			continue
 		}
 
@@ -787,6 +851,9 @@ func ParseFvar(s api.Stream) (*FvarTable, error) {
 	axisCount, err := readUint16(s, 8)
 	if err != nil {
 		return nil, err
+	}
+	if axisCount > maxVariationAxes {
+		return nil, fmt.Errorf("fvar axis count %d exceeds maximum %d", axisCount, maxVariationAxes)
 	}
 	axisSize, err := readUint16(s, 10)
 	if err != nil {
@@ -899,6 +966,9 @@ func ParseGvar(s api.Stream) (*GvarTable, error) {
 	axisCount, err := readUint16(s, 4)
 	if err != nil {
 		return nil, err
+	}
+	if axisCount > maxVariationAxes {
+		return nil, fmt.Errorf("gvar axis count %d exceeds maximum %d", axisCount, maxVariationAxes)
 	}
 	sharedTupleCount, err := readUint16(s, 6)
 	if err != nil {
@@ -1023,6 +1093,9 @@ func ParseCvar(s api.Stream, axisCount int) (*CvarTable, error) {
 	if axisCount < 0 {
 		return nil, errors.New("cvar axis count cannot be negative")
 	}
+	if axisCount > maxVariationAxes {
+		return nil, fmt.Errorf("cvar axis count %d exceeds maximum %d", axisCount, maxVariationAxes)
+	}
 	if s == nil || s.Size() < 8 {
 		return nil, errors.New("cvar table too short")
 	}
@@ -1145,6 +1218,17 @@ func (t *CvarTable) GetCVTDeltas(cvtCount int, coords []float32) ([]float32, err
 	var totalOps int64
 	for i := range t.Tuples {
 		tuple := &t.Tuples[i]
+		axisCost := int64(len(tuple.PeakTuple))
+		if tuple.IntermediateStart != nil {
+			axisCost *= 3
+		}
+		if axisCost < 1 {
+			axisCost = 1
+		}
+		totalOps += axisCost
+		if totalOps > maxCvarTupleDeltaOps {
+			return nil, errors.New("cvar variation work budget exceeded")
+		}
 		scalar := calculateTupleScalar(tuple.PeakTuple, tuple.IntermediateStart, tuple.IntermediateEnd, coords)
 		if scalar == 0 {
 			continue
@@ -1238,9 +1322,67 @@ type VariationData struct {
 	Deltas          [][]int32
 }
 
+type ivsScalarCache struct {
+	coords   []float32
+	scalars  []float32
+	computed []bool
+	ready    bool
+}
+
+func (c *ivsScalarCache) matches(coords []float32, nRegions int) bool {
+	if !c.ready || len(c.scalars) != nRegions || len(c.coords) != len(coords) {
+		return false
+	}
+	for i := range coords {
+		if math.Float32bits(c.coords[i]) != math.Float32bits(coords[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *ivsScalarCache) reset(coords []float32, nRegions int) {
+	if cap(c.coords) >= len(coords) {
+		c.coords = c.coords[:len(coords)]
+	} else {
+		c.coords = make([]float32, len(coords))
+	}
+	copy(c.coords, coords)
+	if cap(c.scalars) >= nRegions {
+		c.scalars = c.scalars[:nRegions]
+	} else {
+		c.scalars = make([]float32, nRegions)
+	}
+	if cap(c.computed) >= nRegions {
+		c.computed = c.computed[:nRegions]
+		clear(c.computed)
+	} else {
+		c.computed = make([]bool, nRegions)
+	}
+	c.ready = true
+}
+
 type ItemVariationStore struct {
 	RegionList VariationRegionList
 	Data       []VariationData
+
+	parsed             bool
+	hasNonZeroAtOrigin bool
+	cacheMu            sync.RWMutex
+	scalarCache        ivsScalarCache
+}
+
+func coordsAllZero(coords []float32, axisCount int) bool {
+	limit := len(coords)
+	if axisCount >= 0 && axisCount < limit {
+		limit = axisCount
+	}
+	for i := 0; i < limit; i++ {
+		if coords[i] != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (ivs *ItemVariationStore) GetDelta(outerIndex, innerIndex int, coords []float32) float32 {
@@ -1253,45 +1395,108 @@ func (ivs *ItemVariationStore) GetDelta(outerIndex, innerIndex int, coords []flo
 	if outerIndex >= len(ivs.Data) {
 		return 0
 	}
+	regions := ivs.RegionList.Regions
+	nRegions := len(regions)
+	if nRegions == 0 {
+		return 0
+	}
 	data := &ivs.Data[outerIndex]
 	if innerIndex >= int(data.ItemCount) || innerIndex >= len(data.Deltas) {
 		return 0
 	}
-
-	var totalDelta float32
 	row := data.Deltas[innerIndex]
-	for i, regionIndex := range data.RegionIndices {
-		if int(regionIndex) >= len(ivs.RegionList.Regions) || i >= len(row) {
+	n := len(data.RegionIndices)
+	if len(row) < n {
+		n = len(row)
+	}
+	if n == 0 {
+		return 0
+	}
+
+	effectiveCoords := coords
+	if ivs.parsed && ivs.RegionList.AxisCount >= 0 && len(effectiveCoords) > ivs.RegionList.AxisCount {
+		effectiveCoords = effectiveCoords[:ivs.RegionList.AxisCount]
+	}
+	if ivs.parsed && !ivs.hasNonZeroAtOrigin && coordsAllZero(effectiveCoords, ivs.RegionList.AxisCount) {
+		return 0
+	}
+
+	// Fast path: use cached per-region scalars under read lock.
+	ivs.cacheMu.RLock()
+	if ivs.scalarCache.matches(effectiveCoords, nRegions) {
+		var totalDelta float32
+		allCached := true
+		for i := 0; i < n; i++ {
+			regionIndex := int(data.RegionIndices[i])
+			if regionIndex >= nRegions {
+				continue
+			}
+			if !ivs.scalarCache.computed[regionIndex] {
+				allCached = false
+				break
+			}
+			if scalar := ivs.scalarCache.scalars[regionIndex]; scalar != 0 {
+				totalDelta += float32(row[i]) * scalar
+			}
+		}
+		ivs.cacheMu.RUnlock()
+		if allCached {
+			return totalDelta
+		}
+	} else {
+		ivs.cacheMu.RUnlock()
+	}
+
+	// Slow path: populate missing region scalars once per unique region under write lock.
+	ivs.cacheMu.Lock()
+	if !ivs.scalarCache.matches(effectiveCoords, nRegions) {
+		ivs.scalarCache.reset(effectiveCoords, nRegions)
+	}
+	var totalDelta float32
+	for i := 0; i < n; i++ {
+		regionIndex := int(data.RegionIndices[i])
+		if regionIndex >= nRegions {
 			continue
 		}
-		region := ivs.RegionList.Regions[regionIndex]
-		scalar := calculateScalar(region, coords)
-		if scalar != 0 {
+		if !ivs.scalarCache.computed[regionIndex] {
+			ivs.scalarCache.scalars[regionIndex] = calculateScalar(regions[regionIndex], effectiveCoords)
+			ivs.scalarCache.computed[regionIndex] = true
+		}
+		if scalar := ivs.scalarCache.scalars[regionIndex]; scalar != 0 {
 			totalDelta += float32(row[i]) * scalar
 		}
 	}
+	ivs.cacheMu.Unlock()
 	return totalDelta
 }
 
 func calculateScalar(region []VariationRegion, coords []float32) float32 {
 	var scalar float32 = 1.0
 	for i := 0; i < len(region); i++ {
-		if i >= len(coords) {
-			break
-		}
 		r := region[i]
-		curr := coords[i]
+		var curr float32
+		if i < len(coords) {
+			curr = coords[i]
+		}
 
 		if r.PeakCoord == 0 || curr == r.PeakCoord {
 			continue
 		}
-		if curr <= r.StartCoord || curr >= r.EndCoord {
+		if !(curr > r.StartCoord && curr < r.EndCoord) {
 			return 0
 		}
 		if curr < r.PeakCoord {
-			scalar *= (curr - r.StartCoord) / (r.PeakCoord - r.StartCoord)
+			denom := r.PeakCoord - r.StartCoord
+			if denom == 0 {
+				return 0
+			}
+			scalar *= (curr - r.StartCoord) / denom
 		} else {
-			scalar *= (r.EndCoord - curr) / (r.EndCoord - r.PeakCoord)
+			denom := r.EndCoord - r.PeakCoord
+			if denom == 0 {
+				return 0
+			}
+			scalar *= (r.EndCoord - curr) / denom
 		}
 	}
 	return scalar
@@ -1344,6 +1549,9 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 	if err != nil {
 		return nil, err
 	}
+	if axisCount > maxVariationAxes {
+		return nil, fmt.Errorf("ItemVariationStore axis count %d exceeds maximum %d", axisCount, maxVariationAxes)
+	}
 	regionCount, err := readUint16(s, rlOff+2)
 	if err != nil {
 		return nil, err
@@ -1351,7 +1559,7 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 	if regionCount&0x8000 != 0 {
 		return nil, errors.New("ItemVariationStore region count reserved bit set")
 	}
-	regionEntries := int64(regionCount) + int64(regionCount)*int64(axisCount)
+	regionEntries := 6*int64(regionCount) + 3*int64(regionCount)*int64(axisCount)
 	if regionEntries > maxIVSTotalDeltaEntries {
 		return nil, errors.New("ItemVariationStore region list exceeds maximum entry limit")
 	}
@@ -1360,12 +1568,19 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 		return nil, errors.New("ItemVariationStore region list truncated")
 	}
 	ivs.RegionList.AxisCount = int(axisCount)
+	hasNonZeroAtOrigin := false
 	if regionCount > 0 && axisCount > 0 {
-		ivs.RegionList.Regions = make([][]VariationRegion, regionCount)
-		for i := 0; i < int(regionCount); i++ {
-			ivs.RegionList.Regions[i] = make([]VariationRegion, axisCount)
-			for j := 0; j < int(axisCount); j++ {
-				off := rlOff + 4 + int64(i)*int64(axisCount)*6 + int64(j)*6
+		rc := int(regionCount)
+		ac := int(axisCount)
+		flatRegions := make([]VariationRegion, rc*ac)
+		ivs.RegionList.Regions = make([][]VariationRegion, rc)
+		for i := 0; i < rc; i++ {
+			base := i * ac
+			row := flatRegions[base : base+ac : base+ac]
+			ivs.RegionList.Regions[i] = row
+			regionHasActiveAxis := false
+			for j := 0; j < ac; j++ {
+				off := rlOff + 4 + int64(i)*int64(ac)*6 + int64(j)*6
 				v1, err := readInt16(s, off)
 				if err != nil {
 					return nil, err
@@ -1378,31 +1593,50 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 				if err != nil {
 					return nil, err
 				}
-				ivs.RegionList.Regions[i][j] = VariationRegion{
+				region := VariationRegion{
 					StartCoord: float32(v1) / 16384.0,
 					PeakCoord:  float32(v2) / 16384.0,
 					EndCoord:   float32(v3) / 16384.0,
 				}
-				if err := validateVariationRegion(ivs.RegionList.Regions[i][j]); err != nil {
+				if err := validateVariationRegion(region); err != nil {
 					return nil, fmt.Errorf("ItemVariationStore region %d axis %d: %w", i, j, err)
 				}
+				if region.PeakCoord != 0 {
+					regionHasActiveAxis = true
+				}
+				row[j] = region
+			}
+			if !regionHasActiveAxis {
+				hasNonZeroAtOrigin = true
 			}
 		}
 	}
+	ivs.parsed = true
+	ivs.hasNonZeroAtOrigin = hasNonZeroAtOrigin
 
-	// Parse Variation Data with offset memoization and cumulative entry cap.
-	parsedData := make(map[uint32]VariationData)
+	// Collect unique non-zero ItemVariationData offsets sorted ascending so
+	// exact offset aliasing is memoized while partial byte-range overlaps between
+	// distinct subtables are rejected in O(N log N).
+	var uniqueOffsets []uint32
+	if dataCount > 0 {
+		uniqueOffsets = make([]uint32, 0, dataCount)
+		for _, relOff := range dataOffsets {
+			if relOff != 0 {
+				uniqueOffsets = append(uniqueOffsets, relOff)
+			}
+		}
+		slices.Sort(uniqueOffsets)
+		uniqueOffsets = slices.Compact(uniqueOffsets)
+	}
+
+	parsedData := make(map[uint32]VariationData, len(uniqueOffsets))
 	totalDeltaEntries := regionEntries
-	for i := 0; i < int(dataCount); i++ {
-		relOff := dataOffsets[i]
-		if relOff == 0 {
-			continue
-		}
-		if cached, ok := parsedData[relOff]; ok {
-			ivs.Data[i] = cached
-			continue
-		}
+	var prevSubEnd int64 = -1
+	for _, relOff := range uniqueOffsets {
 		dOff := offset + int64(relOff)
+		if prevSubEnd >= 0 && dOff < prevSubEnd {
+			return nil, errors.New("ItemVariationData subtables overlap")
+		}
 		if !hasRange(s, dOff, 6) {
 			return nil, errors.New("ItemVariationData header truncated")
 		}
@@ -1418,6 +1652,9 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 		if err != nil {
 			return nil, err
 		}
+		if regionIndexCount > maxIVSRegionIndices {
+			return nil, fmt.Errorf("ItemVariationData region index count %d exceeds maximum %d", regionIndexCount, maxIVSRegionIndices)
+		}
 		longWords := wordDeltaCountField&0x8000 != 0
 		wordDeltaCount := wordDeltaCountField & 0x7FFF
 		if wordDeltaCount > regionIndexCount {
@@ -1428,19 +1665,25 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 			return nil, errors.New("ItemVariationData region indices truncated")
 		}
 		rowSize := itemVariationDeltaRowSize(regionIndexCount, wordDeltaCount, longWords)
-		if !hasRange(s, dOff+6+regionIndicesSize, int64(itemCount)*rowSize) {
+		deltaBytes := int64(itemCount) * rowSize
+		if !hasRange(s, dOff+6+regionIndicesSize, deltaBytes) {
 			return nil, errors.New("ItemVariationData delta sets truncated")
 		}
-		entries := 1 + int64(regionIndexCount) + int64(itemCount) + int64(itemCount)*int64(regionIndexCount)
+		subEnd := dOff + 6 + regionIndicesSize + deltaBytes
+
+		// Account for VariationData struct, RegionIndices, [][]int32 slice headers
+		// (24 bytes = 6 int32 units each), and flattened []int32 delta backing storage.
+		entries := 6 + int64(regionIndexCount) + 6*int64(itemCount) + int64(itemCount)*int64(regionIndexCount)
 		if entries < 0 || entries > maxIVSTotalDeltaEntries-totalDeltaEntries {
 			return nil, errors.New("ItemVariationStore exceeds maximum delta entry limit")
 		}
 		totalDeltaEntries += entries
 
-		data := &ivs.Data[i]
-		data.ItemCount = itemCount
-		data.ShortDeltaCount = wordDeltaCount
-		data.LongWords = longWords
+		data := VariationData{
+			ItemCount:       itemCount,
+			ShortDeltaCount: wordDeltaCount,
+			LongWords:       longWords,
+		}
 		if regionIndexCount > 0 {
 			data.RegionIndices = make([]uint16, regionIndexCount)
 			for j := 0; j < int(regionIndexCount); j++ {
@@ -1456,25 +1699,30 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 		}
 
 		if itemCount > 0 && regionIndexCount > 0 {
-			deltasOff := dOff + 6 + int64(regionIndexCount*2)
-			data.Deltas = make([][]int32, itemCount)
-			for j := 0; j < int(itemCount); j++ {
-				data.Deltas[j] = make([]int32, regionIndexCount)
-				for k := 0; k < int(regionIndexCount); k++ {
+			deltasOff := dOff + 6 + regionIndicesSize
+			ic := int(itemCount)
+			rc := int(regionIndexCount)
+			flat := make([]int32, ic*rc)
+			data.Deltas = make([][]int32, ic)
+			for j := 0; j < ic; j++ {
+				base := j * rc
+				row := flat[base : base+rc : base+rc]
+				data.Deltas[j] = row
+				for k := 0; k < rc; k++ {
 					if longWords {
 						if k < int(wordDeltaCount) {
 							v, err := readInt32(s, deltasOff)
 							if err != nil {
 								return nil, err
 							}
-							data.Deltas[j][k] = v
+							row[k] = v
 							deltasOff += 4
 						} else {
 							v, err := readInt16(s, deltasOff)
 							if err != nil {
 								return nil, err
 							}
-							data.Deltas[j][k] = int32(v)
+							row[k] = int32(v)
 							deltasOff += 2
 						}
 					} else {
@@ -1483,21 +1731,28 @@ func ParseItemVariationStore(s api.Stream, offset int64) (*ItemVariationStore, e
 							if err != nil {
 								return nil, err
 							}
-							data.Deltas[j][k] = int32(v)
+							row[k] = int32(v)
 							deltasOff += 2
 						} else {
 							v, err := readByte(s, deltasOff)
 							if err != nil {
 								return nil, err
 							}
-							data.Deltas[j][k] = int32(int8(v))
+							row[k] = int32(int8(v))
 							deltasOff++
 						}
 					}
 				}
 			}
 		}
-		parsedData[relOff] = *data
+		parsedData[relOff] = data
+		prevSubEnd = subEnd
+	}
+	for i, relOff := range dataOffsets {
+		if relOff == 0 {
+			continue
+		}
+		ivs.Data[i] = parsedData[relOff]
 	}
 
 	return ivs, nil
@@ -1857,6 +2112,7 @@ type MVARTable struct {
 	MinorVersion       uint16
 	ValueRecords       []MVARValueRecord
 	ItemVariationStore *ItemVariationStore
+	sorted             bool
 }
 
 func ParseMVAR(s api.Stream) (*MVARTable, error) {
@@ -1904,6 +2160,7 @@ func ParseMVAR(s api.Stream) (*MVARTable, error) {
 		MajorVersion: major,
 		MinorVersion: minor,
 		ValueRecords: make([]MVARValueRecord, valueRecordCount),
+		sorted:       true,
 	}
 	for i := 0; i < int(valueRecordCount); i++ {
 		off := int64(12) + int64(i)*int64(valueRecordSize)
@@ -1934,6 +2191,21 @@ func ParseMVAR(s api.Stream) (*MVARTable, error) {
 
 func (t *MVARTable) FindValueRecord(valueTag uint32) *MVARValueRecord {
 	if t == nil {
+		return nil
+	}
+	if t.sorted {
+		i, ok := slices.BinarySearchFunc(t.ValueRecords, valueTag, func(rec MVARValueRecord, tag uint32) int {
+			if rec.ValueTag < tag {
+				return -1
+			}
+			if rec.ValueTag > tag {
+				return 1
+			}
+			return 0
+		})
+		if ok {
+			return &t.ValueRecords[i]
+		}
 		return nil
 	}
 	for i := range t.ValueRecords {
@@ -2025,7 +2297,7 @@ func calculateTupleScalar(peak, start, end []float32, coords []float32) float32 
 		if curr == p {
 			continue
 		}
-		if curr <= s || curr >= e {
+		if !(curr > s && curr < e) {
 			return 0
 		}
 		if curr < p {

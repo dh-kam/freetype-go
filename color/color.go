@@ -13,14 +13,19 @@ import (
 )
 
 const (
-	maxPaintDepth                 = 32
-	maxGlyphPaintNodes            = 16384
-	maxTotalPaintNodes            = 262144
-	maxCOLRTotalColorStops        = 1 << 20
-	maxCOLRVariationEntries       = 1 << 20
-	maxCOLRVariationAxes          = 64
-	maxCOLRVariationRegionIndexes = 4096
-	maxCompositeMode              = 27
+	maxPaintDepth                  = 32
+	maxGlyphPaintNodes             = 16384
+	maxTotalPaintNodes             = 262144
+	maxCOLRTotalColorStops         = 1 << 20
+	maxCOLREvaluatedColorStops     = 262144
+	maxCOLRVariationEntries        = 1 << 20
+	maxCOLRVariationAxes           = 64
+	maxCOLRVariationRegionIndexes  = 4096
+	maxCOLRBaseGlyphV1Records      = 65536
+	maxCOLRClipRecords             = 65536
+	maxCOLRLayerListEntries        = maxTotalPaintNodes
+	maxCOLRDeltaSetIndexMapEntries = maxCOLRVariationEntries
+	maxCompositeMode               = 27
 
 	// NoVariationIndex disables variation for COLR varIndexBase fields.
 	NoVariationIndex = uint32(0xFFFFFFFF)
@@ -140,6 +145,9 @@ type CPAL struct {
 }
 
 func ParseCPAL(s api.Stream) (*CPAL, error) {
+	if s == nil {
+		return nil, errors.New("nil stream")
+	}
 	if s.Size() < 12 {
 		return nil, errors.New("CPAL table too short")
 	}
@@ -175,7 +183,7 @@ func ParseCPAL(s api.Stream) (*CPAL, error) {
 	// Read palette offsets
 	for i := 0; i < int(numPalettes); i++ {
 		var offBuf [2]byte
-		if err := readAtExact(s, offBuf[:], 12+int64(i*2)); err != nil {
+		if err := readAtExact(s, offBuf[:], 12+int64(i)*2); err != nil {
 			return nil, err
 		}
 		cpal.PaletteOffsets[i] = binary.BigEndian.Uint16(offBuf[:])
@@ -248,7 +256,7 @@ func ParseCPAL(s api.Stream) (*CPAL, error) {
 	// Read color records (BGRA)
 	for i := 0; i < int(numColorRecords); i++ {
 		var cBuf [4]byte
-		if err := readAtExact(s, cBuf[:], int64(colorRecordsOffset)+int64(i*4)); err != nil {
+		if err := readAtExact(s, cBuf[:], int64(colorRecordsOffset)+int64(i)*4); err != nil {
 			return nil, err
 		}
 		cpal.ColorRecords[i] = RGBA{
@@ -348,6 +356,10 @@ type BaseGlyphV1Record struct {
 type ClipList struct {
 	Format  uint8
 	Records []ClipRecord
+
+	parsedSorted   bool
+	useSortedIndex bool
+	sortedIndex    []ClipRecord
 }
 
 type ClipRecord struct {
@@ -1750,6 +1762,9 @@ func parseLayerList(s api.Stream, layerListOffset uint32, ctx *paintParseContext
 	if err != nil {
 		return nil, err
 	}
+	if numLayers > maxCOLRLayerListEntries {
+		return nil, fmt.Errorf("COLR layer list count %d exceeds limit %d", numLayers, maxCOLRLayerListEntries)
+	}
 	if !streamHasBytes(s, baseOffset+4, int64(numLayers)*4) {
 		return nil, errors.New("COLR layer list out of bounds")
 	}
@@ -1773,6 +1788,110 @@ func parseLayerList(s api.Stream, layerListOffset uint32, ctx *paintParseContext
 	return layers, nil
 }
 
+type clipSweepEvent struct {
+	pos   int32
+	idx   int32
+	isEnd bool
+}
+
+type clipIdxMinHeap []int
+
+func (h *clipIdxMinHeap) push(x int) {
+	*h = append(*h, x)
+	i := len(*h) - 1
+	for i > 0 {
+		p := (i - 1) / 2
+		if (*h)[p] <= (*h)[i] {
+			break
+		}
+		(*h)[p], (*h)[i] = (*h)[i], (*h)[p]
+		i = p
+	}
+}
+
+func (h *clipIdxMinHeap) pop() int {
+	s := *h
+	n := len(s) - 1
+	top := s[0]
+	s[0] = s[n]
+	s = s[:n]
+	i := 0
+	for {
+		l := 2*i + 1
+		if l >= n {
+			break
+		}
+		smallest := l
+		if r := l + 1; r < n && s[r] < s[l] {
+			smallest = r
+		}
+		if s[i] <= s[smallest] {
+			break
+		}
+		s[i], s[smallest] = s[smallest], s[i]
+		i = smallest
+	}
+	*h = s
+	return top
+}
+
+func buildSortedClipIndex(records []ClipRecord) []ClipRecord {
+	events := make([]clipSweepEvent, 0, len(records)*2)
+	for i, r := range records {
+		if r.StartGlyphID > r.EndGlyphID || r.ClipBox == nil {
+			continue
+		}
+		events = append(events,
+			clipSweepEvent{pos: int32(r.StartGlyphID), idx: int32(i), isEnd: false},
+			clipSweepEvent{pos: int32(r.EndGlyphID) + 1, idx: int32(i), isEnd: true},
+		)
+	}
+	if len(events) == 0 {
+		return nil
+	}
+	sort.Slice(events, func(i, j int) bool {
+		return events[i].pos < events[j].pos
+	})
+
+	active := make([]bool, len(records))
+	var h clipIdxMinHeap
+	out := make([]ClipRecord, 0, len(records))
+	var prevPos int32
+	for i := 0; i < len(events); {
+		pos := events[i].pos
+		for len(h) > 0 && !active[h[0]] {
+			h.pop()
+		}
+		if len(h) > 0 && prevPos < pos {
+			best := records[h[0]]
+			start := uint16(prevPos)
+			end := uint16(pos - 1)
+			if n := len(out); n > 0 && int(out[n-1].EndGlyphID)+1 == int(start) && out[n-1].ClipBox == best.ClipBox {
+				out[n-1].EndGlyphID = end
+			} else {
+				out = append(out, ClipRecord{
+					StartGlyphID:  start,
+					EndGlyphID:    end,
+					ClipBoxOffset: best.ClipBoxOffset,
+					ClipBox:       best.ClipBox,
+				})
+			}
+		}
+		for i < len(events) && events[i].pos == pos {
+			idx := int(events[i].idx)
+			if events[i].isEnd {
+				active[idx] = false
+			} else {
+				active[idx] = true
+				h.push(idx)
+			}
+			i++
+		}
+		prevPos = pos
+	}
+	return out
+}
+
 func parseClipList(s api.Stream, clipListOffset uint32) (*ClipList, error) {
 	baseOffset := int64(clipListOffset)
 	var header [5]byte
@@ -1785,6 +1904,9 @@ func parseClipList(s api.Stream, clipListOffset uint32) (*ClipList, error) {
 		return nil, fmt.Errorf("unsupported COLR clip list format %d", format)
 	}
 	numClips := binary.BigEndian.Uint32(header[1:5])
+	if numClips > maxCOLRClipRecords {
+		return nil, fmt.Errorf("COLR clip list count %d exceeds limit %d", numClips, maxCOLRClipRecords)
+	}
 	recordsOffset := baseOffset + 5
 	if !streamHasBytes(s, recordsOffset, int64(numClips)*7) {
 		return nil, errors.New("COLR clip list records out of bounds")
@@ -1795,6 +1917,7 @@ func parseClipList(s api.Stream, clipListOffset uint32) (*ClipList, error) {
 		Records: make([]ClipRecord, int(numClips)),
 	}
 	clipBoxCache := make(map[int64]*ClipBox)
+	unsorted := false
 	for i := 0; i < int(numClips); i++ {
 		recordOffset := recordsOffset + int64(i)*7
 		var recBuf [7]byte
@@ -1820,7 +1943,16 @@ func parseClipList(s api.Stream, clipListOffset uint32) (*ClipList, error) {
 			}
 			record.ClipBox = clipBox
 		}
+		if record.StartGlyphID > record.EndGlyphID || record.ClipBox == nil || (i > 0 && record.StartGlyphID <= clipList.Records[i-1].EndGlyphID) {
+			unsorted = true
+		}
 		clipList.Records[i] = record
+	}
+	if unsorted {
+		clipList.useSortedIndex = true
+		clipList.sortedIndex = buildSortedClipIndex(clipList.Records)
+	} else {
+		clipList.parsedSorted = true
 	}
 	return clipList, nil
 }
@@ -1896,6 +2028,9 @@ func parseDeltaSetIndexMap(s api.Stream, mapOffset uint32) (*DeltaSetIndexMap, e
 		return nil, fmt.Errorf("unsupported delta set index map format %d", format)
 	}
 
+	if mapCount > maxCOLRDeltaSetIndexMapEntries {
+		return nil, fmt.Errorf("delta set index map count %d exceeds limit %d", mapCount, maxCOLRDeltaSetIndexMapEntries)
+	}
 	if !streamHasBytes(s, dataOffset, int64(mapCount)*int64(entrySize)) {
 		return nil, errors.New("delta set index map data out of bounds")
 	}
@@ -1912,7 +2047,7 @@ func parseDeltaSetIndexMap(s api.Stream, mapOffset uint32) (*DeltaSetIndexMap, e
 	innerMask := uint32((uint64(1) << innerIndexBitCount) - 1)
 	for i := 0; i < int(mapCount); i++ {
 		var entryBuf [4]byte
-		entryOffset := dataOffset + int64(i*entrySize)
+		entryOffset := dataOffset + int64(i)*int64(entrySize)
 		if err := readAtExact(s, entryBuf[4-entrySize:], entryOffset); err != nil {
 			return nil, err
 		}
@@ -2152,6 +2287,9 @@ func parseItemVariationData(s api.Stream, offset int64, budget *int64) (ItemVari
 }
 
 func ParseCOLR(s api.Stream) (*COLR, error) {
+	if s == nil {
+		return nil, errors.New("nil stream")
+	}
 	if s.Size() < 14 {
 		return nil, errors.New("COLR table too short")
 	}
@@ -2180,7 +2318,7 @@ func ParseCOLR(s api.Stream) (*COLR, error) {
 		}
 		for i := 0; i < int(numBaseGlyphRecords); i++ {
 			var rBuf [6]byte
-			if err := readAtExact(s, rBuf[:], int64(baseGlyphRecordsOffset)+int64(i*6)); err != nil {
+			if err := readAtExact(s, rBuf[:], int64(baseGlyphRecordsOffset)+int64(i)*6); err != nil {
 				return nil, err
 			}
 			record := BaseGlyphRecord{
@@ -2200,7 +2338,7 @@ func ParseCOLR(s api.Stream) (*COLR, error) {
 		colr.LayerRecords = make([]LayerRecord, int(numLayerRecords))
 		for i := 0; i < int(numLayerRecords); i++ {
 			var rBuf [4]byte
-			if err := readAtExact(s, rBuf[:], int64(layerRecordsOffset)+int64(i*4)); err != nil {
+			if err := readAtExact(s, rBuf[:], int64(layerRecordsOffset)+int64(i)*4); err != nil {
 				return nil, err
 			}
 			colr.LayerRecords[i] = LayerRecord{
@@ -2231,13 +2369,16 @@ func ParseCOLR(s api.Stream) (*COLR, error) {
 				return nil, err
 			}
 			numV1Records := binary.BigEndian.Uint32(numRecordsBuf[0:4])
+			if numV1Records > maxCOLRBaseGlyphV1Records {
+				return nil, fmt.Errorf("COLR v1 base glyph list count %d exceeds limit %d", numV1Records, maxCOLRBaseGlyphV1Records)
+			}
 			if !streamHasBytes(s, int64(baseGlyphListOffset)+4, int64(numV1Records)*6) {
 				return nil, errors.New("COLR table too short for v1 base glyph records")
 			}
 
 			for i := 0; i < int(numV1Records); i++ {
 				var recBuf [6]byte
-				if err := readAtExact(s, recBuf[:], int64(baseGlyphListOffset)+4+int64(i*6)); err != nil {
+				if err := readAtExact(s, recBuf[:], int64(baseGlyphListOffset)+4+int64(i)*6); err != nil {
 					return nil, err
 				}
 				glyphID := binary.BigEndian.Uint16(recBuf[0:2])
@@ -2316,6 +2457,19 @@ func (l *ClipList) ClipBoxForGlyph(glyphID uint16) (*ClipBox, bool) {
 	if l == nil {
 		return nil, false
 	}
+	if l.useSortedIndex || l.parsedSorted {
+		records := l.Records
+		if l.useSortedIndex {
+			records = l.sortedIndex
+		}
+		i := sort.Search(len(records), func(i int) bool {
+			return records[i].EndGlyphID >= glyphID
+		})
+		if i < len(records) && glyphID >= records[i].StartGlyphID && glyphID <= records[i].EndGlyphID && records[i].ClipBox != nil {
+			return records[i].ClipBox, true
+		}
+		return nil, false
+	}
 	for i := range l.Records {
 		record := &l.Records[i]
 		if glyphID >= record.StartGlyphID && glyphID <= record.EndGlyphID && record.ClipBox != nil {
@@ -2343,22 +2497,32 @@ func (c *COLR) EvaluateClipBox(box *ClipBox, coords []float32) *ClipBox {
 	return newVariationEvalCache(c, coords).evaluateClipBox(box)
 }
 
+type colorLineEvalKey struct {
+	firstStop *ColorStop
+	numStops  int
+	extend    uint8
+	variable  bool
+}
+
 type paintEvalContext struct {
-	memo        map[Paint]Paint
-	active      map[Paint]bool
-	memoGlyph   map[uint16]bool
-	activeGlyph map[uint16]bool
-	varCache    *variationEvalCache
-	nodes       int
+	memo           map[Paint]Paint
+	active         map[Paint]bool
+	memoGlyph      map[uint16]bool
+	activeGlyph    map[uint16]bool
+	colorLineMemo  map[colorLineEvalKey]ColorLine
+	evaluatedStops int
+	varCache       *variationEvalCache
+	nodes          int
 }
 
 func newPaintEvalContext(colr *COLR, coords []float32) *paintEvalContext {
 	return &paintEvalContext{
-		memo:        make(map[Paint]Paint),
-		active:      make(map[Paint]bool),
-		memoGlyph:   make(map[uint16]bool),
-		activeGlyph: make(map[uint16]bool),
-		varCache:    newVariationEvalCache(colr, coords),
+		memo:          make(map[Paint]Paint),
+		active:        make(map[Paint]bool),
+		memoGlyph:     make(map[uint16]bool),
+		activeGlyph:   make(map[uint16]bool),
+		colorLineMemo: make(map[colorLineEvalKey]ColorLine),
+		varCache:      newVariationEvalCache(colr, coords),
 	}
 }
 
@@ -2439,12 +2603,20 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 			Alpha:        clampF2Dot1401(vc.addDeltaF2Dot14(paint.Alpha, paint.VarIndexBase, 0)),
 		}, nil
 	case *PaintLinearGradient:
+		cl, err := evaluateColorLine(ctx, paint.ColorLine, false)
+		if err != nil {
+			return nil, err
+		}
 		out := *paint
-		out.ColorLine = evaluateColorLine(nil, paint.ColorLine, false)
+		out.ColorLine = cl
 		return &out, nil
 	case *PaintVarLinearGradient:
+		cl, err := evaluateColorLine(ctx, paint.ColorLine, true)
+		if err != nil {
+			return nil, err
+		}
 		return &PaintLinearGradient{
-			ColorLine: evaluateColorLine(vc, paint.ColorLine, true),
+			ColorLine: cl,
 			X0:        vc.addDeltaInt16(paint.X0, paint.VarIndexBase, 0),
 			Y0:        vc.addDeltaInt16(paint.Y0, paint.VarIndexBase, 1),
 			X1:        vc.addDeltaInt16(paint.X1, paint.VarIndexBase, 2),
@@ -2453,12 +2625,20 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 			Y2:        vc.addDeltaInt16(paint.Y2, paint.VarIndexBase, 5),
 		}, nil
 	case *PaintRadialGradient:
+		cl, err := evaluateColorLine(ctx, paint.ColorLine, false)
+		if err != nil {
+			return nil, err
+		}
 		out := *paint
-		out.ColorLine = evaluateColorLine(nil, paint.ColorLine, false)
+		out.ColorLine = cl
 		return &out, nil
 	case *PaintVarRadialGradient:
+		cl, err := evaluateColorLine(ctx, paint.ColorLine, true)
+		if err != nil {
+			return nil, err
+		}
 		return &PaintRadialGradient{
-			ColorLine: evaluateColorLine(vc, paint.ColorLine, true),
+			ColorLine: cl,
 			X0:        vc.addDeltaInt16(paint.X0, paint.VarIndexBase, 0),
 			Y0:        vc.addDeltaInt16(paint.Y0, paint.VarIndexBase, 1),
 			R0:        vc.addDeltaUint16(paint.R0, paint.VarIndexBase, 2),
@@ -2467,12 +2647,20 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 			R1:        vc.addDeltaUint16(paint.R1, paint.VarIndexBase, 5),
 		}, nil
 	case *PaintSweepGradient:
+		cl, err := evaluateColorLine(ctx, paint.ColorLine, false)
+		if err != nil {
+			return nil, err
+		}
 		out := *paint
-		out.ColorLine = evaluateColorLine(nil, paint.ColorLine, false)
+		out.ColorLine = cl
 		return &out, nil
 	case *PaintVarSweepGradient:
+		cl, err := evaluateColorLine(ctx, paint.ColorLine, true)
+		if err != nil {
+			return nil, err
+		}
 		return &PaintSweepGradient{
-			ColorLine:  evaluateColorLine(vc, paint.ColorLine, true),
+			ColorLine:  cl,
 			CenterX:    vc.addDeltaInt16(paint.CenterX, paint.VarIndexBase, 0),
 			CenterY:    vc.addDeltaInt16(paint.CenterY, paint.VarIndexBase, 1),
 			StartAngle: vc.addDeltaF2Dot14(paint.StartAngle, paint.VarIndexBase, 2),
@@ -2693,8 +2881,32 @@ func (c *COLR) evaluatePaintBody(p Paint, coords []float32, depth int, ctx *pain
 	}
 }
 
-func evaluateColorLine(vc *variationEvalCache, line ColorLine, variable bool) ColorLine {
-	stops := make([]ColorStop, len(line.ColorStops))
+func evaluateColorLine(ctx *paintEvalContext, line ColorLine, variable bool) (ColorLine, error) {
+	n := len(line.ColorStops)
+	if n == 0 {
+		return ColorLine{Extend: line.Extend, ColorStops: []ColorStop{}}, nil
+	}
+	var key colorLineEvalKey
+	if ctx != nil {
+		key = colorLineEvalKey{
+			firstStop: &line.ColorStops[0],
+			numStops:  n,
+			extend:    line.Extend,
+			variable:  variable,
+		}
+		if cached, ok := ctx.colorLineMemo[key]; ok {
+			return cached, nil
+		}
+		if n > maxCOLREvaluatedColorStops-ctx.evaluatedStops {
+			return ColorLine{}, errors.New("COLR evaluated color stop limit exceeded")
+		}
+		ctx.evaluatedStops += n
+	}
+	var vc *variationEvalCache
+	if ctx != nil {
+		vc = ctx.varCache
+	}
+	stops := make([]ColorStop, n)
 	for i, stop := range line.ColorStops {
 		stops[i] = stop
 		stops[i].Alpha = clampF2Dot1401(stop.Alpha)
@@ -2709,7 +2921,11 @@ func evaluateColorLine(vc *variationEvalCache, line ColorLine, variable bool) Co
 			return stops[i].StopOffset < stops[j].StopOffset
 		})
 	}
-	return ColorLine{Extend: line.Extend, ColorStops: stops}
+	evaluated := ColorLine{Extend: line.Extend, ColorStops: stops}
+	if ctx != nil {
+		ctx.colorLineMemo[key] = evaluated
+	}
+	return evaluated, nil
 }
 
 func clampF2Dot1401(value F2Dot14) F2Dot14 {
@@ -2743,6 +2959,9 @@ func clampUint16(value float64) uint16 {
 }
 
 func (c *COLR) GetLayers(glyphIndex uint16, cpal *CPAL, paletteIndex int) ([]Layer, error) {
+	if c == nil {
+		return nil, nil
+	}
 	record, ok := c.BaseGlyphRecords[glyphIndex]
 	if !ok {
 		return nil, nil

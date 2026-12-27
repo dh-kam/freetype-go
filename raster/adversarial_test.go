@@ -372,7 +372,9 @@ func TestRendererAndSkia_NegativeContoursHugeBitmapAndNonFiniteCoords(t *testing
 	e1 := skAnalyticEdge{fUpperY: 0, fLowerY: skFixed1, fNext: &e2}
 	head := skAnalyticEdge{fNext: &e1}
 	blitter := skAAABlitter{buf: bmp.GetBuffer(), w: 16, h: 16, pitch: 16}
-	skAAAWalkConvexEdges(&head, &blitter, 0, 32767, 0, skIntToFixed(16), false)
+	if err := skAAAWalkConvexEdges(&head, &blitter, 0, 32767, 0, skIntToFixed(16), false); err != nil {
+		t.Fatalf("skAAAWalkConvexEdges with exhausted edges failed: %v", err)
+	}
 }
 
 func TestRaster_BackwardsContourAmplificationBlocked(t *testing.T) {
@@ -653,5 +655,504 @@ func TestCanvas2DRenderer_FloatOutlineValidationAndQuantizeExtremeInt32(t *testi
 	lut := BuildSkiaMaskGammaLUT(0, 1e-9, math.NaN())
 	if lut[0] != 0 || lut[255] != 255 {
 		t.Fatalf("BuildSkiaMaskGammaLUT with tiny gamma/NaN contrast broke endpoints: [0]=%d [255]=%d", lut[0], lut[255])
+	}
+}
+
+func TestSmoothRasterizer_BandClippingExactAndIterationCap(t *testing.T) {
+	// 1. H-6a: Tall bitmap with thousands of full-height diagonal lines evaluated on
+	// a single 1-row band must match unsplit rasterization bit-for-bit without stepping
+	// through out-of-band rows.
+	const w, h = 64, 4096
+	const targetRow = 2048
+	const numRibbons = 400
+	pts := make([]api.Vector, 0, numRibbons*4)
+	tags := make([]byte, 0, numRibbons*4)
+	contours := make([]int, 0, numRibbons)
+	for i := 0; i < numRibbons; i++ {
+		x0 := int32(((i % 30) + 2) << 6)
+		x1 := int32((60 - (i % 30)) << 6)
+		base := len(pts)
+		pts = append(pts,
+			api.Vector{X: x0, Y: 0},
+			api.Vector{X: x1, Y: h << 6},
+			api.Vector{X: x1 + 64, Y: h << 6},
+			api.Vector{X: x0 + 64, Y: 0},
+		)
+		tags = append(tags, 1, 1, 1, 1)
+		contours = append(contours, base+3)
+	}
+	outline := &mockOutline{points: pts, tags: tags, contours: contours}
+
+	// Render a single 1-row band directly and verify parity against a 1-ribbon full render.
+	singleRibbon := &mockOutline{
+		points:   pts[:4],
+		tags:     tags[:4],
+		contours: []int{3},
+	}
+	fullBmp := core.NewBitmap(w, h)
+	sr := NewSmoothRasterizer()
+	sr.SetFreeTypeFillRule(true)
+	if err := sr.Render(singleRibbon, fullBmp); err != nil {
+		t.Fatalf("full Render failed: %v", err)
+	}
+
+	bandBmp := core.NewBitmap(w, h)
+	buf := acquireWorkerBuffers(h)
+	defer releaseWorkerBuffers(buf, 0, h-1)
+	worker := TWorker{
+		cellNodes:        buf.cells,
+		ycells:           buf.ycells,
+		rowCover:         buf.rowCover,
+		rowArea:          buf.rowArea,
+		touchedMinY:      h,
+		touchedMaxY:      -1,
+		PixelMode:        api.MODE_GRAY,
+		XScale:           1,
+		YScale:           1,
+		FreeTypeFillRule: true,
+		MinEx:            0,
+		MaxEx:            w,
+		MinEy:            targetRow,
+		MaxEy:            targetRow + 1,
+		totalRows:        h,
+		maxCells:         maxSmoothCells,
+	}
+	if err := decomposeOutline(&worker, singleRibbon); err != nil {
+		t.Fatalf("single-band decomposeOutline failed: %v", err)
+	}
+	worker.sweep(bandBmp)
+	refRow := fullBmp.GetBuffer()[targetRow*w : (targetRow+1)*w]
+	gotRow := bandBmp.GetBuffer()[targetRow*w : (targetRow+1)*w]
+	if !bytes.Equal(refRow, gotRow) {
+		t.Fatalf("1-row band output diverged from unsplit output at row %d", targetRow)
+	}
+
+	// Also exercise 400 full-height ribbons on the single 1-row band (fast due to O(1) fast-forward).
+	worker.resetCells()
+	if err := decomposeOutline(&worker, outline); err != nil {
+		t.Fatalf("400-ribbon 1-row band decomposeOutline failed: %v", err)
+	}
+	if worker.NumCells == 0 {
+		t.Fatal("expected non-zero cells in target row")
+	}
+
+	// 2. H-6a: Cumulative band-evaluation cap returns ErrCellOverflow cleanly when
+	// repeated band splits would exceed maxBandIterations (4096).
+	const capRows = 8192
+	capOutline := &mockOutline{
+		points: []api.Vector{
+			{X: 0, Y: 0},
+			{X: 32 << 6, Y: capRows << 6},
+			{X: 33 << 6, Y: capRows << 6},
+			{X: 1 << 6, Y: 0},
+		},
+		tags:     []byte{1, 1, 1, 1},
+		contours: []int{3},
+	}
+	capBuf := acquireWorkerBuffers(capRows)
+	defer releaseWorkerBuffers(capBuf, 0, capRows-1)
+	capWorker := TWorker{
+		cellNodes:   capBuf.cells,
+		ycells:      capBuf.ycells,
+		touchedMinY: capRows,
+		touchedMaxY: -1,
+		PixelMode:   api.MODE_GRAY,
+		XScale:      1,
+		YScale:      1,
+		MinEx:       0,
+		MinEy:       0,
+		MaxEx:       64,
+		MaxEy:       capRows,
+		totalRows:   capRows,
+		maxCells:    6, // 2-row band fits (<=6 cells), 4-row band overflows -> forces > 4096 splits
+	}
+	if err := capWorker.renderBands(capOutline, func(tw *TWorker) {}); !errors.Is(err, ErrCellOverflow) {
+		t.Fatalf("expected ErrCellOverflow from maxBandIterations cap, got %v", err)
+	}
+}
+
+func TestSkiaAAA_WorkOpsSpanBudgetScratchReuseAndNilReceiver(t *testing.T) {
+	// 1. L-1: Nil *SkiaSuperScanRasterizer must not panic in Render (mono or gray).
+	var nilSk *SkiaSuperScanRasterizer
+	rectOutline := &core.Outline{
+		Points:   []api.Vector{{X: 0, Y: 0}, {X: 8 << 6, Y: 0}, {X: 8 << 6, Y: 8 << 6}, {X: 0, Y: 8 << 6}},
+		Tags:     []byte{1, 1, 1, 1},
+		Contours: []int{3},
+	}
+	monoBmp := core.NewBitmapWithPixelMode(16, 16, api.MODE_MONO)
+	if err := nilSk.Render(rectOutline, monoBmp); err != nil {
+		t.Fatalf("nil SkiaSuperScanRasterizer.Render(mono) failed: %v", err)
+	}
+	grayBmp := core.NewBitmap(16, 16)
+	if err := nilSk.Render(rectOutline, grayBmp); err != nil {
+		t.Fatalf("nil SkiaSuperScanRasterizer.Render(gray) failed: %v", err)
+	}
+
+	// 2. H-6b: Scratch slices on skAAABlitter are reused without per-call heap allocations.
+	rowBuf := make([]byte, 512)
+	blitter := skAAABlitter{
+		buf:         rowBuf,
+		w:           512,
+		h:           1,
+		pitch:       512,
+		isUsingMask: false,
+		rleLeft:     0,
+		rleWidth:    512,
+		rleTop:      0,
+		rleCurrY:    -1,
+		rleAlpha:    make([]uint8, 512),
+	}
+	// Warm up scratch buffers once for length > 32.
+	if !skBlitAAATrapezoidRow(&blitter, 0, skIntToFixed(10), skIntToFixed(400), skIntToFixed(12), skIntToFixed(402), skFixed1/2, skFixed1/2, 0x80, nil, true, nil) {
+		t.Fatal("warmup skBlitAAATrapezoidRow failed")
+	}
+	allocs := testing.AllocsPerRun(20, func() {
+		skBlitAAATrapezoidRow(&blitter, 0, skIntToFixed(10), skIntToFixed(400), skIntToFixed(12), skIntToFixed(402), skFixed1/2, skFixed1/2, 0x80, nil, true, nil)
+	})
+	if allocs != 0 {
+		t.Fatalf("skBlitAAATrapezoidRow allocated %.1f times per call after warmup, want 0", allocs)
+	}
+
+	// 3. H-6b: Thousands of wide quarter-pixel shallow diagonal triangles (low edge count
+	// and low edge-walk ops, but huge horizontal blit span work) must hit ErrSkiaWorkLimit
+	// cleanly via horizontal span work charging instead of bypassing maxSkiaWalkOps.
+	const wideW, wideH = 8192, 2200
+	const strips = wideH * 4 // 8800 quarter-pixel strips; 8800 * (8192/8) = 9,011,200 > maxSkiaWalkOps
+	wPts := make([][2]float32, 0, strips*3)
+	wTags := make([]byte, 0, strips*3)
+	wContours := make([]int, 0, strips)
+	for i := 0; i < strips; i++ {
+		y0 := float32(i) * 0.25
+		y1 := y0 + 0.25
+		base := len(wPts)
+		wPts = append(wPts,
+			[2]float32{0.25, y0},
+			[2]float32{float32(wideW) - 0.25, y1},
+			[2]float32{0.25, y1},
+		)
+		wTags = append(wTags, 1, 1, 1)
+		wContours = append(wContours, base+2)
+	}
+	wideBmp := core.NewBitmap(wideW, wideH)
+	sk := NewSkiaSuperScanRasterizer()
+	if err := sk.RenderFloat(wPts, wTags, wContours, wideBmp); !errors.Is(err, ErrSkiaWorkLimit) {
+		t.Fatalf("wide sub-scanline Skia AAA bomb err = %v, want ErrSkiaWorkLimit", err)
+	}
+
+	// 4. L-2: skFixedCeilToInt at skMaxS32 must not wrap negative.
+	if got := skFixedCeilToInt(skMaxS32); got != 32768 {
+		t.Fatalf("skFixedCeilToInt(skMaxS32) = %d, want 32768", got)
+	}
+	if got := skFixedRoundToInt(skMaxS32); got != 32768 {
+		t.Fatalf("skFixedRoundToInt(skMaxS32) = %d, want 32768", got)
+	}
+}
+
+func TestMonoRasterizer_ProfileOverheadSweepLineCoalescingAndMerge(t *testing.T) {
+	// 1. H-6c: Fixed per-profile overhead blocks 1-sample profile budget bypass.
+	const numZigZags = 200
+	zigPts := make([]api.Vector, 0, numZigZags*2+2)
+	zigTags := make([]byte, 0, numZigZags*2+2)
+	for i := 0; i < numZigZags; i++ {
+		x := int32((i%16 + 1) << 6)
+		zigPts = append(zigPts,
+			api.Vector{X: x, Y: 0},
+			api.Vector{X: x + 32, Y: 64},
+		)
+		zigTags = append(zigTags, 1, 1)
+	}
+	zigOutline := &mockOutline{points: zigPts, tags: zigTags, contours: []int{len(zigPts) - 1}}
+	wOverhead := monoWorker{
+		width:      32,
+		rows:       4,
+		pitch:      4,
+		buffer:     make([]byte, 4*4),
+		packedMono: true,
+		maxSamples: 1000, // 400 1-sample profiles would fit raw sample count (400 < 1000) but exceed overhead budget
+	}
+	wOverhead.setHighPrecision(false)
+	if err := wOverhead.renderPass(zigOutline, false); !errors.Is(err, ErrMonoProfileOverflow) {
+		t.Fatalf("1-sample profile bomb err = %v, want ErrMonoProfileOverflow", err)
+	}
+
+	// 2. H-6c: Sweep-line active list handles tall bitmap with thousands of 1-row profiles quickly & accurately.
+	const tallH = 4096
+	const numBoxes = 2000
+	tallPts := make([]api.Vector, 0, numBoxes*4)
+	tallTags := make([]byte, 0, numBoxes*4)
+	tallContours := make([]int, 0, numBoxes)
+	for i := 0; i < numBoxes; i++ {
+		y := int32((i * 2) << 6)
+		base := len(tallPts)
+		tallPts = append(tallPts,
+			api.Vector{X: 4 << 6, Y: y},
+			api.Vector{X: 4 << 6, Y: y + 64},
+			api.Vector{X: 20 << 6, Y: y + 64},
+			api.Vector{X: 20 << 6, Y: y},
+		)
+		tallTags = append(tallTags, 1, 1, 1, 1)
+		tallContours = append(tallContours, base+3)
+	}
+	sr := NewSmoothRasterizer()
+	tallBmp := core.NewBitmapWithPixelMode(32, tallH, api.MODE_MONO)
+	if err := sr.Render(&core.Outline{Points: tallPts, Tags: tallTags, Contours: tallContours}, tallBmp); err != nil {
+		t.Fatalf("tall mono sweep-line Render failed: %v", err)
+	}
+	if !core.MonoPixel(tallBmp.Buffer, tallBmp.Pitch, 10, 0) || !core.MonoPixel(tallBmp.Buffer, tallBmp.Pitch, 10, (numBoxes-1)*2) {
+		t.Fatal("expected pixels lit on first and last box scanlines")
+	}
+	if core.MonoPixel(tallBmp.Buffer, tallBmp.Pitch, 10, 1) {
+		t.Fatal("expected gap scanline 1 to remain unlit")
+	}
+
+	// 3. H-6c: Overlapping wide spans coalesce cleanly while preserving sub-pixel dropouts.
+	const wideW, wideH = 2048, 32
+	const layers = 200
+	ovPts := make([]api.Vector, 0, layers*4+4)
+	ovTags := make([]byte, 0, layers*4+4)
+	ovContours := make([]int, 0, layers+1)
+	for i := 0; i < layers; i++ {
+		base := len(ovPts)
+		ovPts = append(ovPts,
+			api.Vector{X: 0, Y: 0},
+			api.Vector{X: 0, Y: wideH << 6},
+			api.Vector{X: (wideW - 8) << 6, Y: wideH << 6},
+			api.Vector{X: (wideW - 8) << 6, Y: 0},
+		)
+		ovTags = append(ovTags, 1, 1, 1, 1)
+		ovContours = append(ovContours, base+3)
+	}
+	// Add a separate sub-pixel vertical dropout stem strictly between pixel centers
+	// (wideW-5 + 0.5) and (wideW-4 + 0.5), i.e., x in [wideW-5 + 48/64, wideW-5 + 64/64].
+	base := len(ovPts)
+	stemX := int32((wideW-5)<<6) + 48
+	ovPts = append(ovPts,
+		api.Vector{X: stemX, Y: 0},
+		api.Vector{X: stemX, Y: wideH << 6},
+		api.Vector{X: stemX + 16, Y: wideH << 6},
+		api.Vector{X: stemX + 16, Y: 0},
+	)
+	ovTags = append(ovTags, 1, 1, 1, 1)
+	ovContours = append(ovContours, base+3)
+
+	ovBmp := core.NewBitmapWithPixelMode(wideW, wideH, api.MODE_MONO)
+	if err := sr.Render(&core.Outline{Points: ovPts, Tags: ovTags, Contours: ovContours}, ovBmp); err != nil {
+		t.Fatalf("overlapping wide mono Render failed: %v", err)
+	}
+	if !core.MonoPixel(ovBmp.Buffer, ovBmp.Pitch, wideW-9, 10) {
+		t.Fatal("expected wide coalesced span pixel lit")
+	}
+	if core.MonoPixel(ovBmp.Buffer, ovBmp.Pitch, wideW-6, 10) {
+		t.Fatal("expected gap pixel unlit")
+	}
+	if !core.MonoPixel(ovBmp.Buffer, ovBmp.Pitch, wideW-5, 10) {
+		t.Fatal("expected interior horizontal dropout on sub-pixel stem to be preserved")
+	}
+
+	// 4. H-6c: Contour starting mid-way through a monotonic run merges cleanly with sampleSlab.
+	midStart := &core.Outline{
+		Points: []api.Vector{
+			{X: 64, Y: 128}, // starts mid-way up left edge
+			{X: 64, Y: 256},
+			{X: 192, Y: 256},
+			{X: 192, Y: 0},
+			{X: 64, Y: 0},
+		},
+		Tags:     []byte{1, 1, 1, 1, 1},
+		Contours: []int{4},
+	}
+	midBmp := core.NewBitmapWithPixelMode(4, 4, api.MODE_MONO)
+	if err := sr.Render(midStart, midBmp); err != nil {
+		t.Fatalf("mid-run merge mono Render failed: %v", err)
+	}
+	for y := 0; y < 4; y++ {
+		for x := 1; x <= 2; x++ {
+			if !core.MonoPixel(midBmp.Buffer, midBmp.Pitch, x, y) {
+				t.Fatalf("mid-run merged contour missing pixel (%d,%d)", x, y)
+			}
+		}
+	}
+}
+
+func TestSmoothRasterizer_OverlapPrecheckFallsBackAbove4MPixels(t *testing.T) {
+	// M-6: An OutlineOverlap bitmap exceeding maxRasterBitmapPixels/(overlapScale*overlapScale)
+	// (4,194,304 pixels) must cleanly fall back to 1x smooth rasterization rather than
+	// silently producing an all-zero bitmap.
+	const w, h = 2050, 2050 // 4,202,500 > 4,194,304
+	bmp := core.NewBitmap(w, h)
+	outline := &core.Outline{
+		Points: []api.Vector{
+			{X: 10 << 6, Y: 10 << 6},
+			{X: 30 << 6, Y: 10 << 6},
+			{X: 30 << 6, Y: 30 << 6},
+			{X: 10 << 6, Y: 30 << 6},
+		},
+		Tags:     []byte{1, 1, 1, 1},
+		Contours: []int{3},
+		Flags:    core.OutlineOverlap,
+	}
+	sr := NewSmoothRasterizer()
+	if err := sr.Render(outline, bmp); err != nil {
+		t.Fatalf("Render large OutlineOverlap failed: %v", err)
+	}
+	if got := bmp.GetBuffer()[20*w+20]; got != 255 {
+		t.Fatalf("pixel (20,20) = %d, want 255 (fallback to 1x smooth rasterizer)", got)
+	}
+}
+
+func TestRenderer_CloneOutlineShiftSaturatesInt32(t *testing.T) {
+	// L-2: cloneOutlineWithShift and cloneOutlineWithF26Dot6MidpointsAndShift saturate
+	// cleanly at [math.MinInt32, math.MaxInt32] instead of wrapping.
+	outline := &core.Outline{
+		Points: []api.Vector{
+			{X: math.MaxInt32 - 5, Y: math.MinInt32 + 5},
+			{X: math.MaxInt32 - 3, Y: math.MinInt32 + 3},
+			{X: 0, Y: 0},
+		},
+		Tags:     []byte{0, 0, 1}, // consecutive off-curve exercises midpoint expansion path
+		Contours: []int{2},
+	}
+	shifted := cloneOutlineWithShift(outline, 100, -100)
+	if shifted.Points[0].X != math.MaxInt32 || shifted.Points[0].Y != math.MinInt32 {
+		t.Fatalf("cloneOutlineWithShift wrapped: got %+v", shifted.Points[0])
+	}
+
+	expanded := cloneOutlineWithF26Dot6MidpointsAndShift(outline, 3, 100, -100)
+	if expanded == nil || len(expanded.Points) == 0 {
+		t.Fatal("expected non-empty expanded outline")
+	}
+	for i, p := range expanded.Points {
+		if i < 3 && (p.X < 0 || p.Y > 0) {
+			t.Fatalf("cloneOutlineWithF26Dot6MidpointsAndShift wrapped at point %d: %+v", i, p)
+		}
+	}
+}
+
+func TestSmoothRasterizer_CumulativeCellBudgetAcrossBandSplits(t *testing.T) {
+	// 2C-1: Default cumulative cell budget is maxCumulativeSmoothCells (16M).
+	var defaultWorker TWorker
+	if got := defaultWorker.cumulativeCellLimit(); got != maxCumulativeSmoothCells {
+		t.Fatalf("default cumulativeCellLimit() = %d, want %d", got, maxCumulativeSmoothCells)
+	}
+
+	// Build a multi-ribbon outline over 64 rows where full-height decomposition
+	// exceeds maxCells=64 and forces band splits, while smaller sub-bands fit.
+	const w, h = 64, 64
+	const ribbons = 12
+	pts := make([]api.Vector, 0, ribbons*4)
+	tags := make([]byte, 0, ribbons*4)
+	contours := make([]int, 0, ribbons)
+	for i := 0; i < ribbons; i++ {
+		x0 := int32((i*4 + 2) << 6)
+		x1 := int32((w - 4 - i*4) << 6)
+		base := len(pts)
+		pts = append(pts,
+			api.Vector{X: x0, Y: 0},
+			api.Vector{X: x1, Y: h << 6},
+			api.Vector{X: x1 + 64, Y: h << 6},
+			api.Vector{X: x0 + 64, Y: 0},
+		)
+		tags = append(tags, 1, 1, 1, 1)
+		contours = append(contours, base+3)
+	}
+	outline := &mockOutline{points: pts, tags: tags, contours: contours}
+
+	// Tight cumulative budget triggers ErrCellOverflow well before maxBandIterations.
+	buf1 := acquireWorkerBuffers(h)
+	defer releaseWorkerBuffers(buf1, 0, h-1)
+	sweeps := 0
+	cappedWorker := TWorker{
+		cellNodes:          buf1.cells,
+		ycells:             buf1.ycells,
+		rowCover:           buf1.rowCover,
+		rowArea:            buf1.rowArea,
+		touchedMinY:        h,
+		touchedMaxY:        -1,
+		PixelMode:          api.MODE_GRAY,
+		XScale:             1,
+		YScale:             1,
+		MinEx:              0,
+		MinEy:              0,
+		MaxEx:              w,
+		MaxEy:              h,
+		totalRows:          h,
+		maxCells:           64,
+		maxCumulativeCells: 200,
+	}
+	err := cappedWorker.renderBands(outline, func(tw *TWorker) {
+		sweeps++
+	})
+	if !errors.Is(err, ErrCellOverflow) {
+		t.Fatalf("renderBands with cumulative cap 200 err = %v, want ErrCellOverflow", err)
+	}
+	if sweeps > 4 {
+		t.Fatalf("expected early abort on cumulative cell cap, got %d sweeps", sweeps)
+	}
+
+	// Sufficient cumulative budget completes identically to unsplit rendering.
+	refBmp := core.NewBitmap(w, h)
+	sr := NewSmoothRasterizer()
+	sr.SetFreeTypeFillRule(true)
+	if err := sr.Render(outline, refBmp); err != nil {
+		t.Fatalf("reference Render failed: %v", err)
+	}
+
+	splitBmp := core.NewBitmap(w, h)
+	buf2 := acquireWorkerBuffers(h)
+	defer releaseWorkerBuffers(buf2, 0, h-1)
+	okWorker := TWorker{
+		cellNodes:          buf2.cells,
+		ycells:             buf2.ycells,
+		rowCover:           buf2.rowCover,
+		rowArea:            buf2.rowArea,
+		touchedMinY:        h,
+		touchedMaxY:        -1,
+		PixelMode:          api.MODE_GRAY,
+		XScale:             1,
+		YScale:             1,
+		FreeTypeFillRule:   true,
+		MinEx:              0,
+		MinEy:              0,
+		MaxEx:              w,
+		MaxEy:              h,
+		totalRows:          h,
+		maxCells:           64,
+		maxCumulativeCells: 100000,
+	}
+	if err := okWorker.renderBands(outline, func(tw *TWorker) {
+		tw.sweep(splitBmp)
+	}); err != nil {
+		t.Fatalf("renderBands with sufficient cumulative cap failed: %v", err)
+	}
+	if !bytes.Equal(refBmp.GetBuffer(), splitBmp.GetBuffer()) {
+		t.Fatal("band-split output with cumulative cap diverged from unsplit output")
+	}
+}
+
+func TestMulDivFloorInt64_NegativeOverflowSaturation(t *testing.T) {
+	// 2C-2: q == math.MaxUint64 with r != 0 must saturate to math.MinInt64
+	// instead of wrapping uint64 q++ to 0.
+	cases := []struct {
+		a, b, c int64
+		want    int64
+	}{
+		{-17179869183, 17179869185, 16, math.MinInt64},
+		{17179869183, -17179869185, 16, math.MinInt64},
+		{17179869183, 17179869185, -16, math.MinInt64},
+		{17179869183, 17179869185, 16, math.MaxInt64},
+		// q == (1<<63)-1 with r == 1 (-(2^64-1)/2 -> floor = -2^63 == math.MinInt64)
+		{-4294967295, 4294967297, 2, math.MinInt64},
+		// Exact -math.MaxInt64 (q == (1<<63)-1, r == 0)
+		{-math.MaxInt64, 1, 1, -math.MaxInt64},
+		// Exact math.MinInt64 (q == 1<<63, r == 0)
+		{-(1 << 62), 2, 1, math.MinInt64},
+		// Small negative floor checks
+		{-7, 1, 2, -4},
+		{-6, 1, 2, -3},
+	}
+	for _, tc := range cases {
+		if got := mulDivFloorInt64(tc.a, tc.b, tc.c); got != tc.want {
+			t.Fatalf("mulDivFloorInt64(%d, %d, %d) = %d, want %d", tc.a, tc.b, tc.c, got, tc.want)
+		}
 	}
 }

@@ -709,3 +709,522 @@ func TestCFF_OffsetOverflowAndIndexPrematureAllocationPrevented(t *testing.T) {
 		}
 	})
 }
+
+func TestVariationStore_AxisAndRegionIndexCaps(t *testing.T) {
+	buildStore := func(axisCount, regionCount, regionIndexCount int) []byte {
+		const regionOff = 12
+		regionBytes := axisCount * regionCount * 6
+		itemOff := regionOff + 4 + regionBytes
+		itemBytes := 6 + regionIndexCount*2
+		buf := make([]byte, itemOff+itemBytes)
+		binary.BigEndian.PutUint16(buf[0:2], 1)
+		binary.BigEndian.PutUint32(buf[2:6], regionOff)
+		binary.BigEndian.PutUint16(buf[6:8], 1)
+		binary.BigEndian.PutUint32(buf[8:12], uint32(itemOff))
+		binary.BigEndian.PutUint16(buf[regionOff:regionOff+2], uint16(axisCount))
+		binary.BigEndian.PutUint16(buf[regionOff+2:regionOff+4], uint16(regionCount))
+		binary.BigEndian.PutUint16(buf[itemOff:itemOff+2], 0) // itemCount
+		binary.BigEndian.PutUint16(buf[itemOff+2:itemOff+4], 0)
+		binary.BigEndian.PutUint16(buf[itemOff+4:itemOff+6], uint16(regionIndexCount))
+		return buf
+	}
+
+	t.Run("axis_count_over_cap_rejected", func(t *testing.T) {
+		vs := &VariationStore{Data: buildStore(int(maxCFFVariationAxes)+1, 1, 1)}
+		err := parseItemVariationStore(vs)
+		if err == nil || !strings.Contains(err.Error(), "axis count") {
+			t.Fatalf("expected axis count cap error, got %v", err)
+		}
+	})
+
+	t.Run("axis_count_at_cap_accepted", func(t *testing.T) {
+		vs := &VariationStore{Data: buildStore(int(maxCFFVariationAxes), 1, 1)}
+		if err := parseItemVariationStore(vs); err != nil {
+			t.Fatalf("expected axisCount=%d to succeed, got %v", maxCFFVariationAxes, err)
+		}
+	})
+
+	t.Run("region_index_count_over_cap_rejected", func(t *testing.T) {
+		vs := &VariationStore{Data: buildStore(1, 1, int(maxCFFVariationRegionIndexes)+1)}
+		err := parseItemVariationStore(vs)
+		if err == nil || !strings.Contains(err.Error(), "region index count") {
+			t.Fatalf("expected region index count cap error, got %v", err)
+		}
+	})
+
+	t.Run("region_index_count_at_cap_accepted", func(t *testing.T) {
+		vs := &VariationStore{Data: buildStore(1, 1, int(maxCFFVariationRegionIndexes))}
+		if err := parseItemVariationStore(vs); err != nil {
+			t.Fatalf("expected regionIndexCount=%d to succeed, got %v", maxCFFVariationRegionIndexes, err)
+		}
+	})
+}
+
+func TestVariationStore_BlendVectorDedupCachingAndBudget(t *testing.T) {
+	makeRegion := func(axisCount int, peak float64) VariationRegion {
+		axes := make([]VariationRegionAxis, axisCount)
+		for i := range axes {
+			axes[i] = VariationRegionAxis{Start: 0, Peak: peak, End: 1}
+		}
+		return VariationRegion{Axes: axes}
+	}
+
+	t.Run("direct_blend_vector_deduplicates_duplicate_regions", func(t *testing.T) {
+		const dupRegions = 512
+		idxs := make([]uint16, dupRegions)
+		for i := range idxs {
+			idxs[i] = uint16(i % 2)
+		}
+		vs := &VariationStore{
+			AxisCount:   256,
+			RegionCount: 2,
+			Regions: []VariationRegion{
+				makeRegion(256, 1.0),
+				makeRegion(256, 0.5),
+			},
+			ItemVariationData:         []ItemVariationData{{RegionIndexes: idxs}},
+			ItemVariationRegionCounts: []uint16{dupRegions},
+		}
+		coords := make([]float64, 256)
+		for i := range coords {
+			coords[i] = 1.0
+		}
+		vec, ok := vs.BlendVector(0, coords)
+		if !ok || len(vec) != dupRegions {
+			t.Fatalf("BlendVector = (len=%d, ok=%v), want (%d, true)", len(vec), ok, dupRegions)
+		}
+		for i, v := range vec {
+			want := 1.0
+			if i%2 == 1 {
+				want = 0.0
+			}
+			if v != want {
+				t.Fatalf("vec[%d] = %v, want %v", i, v, want)
+			}
+		}
+	})
+
+	t.Run("blend_vector_cache_dedups_regions_and_aliased_slices", func(t *testing.T) {
+		sharedIdxs := []uint16{0, 0, 1, 1}
+		distinctIdxs := []uint16{1, 0, 1, 0}
+		vs := &VariationStore{
+			AxisCount:   100,
+			RegionCount: 2,
+			Regions: []VariationRegion{
+				makeRegion(100, 1.0),
+				makeRegion(100, 0.5),
+			},
+			ItemVariationData: []ItemVariationData{
+				{RegionIndexes: sharedIdxs},
+				{RegionIndexes: sharedIdxs}, // aliased backing slice (as from parsedCache)
+				{RegionIndexes: distinctIdxs},
+			},
+			ItemVariationRegionCounts: []uint16{4, 4, 4},
+		}
+		coords := make([]float64, 100)
+		for i := range coords {
+			coords[i] = 1.0
+		}
+		bc := newBlendVectorCache(vs, coords)
+		charged := 0
+		charge := func(n int) error {
+			charged += n
+			return nil
+		}
+
+		v0, err := bc.blendVector(0, charge)
+		if err != nil {
+			t.Fatalf("blendVector(0) failed: %v", err)
+		}
+		// 4 (vector assembly) + 100 (region 0) + 100 (region 1) = 204 (duplicates skipped).
+		if charged != 204 {
+			t.Fatalf("first charge = %d, want 204", charged)
+		}
+		if len(v0) != 4 || v0[0] != 1 || v0[1] != 1 || v0[2] != 0 || v0[3] != 0 {
+			t.Fatalf("v0 = %v, want [1 1 0 0]", v0)
+		}
+
+		// Repeat vsIndex 0 -> cached vector hit, 0 cost.
+		charged = 0
+		if _, err := bc.blendVector(0, charge); err != nil {
+			t.Fatalf("repeat blendVector(0) failed: %v", err)
+		}
+		if charged != 0 {
+			t.Fatalf("repeat charge = %d, want 0", charged)
+		}
+
+		// Aliased vsIndex 1 -> backing-slice hit, 0 cost and shared vector.
+		charged = 0
+		v1, err := bc.blendVector(1, charge)
+		if err != nil {
+			t.Fatalf("aliased blendVector(1) failed: %v", err)
+		}
+		if charged != 0 || &v1[0] != &v0[0] {
+			t.Fatalf("expected aliased slice cache hit with 0 cost, got charged=%d", charged)
+		}
+
+		// Distinct vsIndex 2 referencing already-evaluated regions 0 & 1 -> only vector assembly cost (4), 0 axis evaluations.
+		charged = 0
+		v2, err := bc.blendVector(2, charge)
+		if err != nil {
+			t.Fatalf("distinct blendVector(2) failed: %v", err)
+		}
+		if charged != 4 {
+			t.Fatalf("distinct slice cached-region charge = %d, want 4", charged)
+		}
+		if len(v2) != 4 || v2[0] != 0 || v2[1] != 1 || v2[2] != 0 || v2[3] != 1 {
+			t.Fatalf("v2 = %v, want [0 1 0 1]", v2)
+		}
+	})
+
+	t.Run("dict_blend_prevalidates_before_vector_and_budgets_region_work", func(t *testing.T) {
+		const numRegions = 500
+		const numAxes = 256
+		regions := make([]VariationRegion, numRegions)
+		idxs := make([]uint16, numRegions)
+		for i := 0; i < numRegions; i++ {
+			regions[i] = makeRegion(numAxes, 1.0)
+			idxs[i] = uint16(i)
+		}
+		vs := &VariationStore{
+			AxisCount:                 numAxes,
+			RegionCount:               numRegions,
+			Regions:                   regions,
+			ItemVariationData:         []ItemVariationData{{RegionIndexes: idxs}},
+			ItemVariationRegionCounts: []uint16{numRegions},
+		}
+
+		// Failing DICT blend (stack underflow: only 1 base value, missing 500 deltas) must NOT evaluate BlendVector.
+		budget := 1000
+		_, err := parseDictWithBudget([]byte{csNumber(10), csNumber(1), 23, 10}, vs, nil, &budget)
+		if err == nil || !strings.Contains(err.Error(), "underflow") {
+			t.Fatalf("expected DICT blend stack underflow, got %v", err)
+		}
+		if budget < 990 {
+			t.Fatalf("failing DICT blend drained opsBudget to %d; expected pre-validation before BlendVector", budget)
+		}
+
+		// Valid DICT blend with 500 unique regions x 256 axes = 128,500 ops must fail tight opsBudget.
+		validBlend := make([]byte, 0, numRegions+4)
+		validBlend = append(validBlend, csNumber(10)) // base
+		for i := 0; i < numRegions; i++ {
+			validBlend = append(validBlend, csNumber(1)) // delta
+		}
+		validBlend = append(validBlend, csNumber(1), 23, 10) // n=1 blend StdHW
+		tightBudget := 5000
+		_, err = parseDictWithBudget(validBlend, vs, nil, &tightBudget)
+		if err == nil || !strings.Contains(err.Error(), "budget") {
+			t.Fatalf("expected DICT blend region work to fail tight budget, got %v", err)
+		}
+
+		// Repeated blends in one DICT pay region evaluation cost only once.
+		smallVS := &VariationStore{
+			AxisCount:   200,
+			RegionCount: 2,
+			Regions:     []VariationRegion{makeRegion(200, 1.0), makeRegion(200, 0.5)},
+			ItemVariationData: []ItemVariationData{
+				{RegionIndexes: []uint16{0, 1}},
+			},
+			ItemVariationRegionCounts: []uint16{2},
+		}
+		// 5 consecutive valid blends (each 1 base + 2 deltas + n=1 + blend + StdHW)
+		var repeated []byte
+		for i := 0; i < 5; i++ {
+			repeated = append(repeated, csNumber(10), csNumber(1), csNumber(2), csNumber(1), 23, 10)
+		}
+		// Region cost = 2 + 200 + 200 = 402 once; 5 blends opcode+loop cost = 5*(6 + 3) = 45 -> total 447 << 1000.
+		// Without caching, 5 * 402 = 2010 > 1000!
+		repBudget := 1000
+		if _, err := parseDictWithBudget(repeated, smallVS, nil, &repBudget); err != nil {
+			t.Fatalf("expected cached repeated DICT blends to fit budget 1000, got %v", err)
+		}
+		if repBudget < 500 {
+			t.Fatalf("expected cached repeated DICT blends to leave >500 budget, left %d", repBudget)
+		}
+	})
+
+	t.Run("charstring_blend_prevalidates_and_budgets_region_work", func(t *testing.T) {
+		const numRegions = 500
+		const numAxes = 256
+		regions := make([]VariationRegion, numRegions)
+		idxs := make([]uint16, numRegions)
+		for i := 0; i < numRegions; i++ {
+			regions[i] = makeRegion(numAxes, 1.0)
+			idxs[i] = uint16(i)
+		}
+		vs := &VariationStore{
+			AxisCount:                 numAxes,
+			RegionCount:               numRegions,
+			Regions:                   regions,
+			ItemVariationData:         []ItemVariationData{{RegionIndexes: idxs}},
+			ItemVariationRegionCounts: []uint16{numRegions},
+		}
+
+		// Failing blend (stack underflow) must fail with underflow, NOT budget, proving pre-validation runs first.
+		_, err := decodeCharString([]byte{csNumber(10), csNumber(1), 16}, charStringDecodeOptions{
+			variationStore: vs,
+			maxStack:       maxCFF2ArgumentStack,
+		})
+		if err == nil || !strings.Contains(err.Error(), "underflow") {
+			t.Fatalf("expected charstring blend stack underflow before BlendVector, got %v", err)
+		}
+
+		// Valid blend with 500 unique regions x 256 axes (> maxCharStringSteps=100,000) hits budget.
+		cs := make([]byte, 0, numRegions+4)
+		cs = append(cs, csNumber(10))
+		for i := 0; i < numRegions; i++ {
+			cs = append(cs, csNumber(1))
+		}
+		cs = append(cs, csNumber(1), 16, 22) // 1 blend hmoveto
+		_, err = decodeCharString(cs, charStringDecodeOptions{
+			variationStore: vs,
+			maxStack:       maxCFF2ArgumentStack,
+		})
+		if err == nil || !strings.Contains(err.Error(), "budget") {
+			t.Fatalf("expected charstring blend region evaluation to exceed budget, got %v", err)
+		}
+
+		// Switching across 100 aliased vsIndex entries (shared RegionIndexes slice) succeeds cheaply without recomputing axes.
+		shared := []uint16{0}
+		aliasedData := make([]ItemVariationData, 100)
+		aliasedCounts := make([]uint16, 100)
+		for i := range aliasedData {
+			aliasedData[i] = ItemVariationData{RegionIndexes: shared}
+			aliasedCounts[i] = 1
+		}
+		aliasedVS := &VariationStore{
+			AxisCount:                 256,
+			RegionCount:               1,
+			Regions:                   []VariationRegion{makeRegion(256, 1.0)},
+			ItemVariationData:         aliasedData,
+			ItemVariationRegionCounts: aliasedCounts,
+		}
+		var aliasedCS []byte
+		for i := 0; i < 100; i++ {
+			aliasedCS = append(aliasedCS, csNumber(i), 15, csNumber(10), csNumber(5), csNumber(1), 16, 22) // vsindex, 10 5 1 blend, hmoveto
+		}
+		if _, err := decodeCharString(aliasedCS, charStringDecodeOptions{
+			variationStore:  aliasedVS,
+			variationCoords: make([]float64, 256),
+			maxStack:        maxCFF2ArgumentStack,
+		}); err != nil {
+			t.Fatalf("expected aliased vsIndex charstring to succeed via cache, got %v", err)
+		}
+	})
+}
+
+func TestCFF_SetVariationCoordinatesShortCircuit(t *testing.T) {
+	t.Run("parsed_cff2_short_circuits_unchanged_and_default_coords", func(t *testing.T) {
+		blob, _ := testCFF2Fixture()
+		face, err := ParseCFF(core.NewMemoryStream(blob), 0)
+		if err != nil {
+			t.Fatalf("ParseCFF failed: %v", err)
+		}
+		initialPtr := &face.FontDicts[1].PrivateDict.Dict[opPrivateVSIndex][0]
+
+		// ParseCFF already parsed PrivateDicts at default (nil) coords.
+		face.SetVariationCoordinates(nil)
+		if &face.FontDicts[1].PrivateDict.Dict[opPrivateVSIndex][0] != initialPtr {
+			t.Fatal("SetVariationCoordinates(nil) unexpectedly reparsed Private DICT after ParseCFF")
+		}
+		if got := face.VariationCoordinates(); got != nil {
+			t.Fatalf("VariationCoordinates() = %v, want nil", got)
+		}
+
+		// Equivalent all-zero coords update stored slice without reparsing Private DICT.
+		face.SetVariationCoordinates([]float64{0})
+		if &face.FontDicts[1].PrivateDict.Dict[opPrivateVSIndex][0] != initialPtr {
+			t.Fatal("SetVariationCoordinates([0]) unexpectedly reparsed Private DICT")
+		}
+		if got := face.VariationCoordinates(); len(got) != 1 || got[0] != 0 {
+			t.Fatalf("VariationCoordinates() = %v, want [0]", got)
+		}
+
+		// Repeated identical coordinates short-circuit with zero allocations.
+		coords := []float64{0}
+		allocs := testing.AllocsPerRun(50, func() {
+			face.SetVariationCoordinates(coords)
+		})
+		if allocs != 0 {
+			t.Fatalf("repeated SetVariationCoordinates allocated %v times, want 0", allocs)
+		}
+
+		// Non-zero coordinates MUST reparse Private DICT.
+		face.SetVariationCoordinates([]float64{1})
+		updatedPtr := &face.FontDicts[1].PrivateDict.Dict[opPrivateVSIndex][0]
+		if updatedPtr == initialPtr {
+			t.Fatal("expected SetVariationCoordinates([1]) to reparse Private DICT")
+		}
+		// Repeated [1] short-circuits without reparsing.
+		face.SetVariationCoordinates([]float64{1})
+		if &face.FontDicts[1].PrivateDict.Dict[opPrivateVSIndex][0] != updatedPtr {
+			t.Fatal("repeated SetVariationCoordinates([1]) unexpectedly reparsed Private DICT")
+		}
+	})
+
+	t.Run("manual_cff_parses_first_call_then_short_circuits", func(t *testing.T) {
+		vs := &VariationStore{
+			AxisCount:                 1,
+			RegionCount:               1,
+			Regions:                   []VariationRegion{{Axes: []VariationRegionAxis{{Start: 0, Peak: 1, End: 1}}}},
+			ItemVariationData:         []ItemVariationData{{RegionIndexes: []uint16{0}}},
+			ItemVariationRegionCounts: []uint16{1},
+		}
+		// 50 10 1 blend StdHW(10)
+		rawPriv := []byte{csNumber(50), csNumber(10), csNumber(1), 23, 10}
+		face := &CFF{
+			Major:          2,
+			VariationStore: vs,
+			FontDicts: []FontDict{
+				{PrivateDict: PrivateDict{rawData: rawPriv}},
+			},
+		}
+
+		// First call with nil must still parse PrivateDict since variationCoordsSet is false.
+		face.SetVariationCoordinates(nil)
+		if got := face.FontDicts[0].PrivateDict.Dict[10]; len(got) != 1 || got[0] != 50 {
+			t.Fatalf("first SetVariationCoordinates(nil) StdHW = %v, want [50]", got)
+		}
+		ptr0 := &face.FontDicts[0].PrivateDict.Dict[10][0]
+
+		// Second call with nil short-circuits.
+		face.SetVariationCoordinates(nil)
+		if &face.FontDicts[0].PrivateDict.Dict[10][0] != ptr0 {
+			t.Fatal("second SetVariationCoordinates(nil) unexpectedly reparsed Private DICT")
+		}
+
+		// Changing to [1.0] updates StdHW to 60.
+		face.SetVariationCoordinates([]float64{1.0})
+		if got := face.FontDicts[0].PrivateDict.Dict[10]; len(got) != 1 || got[0] != 60 {
+			t.Fatalf("SetVariationCoordinates([1.0]) StdHW = %v, want [60]", got)
+		}
+		ptr1 := &face.FontDicts[0].PrivateDict.Dict[10][0]
+
+		// Repeat [1.0] short-circuits.
+		face.SetVariationCoordinates([]float64{1.0})
+		if &face.FontDicts[0].PrivateDict.Dict[10][0] != ptr1 {
+			t.Fatal("repeated SetVariationCoordinates([1.0]) unexpectedly reparsed Private DICT")
+		}
+
+		// Resetting to [0.0] reparses back to 50.
+		face.SetVariationCoordinates([]float64{0.0})
+		if got := face.FontDicts[0].PrivateDict.Dict[10]; len(got) != 1 || got[0] != 50 {
+			t.Fatalf("SetVariationCoordinates([0.0]) StdHW = %v, want [50]", got)
+		}
+	})
+}
+
+func TestCFF_2A4_NaNVariationAndCharStringPointClamping(t *testing.T) {
+	t.Run("variationRegionScalar_guards_NaN_Inf_and_zero_denominator", func(t *testing.T) {
+		regions := []VariationRegion{
+			{Axes: []VariationRegionAxis{{Start: 0, Peak: 1, End: 1}}},   // End == Peak
+			{Axes: []VariationRegionAxis{{Start: -1, Peak: -1, End: 0}}}, // Start == Peak
+			{Axes: []VariationRegionAxis{{Start: 0, Peak: 0.5, End: 1}}}, // standard triangle
+			{Axes: []VariationRegionAxis{{Start: -1, Peak: 0, End: 1}}},  // inactive Peak == 0
+			{Axes: []VariationRegionAxis{{Start: math.NaN(), Peak: 1, End: 1}}},
+		}
+		badCoords := [][]float64{
+			{math.NaN()},
+			{math.Inf(1)},
+			{math.Inf(-1)},
+		}
+		for rIdx, reg := range regions {
+			for _, coords := range badCoords {
+				s := variationRegionScalar(reg, coords)
+				if math.IsNaN(s) || math.IsInf(s, 0) {
+					t.Fatalf("variationRegionScalar(region=%d, coords=%v) = %v, want finite", rIdx, coords, s)
+				}
+				if rIdx < 3 && s != 0 {
+					t.Fatalf("variationRegionScalar(region=%d, coords=%v) = %v, want 0", rIdx, coords, s)
+				}
+			}
+		}
+	})
+
+	t.Run("SetVariationCoordinates_sanitizes_NaN_Inf_without_churn", func(t *testing.T) {
+		vs := &VariationStore{
+			AxisCount:                 1,
+			RegionCount:               1,
+			Regions:                   []VariationRegion{{Axes: []VariationRegionAxis{{Start: 0, Peak: 1, End: 1}}}},
+			ItemVariationData:         []ItemVariationData{{RegionIndexes: []uint16{0}}},
+			ItemVariationRegionCounts: []uint16{1},
+		}
+		rawPriv := []byte{csNumber(50), csNumber(10), csNumber(1), 23, 10}
+		// CFF2 charstring: rmoveto(10 + 20*scalar, 5), rlineto(10, 10)
+		cs := []byte{csNumber(10), csNumber(20), csNumber(1), 16, csNumber(5), 21, csNumber(10), csNumber(10), 5}
+		face := &CFF{
+			Major:            2,
+			CharStringsIndex: *testIndex(cs),
+			VariationStore:   vs,
+			FontDicts:        []FontDict{{PrivateDict: PrivateDict{rawData: rawPriv}}},
+		}
+
+		face.SetVariationCoordinates([]float64{math.NaN()})
+		gotCoords := face.VariationCoordinates()
+		if len(gotCoords) != 1 || gotCoords[0] != 0 || math.IsNaN(gotCoords[0]) {
+			t.Fatalf("sanitized VariationCoordinates = %v, want [0]", gotCoords)
+		}
+		if got := face.FontDicts[0].PrivateDict.Dict[10]; len(got) != 1 || got[0] != 50 {
+			t.Fatalf("StdHW after NaN coord = %v, want [50]", got)
+		}
+		ptr := &face.FontDicts[0].PrivateDict.Dict[10][0]
+
+		// Repeated NaN and Inf calls must not reparse Private DICT or allocate.
+		face.SetVariationCoordinates([]float64{math.NaN()})
+		if &face.FontDicts[0].PrivateDict.Dict[10][0] != ptr {
+			t.Fatal("repeated SetVariationCoordinates([NaN]) unexpectedly reparsed Private DICT")
+		}
+		face.SetVariationCoordinates([]float64{math.Inf(1)})
+		if &face.FontDicts[0].PrivateDict.Dict[10][0] != ptr {
+			t.Fatal("SetVariationCoordinates([+Inf]) unexpectedly reparsed Private DICT")
+		}
+		nanCoords := []float64{math.NaN()}
+		allocs := testing.AllocsPerRun(50, func() {
+			face.SetVariationCoordinates(nanCoords)
+		})
+		if allocs != 0 {
+			t.Fatalf("repeated SetVariationCoordinates([NaN]) allocated %v times, want 0", allocs)
+		}
+
+		// Direct LoadGlyphOutlineAt with NaN must match origin coordinates.
+		outOrigin, err := face.LoadGlyphOutlineAt(0, []float64{0})
+		if err != nil {
+			t.Fatalf("LoadGlyphOutlineAt(0) failed: %v", err)
+		}
+		outNaN, err := face.LoadGlyphOutlineAt(0, []float64{math.NaN()})
+		if err != nil {
+			t.Fatalf("LoadGlyphOutlineAt(NaN) failed: %v", err)
+		}
+		if len(outNaN.Points) != len(outOrigin.Points) {
+			t.Fatalf("point count mismatch: got %d want %d", len(outNaN.Points), len(outOrigin.Points))
+		}
+		for i := range outOrigin.Points {
+			if outNaN.Points[i] != outOrigin.Points[i] {
+				t.Fatalf("point[%d] = %+v, want %+v", i, outNaN.Points[i], outOrigin.Points[i])
+			}
+		}
+	})
+
+	t.Run("charStringPoint_guards_non_finite_and_clamps_int32", func(t *testing.T) {
+		p := charStringPoint(math.NaN(), math.Inf(1))
+		if p.X != 0 || p.Y != 0 {
+			t.Fatalf("charStringPoint(NaN, +Inf) = %+v, want {0, 0}", p)
+		}
+		p2 := charStringPoint(math.Inf(-1), math.NaN())
+		if p2.X != 0 || p2.Y != 0 {
+			t.Fatalf("charStringPoint(-Inf, NaN) = %+v, want {0, 0}", p2)
+		}
+		p3 := charStringPoint(1e20, -1e20)
+		if p3.X != math.MaxInt32 || p3.Y != math.MinInt32 {
+			t.Fatalf("charStringPoint(1e20, -1e20) = %+v, want {%d, %d}", p3, math.MaxInt32, math.MinInt32)
+		}
+		p4 := charStringPoint(1e308, -1e308)
+		if p4.X != math.MaxInt32 || p4.Y != math.MinInt32 {
+			t.Fatalf("charStringPoint(1e308, -1e308) = %+v, want {%d, %d}", p4, math.MaxInt32, math.MinInt32)
+		}
+		p5 := charStringPoint(10.5, -2.25)
+		if p5.X != 672 || p5.Y != -144 {
+			t.Fatalf("charStringPoint(10.5, -2.25) = %+v, want {672, -144}", p5)
+		}
+	})
+}

@@ -459,7 +459,7 @@ func loadType1Fallback(sys api.FreetypeSystem, fontPath string, faceIndex int, s
 }
 
 func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
+	f, err := openRegularFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -891,7 +891,7 @@ func ensureNotSymlinkTarget(outputPath string) error {
 }
 
 func openFileStream(path string) (*fileStream, func(), error) {
-	file, err := os.Open(path)
+	file, err := openRegularFile(path)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -912,7 +912,7 @@ func openFileStream(path string) (*fileStream, func(), error) {
 }
 
 func buildSourceInfo(path string) (SourceInfo, error) {
-	file, err := os.Open(path)
+	file, err := openRegularFile(path)
 	if err != nil {
 		return SourceInfo{}, err
 	}

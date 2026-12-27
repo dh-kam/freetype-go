@@ -13,6 +13,8 @@ import (
 	"github.com/dh-kam/freetype-go/core"
 	ftmath "github.com/dh-kam/freetype-go/math"
 	"github.com/dh-kam/freetype-go/raster"
+	"github.com/dh-kam/freetype-go/truetype"
+	"github.com/dh-kam/freetype-go/var"
 )
 
 type activeGlyphSet struct {
@@ -133,11 +135,18 @@ func (f *Face) readLocaRange(glyphIndex int) (absOffset int64, length int64, err
 	return glyfBase + int64(offset), int64(glyphLen), nil
 }
 
-func (f *Face) compositeMetricsGlyphIndex(glyphIndex int, active *activeGlyphSet, depth int) (int, bool) {
+func (f *Face) compositeMetricsGlyphIndex(glyphIndex int, active *activeGlyphSet, depth int, componentCount *int) (int, bool) {
 	if glyphIndex < 0 || glyphIndex >= f.GetNumGlyphs() {
 		return 0, false
 	}
 	if depth > maxCompositeGlyphDepth {
+		return 0, false
+	}
+	if componentCount == nil {
+		var local int
+		componentCount = &local
+	}
+	if *componentCount >= maxCompositeGlyphComponents {
 		return 0, false
 	}
 	if !active.enter(glyphIndex) {
@@ -170,10 +179,9 @@ func (f *Face) compositeMetricsGlyphIndex(glyphIndex int, active *activeGlyphSet
 
 	currOffset := int64(10)
 	selectedGlyph := -1
-	componentCount := 0
 	for {
-		componentCount++
-		if componentCount > maxCompositeGlyphComponents {
+		*componentCount++
+		if *componentCount > maxCompositeGlyphComponents {
 			return 0, false
 		}
 		if currOffset+4 > length {
@@ -221,7 +229,7 @@ func (f *Face) compositeMetricsGlyphIndex(glyphIndex int, active *activeGlyphSet
 	if selectedGlyph < 0 || selectedGlyph >= f.GetNumGlyphs() {
 		return 0, false
 	}
-	if nestedGlyph, ok := f.compositeMetricsGlyphIndex(selectedGlyph, active, depth+1); ok {
+	if nestedGlyph, ok := f.compositeMetricsGlyphIndex(selectedGlyph, active, depth+1, componentCount); ok {
 		return nestedGlyph, true
 	}
 	return selectedGlyph, true
@@ -256,11 +264,22 @@ const (
 )
 
 type glyphLoadContext struct {
-	active         activeGlyphSet
-	depth          int
-	componentCount int
-	readBytes      int64
-	compScratch    []byte
+	active              activeGlyphSet
+	depth               int
+	componentCount      int
+	readBytes           int64
+	compScratch         []byte
+	gvarOpsBudget       int64
+	vmInstructionBudget int
+	budgetInitialized   bool
+	vm                  *truetype.ExecutionEnv
+}
+
+func (ctx *glyphLoadContext) close() {
+	if ctx != nil && ctx.vm != nil {
+		ctx.vm.Free()
+		ctx.vm = nil
+	}
 }
 
 type glyphBBox struct {
@@ -496,9 +515,9 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 		}
 	}
 
-	var imagePayload []byte
-
-	if loadFlags&(api.LoadNoBitmap|api.LoadNoScale) == 0 {
+	var decodedImage *api.Image
+	if decoder != nil && loadFlags&(api.LoadNoBitmap|api.LoadNoScale) == 0 {
+		var imagePayload []byte
 		if f.sbix != nil {
 			payload, err := f.sbix.GetImage(glyphIndex, embeddedBitmapRequestPPEM(f.yPPEM))
 			if err == nil && payload != nil {
@@ -511,13 +530,11 @@ func (f *Face) loadGlyphLocked(glyphIndex int, loadFlags int, subpixelX26, subpi
 				imagePayload = payload
 			}
 		}
-	}
-
-	var decodedImage *api.Image
-	if imagePayload != nil && decoder != nil && isSafeEncodedImagePayload(imagePayload) {
-		img, err := decoder.Decode(imagePayload)
-		if err == nil && isSafeDecodedImage(img) {
-			decodedImage = img
+		if imagePayload != nil && isSafeEncodedImagePayload(imagePayload) {
+			img, err := decoder.Decode(imagePayload)
+			if err == nil && isSafeDecodedImage(img) {
+				decodedImage = img
+			}
 		}
 	}
 
@@ -1166,7 +1183,12 @@ func ceil26Dot6(v int32) int32 {
 }
 
 func (f *Face) loadGlyphInternal(glyphIndex int, loadFlags int) (glyphLoadResult, error) {
-	var ctx glyphLoadContext
+	ctx := glyphLoadContext{
+		gvarOpsBudget:       ftvar.MaxGvarTuplePointOps,
+		vmInstructionBudget: defaultGlyphInstructionBudget,
+		budgetInitialized:   true,
+	}
+	defer ctx.close()
 	return f.loadGlyphInternalWithContext(glyphIndex, loadFlags, &ctx)
 }
 
@@ -1176,6 +1198,12 @@ func (f *Face) loadGlyphInternalWithContext(glyphIndex int, loadFlags int, ctx *
 	}
 	if ctx == nil {
 		ctx = &glyphLoadContext{}
+		defer ctx.close()
+	}
+	if !ctx.budgetInitialized {
+		ctx.gvarOpsBudget = ftvar.MaxGvarTuplePointOps
+		ctx.vmInstructionBudget = defaultGlyphInstructionBudget
+		ctx.budgetInitialized = true
 	}
 	if ctx.depth > maxCompositeGlyphDepth {
 		return glyphLoadResult{}, fmt.Errorf("composite glyph depth exceeded at glyph %d", glyphIndex)
@@ -1277,7 +1305,7 @@ func (f *Face) loadGlyphInternalWithContext(glyphIndex int, loadFlags int, ctx *
 	}
 
 	if numberOfContours >= 0 {
-		return f.parseSimpleGlyphBytes(data, numberOfContours, glyphIndex, loadFlags, bbox)
+		return f.parseSimpleGlyphBytes(data, numberOfContours, glyphIndex, loadFlags, ctx, bbox)
 	}
 	return f.parseCompositeGlyphBytes(data, glyphIndex, loadFlags, ctx, bbox)
 }
@@ -1371,21 +1399,21 @@ func (f *Face) vorgOriginYFUnits(glyphIndex int) int32 {
 	return originY
 }
 
-func (f *Face) applyGlyphVariation(glyphIndex int, outline *core.Outline) error {
+func (f *Face) applyGlyphVariation(glyphIndex int, outline *core.Outline, budget *int64) error {
 	if f.varEngine == nil || outline == nil {
 		return nil
 	}
-	return f.varEngine.ApplyVariation(glyphIndex, outline)
+	return f.varEngine.ApplyVariationWithBudget(glyphIndex, outline, budget)
 }
 
-func (f *Face) glyphVariationDeltas(glyphIndex int, points []api.Vector, contours []int) ([]api.Vector, error) {
+func (f *Face) glyphVariationDeltas(glyphIndex int, points []api.Vector, contours []int, budget *int64) ([]api.Vector, error) {
 	if f.varEngine == nil {
 		return make([]api.Vector, len(points)), nil
 	}
-	return f.varEngine.GetGlyphDeltas(glyphIndex, points, contours)
+	return f.varEngine.GetGlyphDeltasWithBudget(glyphIndex, points, contours, budget)
 }
 
-func (f *Face) parseSimpleGlyphBytes(data []byte, numberOfContours int16, glyphIndex int, loadFlags int, bbox glyphBBox) (glyphLoadResult, error) {
+func (f *Face) parseSimpleGlyphBytes(data []byte, numberOfContours int16, glyphIndex int, loadFlags int, ctx *glyphLoadContext, bbox glyphBBox) (glyphLoadResult, error) {
 	if numberOfContours <= 0 {
 		return glyphLoadResult{outline: &core.Outline{}}, nil
 	}
@@ -1399,8 +1427,8 @@ func (f *Face) parseSimpleGlyphBytes(data []byte, numberOfContours int16, glyphI
 	for i := 0; i < nContours; i++ {
 		off := 10 + i*2
 		endPt := int(binary.BigEndian.Uint16(data[off : off+2]))
-		if i > 0 && endPt < prevEnd {
-			return glyphLoadResult{}, fmt.Errorf("simple glyph %d contour end points are not monotonic", glyphIndex)
+		if i > 0 && endPt <= prevEnd {
+			return glyphLoadResult{}, fmt.Errorf("simple glyph %d contour end points are not strictly ascending", glyphIndex)
 		}
 		prevEnd = endPt
 	}
@@ -1516,14 +1544,19 @@ func (f *Face) parseSimpleGlyphBytes(data []byte, numberOfContours int16, glyphI
 	copy(pts[numPoints:numPoints+4], phantomPoints[:])
 
 	if f.varEngine != nil {
-		if err := f.applyGlyphVariation(glyphIndex, outline); err != nil {
+		var gvarBudget *int64
+		if ctx != nil {
+			gvarBudget = &ctx.gvarOpsBudget
+		}
+		if err := f.applyGlyphVariation(glyphIndex, outline, gvarBudget); err != nil {
 			return glyphLoadResult{}, err
 		}
 	}
 
 	runHinting := instructionLength > 0 && shouldHintGlyph(loadFlags)
+	vmBudgetExhausted := ctx != nil && ctx.vmInstructionBudget <= 0
 	var unscaledOriginalPoints []api.Vector
-	if runHinting {
+	if runHinting && !vmBudgetExhausted {
 		unscaledOriginalPoints = copyTTOrusPoints(outline)
 	}
 	if loadFlags&api.LoadNoScale == 0 {
@@ -1531,9 +1564,19 @@ func (f *Face) parseSimpleGlyphBytes(data []byte, numberOfContours int16, glyphI
 	}
 
 	if runHinting {
-		instructions := data[instrLenOff+2 : flagsOffset]
-		if err := f.runGlyphProgram(outline, instructions, loadFlags, unscaledOriginalPoints, false); err != nil && loadFlags&api.LoadPedantic != 0 {
-			return glyphLoadResult{}, err
+		if vmBudgetExhausted {
+			if loadFlags&api.LoadPedantic != 0 {
+				return glyphLoadResult{}, truetype.ErrInstructionBudgetExceeded
+			}
+		} else {
+			instructions := data[instrLenOff+2 : flagsOffset]
+			var vmBudget *int
+			if ctx != nil {
+				vmBudget = &ctx.vmInstructionBudget
+			}
+			if err := f.runGlyphProgramWithContext(outline, instructions, loadFlags, unscaledOriginalPoints, false, vmBudget, ctx); err != nil && loadFlags&api.LoadPedantic != 0 {
+				return glyphLoadResult{}, err
+			}
 		}
 	} else if shouldHintGlyph(loadFlags) && !useMinimalSubpixelHinting(loadFlags) && len(outline.Points) >= 4 {
 		roundOutlinePhantomPoints(outline.Points)
@@ -1555,6 +1598,7 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 
 	if ctx == nil {
 		ctx = &glyphLoadContext{}
+		defer ctx.close()
 	}
 
 	var componentTotal int
@@ -1571,7 +1615,7 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 			return glyphLoadResult{}, err
 		}
 		variationPoints := make([]api.Vector, componentTotal+4)
-		componentDeltas, err = f.glyphVariationDeltas(glyphIndex, variationPoints, nil)
+		componentDeltas, err = f.glyphVariationDeltas(glyphIndex, variationPoints, nil, &ctx.gvarOpsBudget)
 		if err != nil {
 			return glyphLoadResult{}, err
 		}
@@ -1756,10 +1800,17 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 			}
 		}
 
+		mergeContourStart := 0
+		if finalOutline != nil {
+			mergeContourStart = len(finalOutline.Contours)
+		}
 		// Strip phantom points from subOutline before merging
 		realSubPoints := clampRealPointCount(subResult.realPointCount, subOutline)
 		if mergePointStart+realSubPoints > maxGlyphPoints {
 			return glyphLoadResult{}, fmt.Errorf("composite glyph point limit exceeded at glyph %d", glyphIndex)
+		}
+		if mergeContourStart+len(subOutline.Contours) > maxGlyphPoints {
+			return glyphLoadResult{}, fmt.Errorf("composite glyph contour limit exceeded at glyph %d", glyphIndex)
 		}
 		subOutline.Points = subOutline.Points[:realSubPoints]
 		subOutline.Tags = subOutline.Tags[:realSubPoints]
@@ -1822,7 +1873,11 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 	finalOutline.Tags = append(finalOutline.Tags, 0, 0, 0, 0)
 
 	if len(instructions) > 0 && shouldHintGlyph(loadFlags) {
-		if err := f.runGlyphProgram(finalOutline, instructions, loadFlags, nil, true); err != nil && loadFlags&api.LoadPedantic != 0 {
+		if ctx.vmInstructionBudget <= 0 {
+			if loadFlags&api.LoadPedantic != 0 {
+				return glyphLoadResult{}, truetype.ErrInstructionBudgetExceeded
+			}
+		} else if err := f.runGlyphProgramWithContext(finalOutline, instructions, loadFlags, nil, true, &ctx.vmInstructionBudget, ctx); err != nil && loadFlags&api.LoadPedantic != 0 {
 			return glyphLoadResult{}, err
 		}
 	} else if shouldHintGlyph(loadFlags) && !useMinimalSubpixelHinting(loadFlags) && len(finalOutline.Points) >= 4 {
@@ -1840,26 +1895,505 @@ func (f *Face) parseCompositeGlyphBytes(data []byte, glyphIndex int, loadFlags i
 	return result, nil
 }
 
+func isSafeImageDimensions(width, height, bytesPerPixel uint64) bool {
+	if width == 0 || height == 0 || width > maxDecodedImageDim || height > maxDecodedImageDim {
+		return false
+	}
+	if bytesPerPixel == 0 {
+		bytesPerPixel = 4
+	}
+	return width*height <= maxDecodedImageBytes/bytesPerPixel
+}
+
 func isSafeEncodedImagePayload(payload []byte) bool {
+	// PNG: 8-byte signature + IHDR chunk.
 	if len(payload) >= 8 &&
 		payload[0] == 0x89 && payload[1] == 'P' && payload[2] == 'N' && payload[3] == 'G' &&
 		payload[4] == '\r' && payload[5] == '\n' && payload[6] == 0x1a && payload[7] == '\n' {
-		if len(payload) < 24 {
+		if len(payload) < 26 {
+			return false
+		}
+		if binary.BigEndian.Uint32(payload[8:12]) != 13 {
 			return false
 		}
 		if payload[12] != 'I' || payload[13] != 'H' || payload[14] != 'D' || payload[15] != 'R' {
 			return false
 		}
-		width := binary.BigEndian.Uint32(payload[16:20])
-		height := binary.BigEndian.Uint32(payload[20:24])
-		if width == 0 || height == 0 || width > maxDecodedImageDim || height > maxDecodedImageDim {
+		width := uint64(binary.BigEndian.Uint32(payload[16:20]))
+		height := uint64(binary.BigEndian.Uint32(payload[20:24]))
+		bitDepth := payload[24]
+		bytesPerPixel := uint64(4)
+		if bitDepth == 16 {
+			bytesPerPixel = 8
+		}
+		return isSafeImageDimensions(width, height, bytesPerPixel)
+	}
+
+	// JPEG: SOI (0xFF 0xD8) followed by marker segments up to SOF*.
+	if len(payload) >= 2 && payload[0] == 0xFF && payload[1] == 0xD8 {
+		return isSafeJPEGPayload(payload)
+	}
+
+	// GIF87a / GIF89a: logical screen width/height at bytes 6..10 (little-endian).
+	if len(payload) >= 6 &&
+		payload[0] == 'G' && payload[1] == 'I' && payload[2] == 'F' && payload[3] == '8' &&
+		(payload[4] == '7' || payload[4] == '9') && payload[5] == 'a' {
+		if len(payload) < 10 {
 			return false
 		}
-		if uint64(width)*uint64(height)*4 > maxDecodedImageBytes {
+		width := uint64(binary.LittleEndian.Uint16(payload[6:8]))
+		height := uint64(binary.LittleEndian.Uint16(payload[8:10]))
+		return isSafeImageDimensions(width, height, 4)
+	}
+
+	// WebP: RIFF....WEBP followed by VP8 / VP8L / VP8X chunk.
+	if len(payload) >= 12 &&
+		payload[0] == 'R' && payload[1] == 'I' && payload[2] == 'F' && payload[3] == 'F' &&
+		payload[8] == 'W' && payload[9] == 'E' && payload[10] == 'B' && payload[11] == 'P' {
+		return isSafeWebPPayload(payload)
+	}
+
+	// BMP: 'BM' file header + DIB header.
+	if len(payload) >= 2 && payload[0] == 'B' && payload[1] == 'M' {
+		return isSafeBMPPayload(payload)
+	}
+
+	// TIFF: classic little-endian ('II*\0') or big-endian ('MM\0*').
+	if len(payload) >= 4 &&
+		((payload[0] == 'I' && payload[1] == 'I' && payload[2] == 0x2a && payload[3] == 0x00) ||
+			(payload[0] == 'M' && payload[1] == 'M' && payload[2] == 0x00 && payload[3] == 0x2a)) {
+		return isSafeTIFFPayload(payload)
+	}
+
+	if isBlockedUnparsedImageMagic(payload) {
+		return false
+	}
+
+	return true
+}
+
+func isBlockedUnparsedImageMagic(payload []byte) bool {
+	if len(payload) < 2 {
+		return false
+	}
+	// OS/2 BMP / Bitmap Array / Icon / Pointer ('BA', 'CI', 'CP', 'IC', 'PT').
+	if (payload[0] == 'B' && payload[1] == 'A') ||
+		(payload[0] == 'C' && (payload[1] == 'I' || payload[1] == 'P')) ||
+		(payload[0] == 'I' && payload[1] == 'C') ||
+		(payload[0] == 'P' && payload[1] == 'T') {
+		return true
+	}
+	// JPEG XL naked codestream (0xFF 0x0A) and gzip/SVGZ (0x1F 0x8B).
+	if (payload[0] == 0xFF && payload[1] == 0x0A) ||
+		(payload[0] == 0x1F && payload[1] == 0x8B) {
+		return true
+	}
+	// Netpbm (PBM/PGM/PPM/PAM/PFM): 'P' + ('1'..'7' | 'F' | 'f') + whitespace/'#'.
+	if len(payload) >= 3 && payload[0] == 'P' &&
+		((payload[1] >= '1' && payload[1] <= '7') || payload[1] == 'F' || payload[1] == 'f') &&
+		(payload[2] == ' ' || payload[2] == '\t' || payload[2] == '\r' || payload[2] == '\n' || payload[2] == '#') {
+		return true
+	}
+	if len(payload) >= 4 {
+		// BigTIFF ('II+\0' or 'MM\0+').
+		if (payload[0] == 'I' && payload[1] == 'I' && payload[2] == 0x2b && payload[3] == 0x00) ||
+			(payload[0] == 'M' && payload[1] == 'M' && payload[2] == 0x00 && payload[3] == 0x2b) {
+			return true
+		}
+		// JPEG 2000 raw codestream (0xFF 0x4F 0xFF 0x51).
+		if payload[0] == 0xFF && payload[1] == 0x4F && payload[2] == 0xFF && payload[3] == 0x51 {
+			return true
+		}
+		// ICO / CUR.
+		if payload[0] == 0x00 && payload[1] == 0x00 && (payload[2] == 0x01 || payload[2] == 0x02) && payload[3] == 0x00 {
+			return true
+		}
+		// PDF ('%PDF'), QOI ('qoif'), PSD ('8BPS'), DDS ('DDS '), OpenEXR, non-WebP RIFF.
+		if (payload[0] == '%' && payload[1] == 'P' && payload[2] == 'D' && payload[3] == 'F') ||
+			(payload[0] == 'q' && payload[1] == 'o' && payload[2] == 'i' && payload[3] == 'f') ||
+			(payload[0] == '8' && payload[1] == 'B' && payload[2] == 'P' && payload[3] == 'S') ||
+			(payload[0] == 'D' && payload[1] == 'D' && payload[2] == 'S' && payload[3] == ' ') ||
+			(payload[0] == 0x76 && payload[1] == 0x2F && payload[2] == 0x31 && payload[3] == 0x01) ||
+			(payload[0] == 'R' && payload[1] == 'I' && payload[2] == 'F' && payload[3] == 'F') {
+			return true
+		}
+	}
+	if len(payload) >= 8 {
+		// ISOBMFF containers (AVIF / HEIF / HEIC / MP4): box type 'ftyp' at bytes 4..8.
+		if payload[4] == 'f' && payload[5] == 't' && payload[6] == 'y' && payload[7] == 'p' {
+			return true
+		}
+		// JPEG 2000 JP2 signature box or JPEG XL ISOBMFF container signature box.
+		if payload[0] == 0x00 && payload[1] == 0x00 && payload[2] == 0x00 && payload[3] == 0x0C &&
+			((payload[4] == 'j' && payload[5] == 'P' && payload[6] == ' ' && payload[7] == ' ') ||
+				(payload[4] == 'J' && payload[5] == 'X' && payload[6] == 'L' && payload[7] == ' ')) {
+			return true
+		}
+		// MNG / JNG signatures.
+		if payload[0] == 0x89 && (payload[1] == 'M' || payload[1] == 'J') && payload[2] == 'N' && payload[3] == 'G' &&
+			payload[4] == '\r' && payload[5] == '\n' && payload[6] == 0x1a && payload[7] == '\n' {
+			return true
+		}
+	}
+	// SVG / XML (skipping optional UTF-8 BOM and leading ASCII whitespace).
+	s := payload
+	if len(s) >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF {
+		s = s[3:]
+	}
+	for len(s) > 0 && (s[0] == ' ' || s[0] == '\t' || s[0] == '\r' || s[0] == '\n') {
+		s = s[1:]
+	}
+	if hasASCIIPrefixFold(s, "<svg") || hasASCIIPrefixFold(s, "<?xml") || hasASCIIPrefixFold(s, "<!doctype") {
+		return true
+	}
+	return false
+}
+
+func hasASCIIPrefixFold(data []byte, lowerPrefix string) bool {
+	if len(data) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		c := data[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerPrefix[i] {
 			return false
 		}
 	}
 	return true
+}
+
+func isSafeJPEGPayload(payload []byte) bool {
+	pos := 2
+	for pos < len(payload) {
+		if payload[pos] != 0xFF {
+			return false
+		}
+		for pos < len(payload) && payload[pos] == 0xFF {
+			pos++
+		}
+		if pos >= len(payload) {
+			return false
+		}
+		marker := payload[pos]
+		pos++
+		if marker == 0x00 || marker == 0xD9 || marker == 0xDA {
+			return false
+		}
+		if marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+			continue
+		}
+		if pos+2 > len(payload) {
+			return false
+		}
+		segLen := int(binary.BigEndian.Uint16(payload[pos : pos+2]))
+		if segLen < 2 || pos+segLen > len(payload) {
+			return false
+		}
+		if marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+			if segLen < 8 {
+				return false
+			}
+			precision := payload[pos+2]
+			height := uint64(binary.BigEndian.Uint16(payload[pos+3 : pos+5]))
+			width := uint64(binary.BigEndian.Uint16(payload[pos+5 : pos+7]))
+			nComp := uint64(payload[pos+7])
+			if nComp == 0 {
+				return false
+			}
+			bpp := uint64(4)
+			if precision > 8 {
+				bpp = 8
+			}
+			// Progressive frames allocate per-component DCT coefficient buffers.
+			if marker == 0xC2 || marker == 0xC6 || marker == 0xCA || marker == 0xCE {
+				if progBPP := 4 + 4*nComp; progBPP > bpp {
+					bpp = progBPP
+				}
+			}
+			return isSafeImageDimensions(width, height, bpp)
+		}
+		pos += segLen
+	}
+	return false
+}
+
+func isSafeWebPVP8Chunk(data []byte) bool {
+	if len(data) < 10 {
+		return false
+	}
+	if data[3] != 0x9D || data[4] != 0x01 || data[5] != 0x2A {
+		return false
+	}
+	width := uint64(binary.LittleEndian.Uint16(data[6:8]) & 0x3FFF)
+	height := uint64(binary.LittleEndian.Uint16(data[8:10]) & 0x3FFF)
+	return isSafeImageDimensions(width, height, 4)
+}
+
+func isSafeWebPVP8LChunk(data []byte) bool {
+	if len(data) < 5 || data[0] != 0x2F {
+		return false
+	}
+	bits := binary.LittleEndian.Uint32(data[1:5])
+	width := uint64(bits&0x3FFF) + 1
+	height := uint64((bits>>14)&0x3FFF) + 1
+	return isSafeImageDimensions(width, height, 4)
+}
+
+func isSafeWebPChunkStream(data []byte, allowANMF bool, remainingChunks *int) bool {
+	for pos := 0; pos < len(data); {
+		if *remainingChunks <= 0 {
+			return false
+		}
+		*remainingChunks--
+		if len(data)-pos < 8 {
+			return false
+		}
+		subTag := string(data[pos : pos+4])
+		subSize := uint64(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
+		dataStart := pos + 8
+		if subSize > uint64(len(data)-dataStart) {
+			return false
+		}
+		subData := data[dataStart : dataStart+int(subSize)]
+		switch subTag {
+		case "VP8 ":
+			if !isSafeWebPVP8Chunk(subData) {
+				return false
+			}
+		case "VP8L":
+			if !isSafeWebPVP8LChunk(subData) {
+				return false
+			}
+		case "ANMF":
+			if !allowANMF || len(subData) < 16 {
+				return false
+			}
+			frameW := uint64(uint32(subData[6])|uint32(subData[7])<<8|uint32(subData[8])<<16) + 1
+			frameH := uint64(uint32(subData[9])|uint32(subData[10])<<8|uint32(subData[11])<<16) + 1
+			if !isSafeImageDimensions(frameW, frameH, 4) {
+				return false
+			}
+			if len(subData) > 16 && !isSafeWebPChunkStream(subData[16:], false, remainingChunks) {
+				return false
+			}
+		}
+		pad := subSize & 1
+		if subSize+pad > uint64(len(data)-dataStart) {
+			if pad == 1 && subSize == uint64(len(data)-dataStart) {
+				break
+			}
+			return false
+		}
+		pos = dataStart + int(subSize+pad)
+	}
+	return true
+}
+
+func isSafeWebPPayload(payload []byte) bool {
+	if len(payload) < 20 {
+		return false
+	}
+	chunk := string(payload[12:16])
+	switch chunk {
+	case "VP8 ":
+		return isSafeWebPVP8Chunk(payload[20:])
+	case "VP8L":
+		return isSafeWebPVP8LChunk(payload[20:])
+	case "VP8X":
+		if len(payload) < 30 {
+			return false
+		}
+		vp8xSize := binary.LittleEndian.Uint32(payload[16:20])
+		if vp8xSize != 0 && vp8xSize != 10 {
+			return false
+		}
+		width := uint64(uint32(payload[24])|uint32(payload[25])<<8|uint32(payload[26])<<16) + 1
+		height := uint64(uint32(payload[27])|uint32(payload[28])<<8|uint32(payload[29])<<16) + 1
+		if !isSafeImageDimensions(width, height, 4) {
+			return false
+		}
+		end := len(payload)
+		riffSize := uint64(binary.LittleEndian.Uint32(payload[4:8]))
+		if riffSize > 0 {
+			if riffSize < 22 {
+				return false
+			}
+			if riffEnd := uint64(8) + riffSize; riffEnd < uint64(end) {
+				end = int(riffEnd)
+			}
+		}
+		const maxWebPChunks = 256
+		remainingChunks := maxWebPChunks
+		return isSafeWebPChunkStream(payload[30:end], true, &remainingChunks)
+	default:
+		return false
+	}
+}
+
+func isSafeBMPPayload(payload []byte) bool {
+	if len(payload) < 26 {
+		return false
+	}
+	dibSize := binary.LittleEndian.Uint32(payload[14:18])
+	if dibSize == 12 {
+		width := uint64(binary.LittleEndian.Uint16(payload[18:20]))
+		height := uint64(binary.LittleEndian.Uint16(payload[20:22]))
+		return isSafeImageDimensions(width, height, 4)
+	}
+	if dibSize >= 40 {
+		rawW := int32(binary.LittleEndian.Uint32(payload[18:22]))
+		rawH := int32(binary.LittleEndian.Uint32(payload[22:26]))
+		if rawW <= 0 || rawH == 0 || rawH == math.MinInt32 {
+			return false
+		}
+		if rawH < 0 {
+			rawH = -rawH
+		}
+		bpp := uint64(4)
+		if len(payload) >= 30 && binary.LittleEndian.Uint16(payload[28:30]) > 32 {
+			bpp = 8
+		}
+		return isSafeImageDimensions(uint64(rawW), uint64(rawH), bpp)
+	}
+	return false
+}
+
+func isSafeTIFFPayload(payload []byte) bool {
+	if len(payload) < 8 {
+		return false
+	}
+	var bo binary.ByteOrder = binary.BigEndian
+	if payload[0] == 'I' {
+		bo = binary.LittleEndian
+	}
+	ifdOff := uint64(bo.Uint32(payload[4:8]))
+	if ifdOff+2 > uint64(len(payload)) {
+		return false
+	}
+	off := int(ifdOff)
+	numEntries := int(bo.Uint16(payload[off : off+2]))
+	if uint64(off)+2+uint64(numEntries)*12 > uint64(len(payload)) {
+		return false
+	}
+	const (
+		maxTIFFIFDScan       = 1024
+		maxTIFFSamplesPerPix = 16
+		maxTIFFBitsPerSample = 64
+	)
+	if numEntries > maxTIFFIFDScan {
+		return false
+	}
+	var width, height uint64
+	var hasWidth, hasHeight bool
+	maxBits := uint64(8)
+	samplesPerPixel := uint64(1)
+	for i := 0; i < numEntries; i++ {
+		eOff := off + 2 + i*12
+		tag := bo.Uint16(payload[eOff : eOff+2])
+		fieldType := bo.Uint16(payload[eOff+2 : eOff+4])
+		count := bo.Uint32(payload[eOff+4 : eOff+8])
+		readScalar := func() (uint64, bool) {
+			if count == 0 {
+				return 0, false
+			}
+			switch fieldType {
+			case 3: // SHORT
+				return uint64(bo.Uint16(payload[eOff+8 : eOff+10])), true
+			case 4: // LONG
+				return uint64(bo.Uint32(payload[eOff+8 : eOff+12])), true
+			default:
+				return 0, false
+			}
+		}
+		switch tag {
+		case 256: // ImageWidth
+			if v, ok := readScalar(); ok && count == 1 {
+				width = v
+				hasWidth = true
+			}
+		case 257: // ImageLength
+			if v, ok := readScalar(); ok && count == 1 {
+				height = v
+				hasHeight = true
+			}
+		case 277: // SamplesPerPixel
+			v, ok := readScalar()
+			if !ok || count != 1 || v == 0 || v > maxTIFFSamplesPerPix {
+				return false
+			}
+			if v > samplesPerPixel {
+				samplesPerPixel = v
+			}
+		case 258: // BitsPerSample
+			if count == 0 || count > maxTIFFSamplesPerPix {
+				return false
+			}
+			if uint64(count) > samplesPerPixel {
+				samplesPerPixel = uint64(count)
+			}
+			updateBits := func(bits uint64) bool {
+				if bits == 0 || bits > maxTIFFBitsPerSample {
+					return false
+				}
+				if bits > maxBits {
+					maxBits = bits
+				}
+				return true
+			}
+			switch fieldType {
+			case 3: // SHORT
+				if count <= 2 {
+					for k := uint32(0); k < count; k++ {
+						if !updateBits(uint64(bo.Uint16(payload[eOff+8+int(k)*2 : eOff+10+int(k)*2]))) {
+							return false
+						}
+					}
+				} else {
+					valOff := uint64(bo.Uint32(payload[eOff+8 : eOff+12]))
+					if valOff > uint64(len(payload)) || uint64(count)*2 > uint64(len(payload))-valOff {
+						return false
+					}
+					base := int(valOff)
+					for k := uint32(0); k < count; k++ {
+						if !updateBits(uint64(bo.Uint16(payload[base+int(k)*2 : base+int(k)*2+2]))) {
+							return false
+						}
+					}
+				}
+			case 4: // LONG
+				if count == 1 {
+					if !updateBits(uint64(bo.Uint32(payload[eOff+8 : eOff+12]))) {
+						return false
+					}
+				} else {
+					valOff := uint64(bo.Uint32(payload[eOff+8 : eOff+12]))
+					if valOff > uint64(len(payload)) || uint64(count)*4 > uint64(len(payload))-valOff {
+						return false
+					}
+					base := int(valOff)
+					for k := uint32(0); k < count; k++ {
+						if !updateBits(uint64(bo.Uint32(payload[base+int(k)*4 : base+int(k)*4+4]))) {
+							return false
+						}
+					}
+				}
+			default:
+				return false
+			}
+		}
+	}
+	if !hasWidth || !hasHeight {
+		return false
+	}
+	bytesPerSample := (maxBits + 7) / 8
+	channels := samplesPerPixel
+	if channels < 4 {
+		channels = 4
+	}
+	return isSafeImageDimensions(width, height, bytesPerSample*channels)
 }
 
 func isSafeDecodedImage(img *api.Image) bool {

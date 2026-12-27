@@ -19,30 +19,29 @@ const (
 )
 
 type charStringContext struct {
-	stack        []float64
-	x, y         float64
-	outline      *core.Outline
-	segments     []charStringSegment
-	globalSubrs  *Index
-	localSubrs   *Index
-	blendVector  []float64
-	zeroBlend    []float64
-	blendVectors map[int][]float64
-	varStore     *VariationStore
-	varCoords    []float64
-	cff2         bool
-	nesting      int
-	steps        int
-	widthParsed  bool
-	hintCount    int
-	hStems       []HStem
-	hStemCursor  float64
-	hintMasks    []HintMaskSpan
-	vsIndex      int
-	maxStack     int
-	transient    [32]float64
-	randomSeed   uint32
-	lastStop     charStringStop
+	stack       []float64
+	x, y        float64
+	outline     *core.Outline
+	segments    []charStringSegment
+	globalSubrs *Index
+	localSubrs  *Index
+	blendVector []float64
+	blendCache  *blendVectorCache
+	varStore    *VariationStore
+	varCoords   []float64
+	cff2        bool
+	nesting     int
+	steps       int
+	widthParsed bool
+	hintCount   int
+	hStems      []HStem
+	hStemCursor float64
+	hintMasks   []HintMaskSpan
+	vsIndex     int
+	maxStack    int
+	transient   [32]float64
+	randomSeed  uint32
+	lastStop    charStringStop
 }
 
 // HStem represents a decoded Type 2 horizontal stem hint in font units.
@@ -695,9 +694,12 @@ func (c *charStringContext) interpret(data []byte) error {
 					return err
 				}
 			case 16: // blend
-				blendVector, err := c.currentBlendVector()
+				k, err := c.activeBlendRegionCount()
 				if err != nil {
 					return err
+				}
+				if k <= 0 {
+					return errors.New("invalid zero region count in blend")
 				}
 				operand, err := c.pop()
 				if err != nil {
@@ -710,12 +712,12 @@ func (c *charStringContext) interpret(data []byte) error {
 				if n < 0 {
 					return errors.New("negative operand count in blend")
 				}
-				k := len(blendVector)
-				if k == 0 {
-					return errors.New("invalid zero region count in blend")
-				}
 				if n == 0 || n > len(c.stack)/(k+1) {
 					return errors.New("stack underflow in blend")
+				}
+				blendVector, err := c.currentBlendVector()
+				if err != nil {
+					return err
 				}
 				if err := c.consumeSteps(n * (k + 1)); err != nil {
 					return err
@@ -820,6 +822,20 @@ func (c *charStringContext) vsindex() error {
 	return nil
 }
 
+func (c *charStringContext) activeBlendRegionCount() (int, error) {
+	if len(c.blendVector) > 0 {
+		return len(c.blendVector), nil
+	}
+	if c.varStore == nil {
+		return 0, errors.New("blend operator but no blend vector")
+	}
+	k, ok := c.varStore.ActiveRegionCount(c.vsIndex)
+	if !ok {
+		return 0, fmt.Errorf("variation store index %d out of range in blend", c.vsIndex)
+	}
+	return k, nil
+}
+
 func (c *charStringContext) currentBlendVector() ([]float64, error) {
 	if len(c.blendVector) > 0 {
 		return c.blendVector, nil
@@ -827,26 +843,10 @@ func (c *charStringContext) currentBlendVector() ([]float64, error) {
 	if c.varStore == nil {
 		return nil, errors.New("blend operator but no blend vector")
 	}
-	if c.blendVectors != nil {
-		if vector, ok := c.blendVectors[c.vsIndex]; ok {
-			return vector, nil
-		}
+	if c.blendCache == nil {
+		c.blendCache = newBlendVectorCache(c.varStore, c.varCoords)
 	}
-	if vector, ok := c.varStore.BlendVector(c.vsIndex, c.varCoords); ok {
-		if c.blendVectors == nil {
-			c.blendVectors = make(map[int][]float64)
-		}
-		c.blendVectors[c.vsIndex] = vector
-		return vector, nil
-	}
-	k, ok := c.varStore.ActiveRegionCount(c.vsIndex)
-	if !ok {
-		return nil, fmt.Errorf("variation store index %d out of range in blend", c.vsIndex)
-	}
-	if cap(c.zeroBlend) < k {
-		c.zeroBlend = make([]float64, k)
-	}
-	return c.zeroBlend[:k], nil
+	return c.blendCache.blendVector(c.vsIndex, c.consumeSteps)
 }
 
 func (c *charStringContext) drop() error {
@@ -1296,6 +1296,28 @@ func (c *charStringContext) rrcurveto(dx1, dy1, dx2, dy2, dx3, dy3 float64) erro
 	return nil
 }
 
+func clampFloatToInt32(v float64) int32 {
+	if math.IsNaN(v) {
+		return 0
+	}
+	if v >= float64(math.MaxInt32) {
+		return math.MaxInt32
+	}
+	if v <= float64(math.MinInt32) {
+		return math.MinInt32
+	}
+	return int32(v)
+}
+
 func charStringPoint(x, y float64) api.Vector {
-	return api.Vector{X: int32(x * 64), Y: int32(y * 64)}
+	if math.IsNaN(x) || math.IsInf(x, 0) {
+		x = 0
+	}
+	if math.IsNaN(y) || math.IsInf(y, 0) {
+		y = 0
+	}
+	return api.Vector{
+		X: clampFloatToInt32(x * 64),
+		Y: clampFloatToInt32(y * 64),
+	}
 }

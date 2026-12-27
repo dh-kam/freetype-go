@@ -556,14 +556,14 @@ func linkAFCJKSegmentsFU(segs []afLightSeg, upm, axisScale int32, majorDir afDir
 	if n > maxAFSegments {
 		return
 	}
-	segLen := make([]int32, n)
+	segLen := make([]int64, n)
 	for i := range segs {
 		segs[i].linkScore = 32000
 		segs[i].link = -1
 		segs[i].serif = -1
 	}
 
-	lenThreshold := (8 * upm) / 2048
+	lenThreshold := (int64(8) * int64(upm)) / 2048
 	distThreshold := int64(afDivFix16(64*3, axisScale))
 
 	for i := 0; i < n; i++ {
@@ -574,7 +574,7 @@ func linkAFCJKSegmentsFU(segs []afLightSeg, upm, axisScale int32, majorDir afDir
 			if j == i || segs[i].dir+segs[j].dir != 0 {
 				continue
 			}
-			dist := int64(segs[j].posFU - segs[i].posFU)
+			dist := int64(segs[j].posFU) - int64(segs[i].posFU)
 			if dist < 0 {
 				continue
 			}
@@ -586,7 +586,7 @@ func linkAFCJKSegmentsFU(segs []afLightSeg, upm, axisScale int32, majorDir afDir
 			if segs[j].maxX < hi {
 				hi = segs[j].maxX
 			}
-			overlap := hi - lo
+			overlap := int64(hi) - int64(lo)
 			if overlap >= lenThreshold {
 				if dist*8 < segs[i].linkScore*9 &&
 					(dist*8 < segs[i].linkScore*7 || segLen[i] < overlap) {
@@ -1385,13 +1385,13 @@ func linkAFCJKSegmentsAxis(segs []afLightSeg, size int32, useFU bool, upm int32)
 			if !segs[j].isTop {
 				continue
 			}
-			var dist int32
+			var dist int64
 			if useFU {
-				dist = segs[j].posFU - segs[i].posFU
+				dist = int64(segs[j].posFU) - int64(segs[i].posFU)
 			} else {
-				dist = segs[j].pos - segs[i].pos
+				dist = int64(segs[j].pos) - int64(segs[i].pos)
 			}
-			if dist <= 0 || dist > maxStemW {
+			if dist <= 0 || dist > int64(maxStemW) {
 				continue
 			}
 			loO := segs[i].minX
@@ -1402,11 +1402,11 @@ func linkAFCJKSegmentsAxis(segs []afLightSeg, size int32, useFU bool, upm int32)
 			if segs[j].maxX < hiO {
 				hiO = segs[j].maxX
 			}
-			overlap := hiO - loO
+			overlap := int64(hiO) - int64(loO)
 			if overlap <= 0 {
 				continue
 			}
-			score := int64(dist) + (4096 / int64(overlap+1))
+			score := dist + (4096 / (overlap + 1))
 			if score < bestScore[i] {
 				bestScore[i] = score
 				segs[i].link = j

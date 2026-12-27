@@ -3,7 +3,6 @@ package freetype
 import (
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/autofit"
@@ -236,7 +235,7 @@ func (e *defaultEngine) LoadFaceFromBytes(data []byte) (api.Face, error) {
 const maxSDKFontFileBytes = 128 << 20
 
 func (e *defaultEngine) LoadFaceFromFile(path string) (api.Face, error) {
-	f, err := os.Open(path)
+	f, err := openRegularFontFile(path)
 	if err != nil {
 		return nil, err
 	}

@@ -80,6 +80,29 @@ func absDiff32(a, b int32) int64 {
 	return d
 }
 
+func clampInt64ToInt32(v int64) int32 {
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if v < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(v)
+}
+
+func clampFloat64ToInt32(v float64) int32 {
+	if math.IsNaN(v) {
+		return 0
+	}
+	if v >= float64(math.MaxInt32) {
+		return math.MaxInt32
+	}
+	if v <= float64(math.MinInt32) {
+		return math.MinInt32
+	}
+	return int32(v)
+}
+
 // Hint applies auto-hinting to the given outline.
 // It detects horizontal and vertical edges, identifies stems, snaps them to the pixel grid,
 // and interpolates untouched contour points to preserve curve continuity.
@@ -113,6 +136,7 @@ func (h *AutoHinter) Hint(outline api.Outline, size int32) error {
 // detectEdges identifies nearly horizontal or vertical on-curve segments.
 func (h *AutoHinter) detectEdges(points []api.Vector, tags []byte, contours []int, vertical bool) []Edge {
 	var edges []Edge
+	buckets := make(map[int32]int)
 	totalPts := 0
 	start := 0
 	for _, end := range contours {
@@ -133,11 +157,11 @@ func (h *AutoHinter) detectEdges(points []api.Vector, tags []byte, contours []in
 
 			if vertical {
 				if absDiff32(p1.X, p2.X) < 8 && absDiff32(p1.Y, p2.Y) >= 8 { // Nearly vertical (within 1/8th of a pixel)
-					h.addEdge(&edges, &totalPts, int32((int64(p1.X)+int64(p2.X))/2), i, next)
+					h.addEdge(&edges, buckets, &totalPts, int32((int64(p1.X)+int64(p2.X))/2), i, next)
 				}
 			} else {
 				if absDiff32(p1.Y, p2.Y) < 8 && absDiff32(p1.X, p2.X) >= 8 { // Nearly horizontal
-					h.addEdge(&edges, &totalPts, int32((int64(p1.Y)+int64(p2.Y))/2), i, next)
+					h.addEdge(&edges, buckets, &totalPts, int32((int64(p1.Y)+int64(p2.Y))/2), i, next)
 				}
 			}
 			if totalPts >= maxAutofitEdgePoints {
@@ -149,20 +173,31 @@ func (h *AutoHinter) detectEdges(points []api.Vector, tags []byte, contours []in
 	return edges
 }
 
-func (h *AutoHinter) addEdge(edges *[]Edge, totalPts *int, pos int32, p1, p2 int) {
+func (h *AutoHinter) addEdge(edges *[]Edge, buckets map[int32]int, totalPts *int, pos int32, p1, p2 int) {
 	if *totalPts >= maxAutofitEdgePoints {
 		return
 	}
-	for i := range *edges {
-		if absDiff32((*edges)[i].Pos, pos) < 32 { // Within 0.5 pixel
-			(*edges)[i].Points = append((*edges)[i].Points, p1, p2)
-			*totalPts += 2
-			return
+	// Each bucket spans 32 units ([32*b, 32*b+31]), so at most one edge can live
+	// in any bucket and any edge with |e.Pos - pos| < 32 lies in buckets b-1..b+1.
+	// Pick the earliest matching edge index to match exact linear-scan precedence.
+	b := pos >> 5
+	bestIdx := -1
+	for db := int32(-1); db <= 1; db++ {
+		if idx, ok := buckets[b+db]; ok && absDiff32((*edges)[idx].Pos, pos) < 32 {
+			if bestIdx < 0 || idx < bestIdx {
+				bestIdx = idx
+			}
 		}
+	}
+	if bestIdx >= 0 {
+		(*edges)[bestIdx].Points = append((*edges)[bestIdx].Points, p1, p2)
+		*totalPts += 2
+		return
 	}
 	if len(*edges) >= maxAutofitEdges {
 		return
 	}
+	buckets[b] = len(*edges)
 	*edges = append(*edges, Edge{Pos: pos, Points: []int{p1, p2}})
 	*totalPts += 2
 }
@@ -175,10 +210,10 @@ func (h *AutoHinter) detectStems(edges []Edge) []Stem {
 	var stems []Stem
 	for i := 0; i < len(edges); i++ {
 		for j := i + 1; j < len(edges); j++ {
-			width := abs(edges[i].Pos - edges[j].Pos)
+			width64 := absDiff32(edges[i].Pos, edges[j].Pos)
 			// Heuristic: stems are usually between 0.5 and 4 pixels wide (32 to 256 units)
-			if width >= 32 && width <= 256 {
-				stems = append(stems, Stem{E1: i, E2: j, Width: width})
+			if width64 >= 32 && width64 <= 256 {
+				stems = append(stems, Stem{E1: i, E2: j, Width: int32(width64)})
 				if len(stems) >= maxAutofitStems {
 					return stems
 				}
@@ -204,7 +239,7 @@ func (h *AutoHinter) applySnapping(points []api.Vector, origPoints []api.Vector,
 		e2 := edges[s.E2]
 
 		// Round first edge to grid
-		newPos1 := (e1.Pos + 32) & ^63
+		newPos1 := clampInt64ToInt32((int64(e1.Pos) + 32) &^ 63)
 
 		// Snap width to nearest standard width or pixel boundary
 		stdWidth := h.metrics.StandardHeight
@@ -213,10 +248,10 @@ func (h *AutoHinter) applySnapping(points []api.Vector, origPoints []api.Vector,
 		}
 
 		snappedWidth := s.Width
-		if abs(s.Width-stdWidth) < 32 {
+		if absDiff32(s.Width, stdWidth) < 32 {
 			snappedWidth = stdWidth
 		} else {
-			snappedWidth = (s.Width + 32) & ^63
+			snappedWidth = clampInt64ToInt32((int64(s.Width) + 32) &^ 63)
 		}
 
 		if snappedWidth < 64 {
@@ -225,9 +260,9 @@ func (h *AutoHinter) applySnapping(points []api.Vector, origPoints []api.Vector,
 
 		var newPos2 int32
 		if e2.Pos > e1.Pos {
-			newPos2 = newPos1 + snappedWidth
+			newPos2 = clampInt64ToInt32(int64(newPos1) + int64(snappedWidth))
 		} else {
-			newPos2 = newPos1 - snappedWidth
+			newPos2 = clampInt64ToInt32(int64(newPos1) - int64(snappedWidth))
 		}
 
 		snappedEdges[s.E1] = newPos1
@@ -239,7 +274,7 @@ func (h *AutoHinter) applySnapping(points []api.Vector, origPoints []api.Vector,
 	// 2. Snap remaining edges
 	for i, e := range edges {
 		if !edgeUsedInStem[i] {
-			snappedEdges[i] = (e.Pos + 32) & ^63
+			snappedEdges[i] = clampInt64ToInt32((int64(e.Pos) + 32) &^ 63)
 		}
 	}
 
@@ -295,10 +330,10 @@ func (h *AutoHinter) applySnapping(points []api.Vector, origPoints []api.Vector,
 		}
 		if len(touched) == 1 {
 			tIdx := touched[0]
-			delta := getCoord(points[tIdx]) - getCoord(origPoints[tIdx])
+			delta := int64(getCoord(points[tIdx])) - int64(getCoord(origPoints[tIdx]))
 			for idx := start; idx <= end; idx++ {
 				if !pointMoved[idx] {
-					setCoord(idx, getCoord(origPoints[idx])+delta)
+					setCoord(idx, clampInt64ToInt32(int64(getCoord(origPoints[idx]))+delta))
 				}
 			}
 			start = end + 1
@@ -328,13 +363,13 @@ func (h *AutoHinter) applySnapping(points []api.Vector, origPoints []api.Vector,
 			}
 			u := getCoord(origPoints[idx])
 			if u <= minOrig {
-				delta := getCoord(points[minTIdx]) - minOrig
-				setCoord(idx, u+delta)
+				delta := int64(getCoord(points[minTIdx])) - int64(minOrig)
+				setCoord(idx, clampInt64ToInt32(int64(u)+delta))
 				continue
 			}
 			if u >= maxOrig {
-				delta := getCoord(points[maxTIdx]) - maxOrig
-				setCoord(idx, u+delta)
+				delta := int64(getCoord(points[maxTIdx])) - int64(maxOrig)
+				setCoord(idx, clampInt64ToInt32(int64(u)+delta))
 				continue
 			}
 
@@ -356,11 +391,11 @@ func (h *AutoHinter) applySnapping(points []api.Vector, origPoints []api.Vector,
 			newLo := getCoord(points[loIdx])
 			newHi := getCoord(points[hiIdx])
 			if origHi == origLo {
-				setCoord(idx, u+(newLo-origLo))
+				setCoord(idx, clampInt64ToInt32(int64(u)+(int64(newLo)-int64(origLo))))
 			} else {
-				ratio := float64(u-origLo) / float64(origHi-origLo)
-				interp := float64(newLo) + ratio*float64(newHi-newLo)
-				setCoord(idx, int32(math.Round(interp)))
+				ratio := float64(int64(u)-int64(origLo)) / float64(int64(origHi)-int64(origLo))
+				interp := float64(newLo) + ratio*float64(int64(newHi)-int64(newLo))
+				setCoord(idx, clampFloat64ToInt32(math.Round(interp)))
 			}
 		}
 

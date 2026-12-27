@@ -46,30 +46,51 @@ type Bitmap struct {
 }
 
 func (b *Bitmap) GetRows() int {
+	if b == nil {
+		return 0
+	}
 	return b.Rows
 }
 
 func (b *Bitmap) GetWidth() int {
+	if b == nil {
+		return 0
+	}
 	return b.Width
 }
 
 func (b *Bitmap) GetPitch() int {
+	if b == nil {
+		return 0
+	}
 	return b.Pitch
 }
 
 func (b *Bitmap) GetBuffer() []byte {
+	if b == nil {
+		return nil
+	}
 	return b.Buffer
 }
 
 func (b *Bitmap) GetPixelMode() uint8 {
+	if b == nil {
+		return 0
+	}
 	return b.PixelMode
 }
 
 func (b *Bitmap) GetLeft() int {
+	if b == nil {
+		return 0
+	}
 	return b.Left
 }
 
 func (b *Bitmap) GetTop() int {
+	if b == nil {
+		return 0
+	}
 	return b.Top
 }
 
@@ -89,6 +110,9 @@ func (b *Bitmap) SetPlacement(left, top int) {
 }
 
 func (b *Bitmap) SetPixelMode(mode uint8) {
+	if b == nil {
+		return
+	}
 	b.PixelMode = mode
 	if mode != api.MODE_MONO {
 		b.packedMono = false

@@ -398,6 +398,7 @@ func (f *Face) applySystemGenerationPairLocked(rGen, dGen uint64) {
 	}
 	if rGen != f.lastSysRendererGen {
 		f.sizeGen++
+		f.loadedMetrics = nil
 		f.lastSysRendererGen = rGen
 	}
 	if dGen != f.lastSysDecoderGen {
@@ -433,6 +434,7 @@ func (f *Face) snapshotSystemServicesLocked() (api.GlyphRenderer, api.Rasterizer
 			} else {
 				if !sameCacheIdentity(sysRenderer, f.lastSysRenderer) || !sameCacheIdentity(sysRasterizer, f.lastSysRasterizer) {
 					f.sizeGen++
+					f.loadedMetrics = nil
 					f.lastSysRenderer = sysRenderer
 					f.lastSysRasterizer = sysRasterizer
 				}
@@ -470,6 +472,7 @@ func (f *Face) syncSystemGenerationsLocked() {
 	}
 	if !sameCacheIdentity(curRenderer, f.lastSysRenderer) || !sameCacheIdentity(curRasterizer, f.lastSysRasterizer) {
 		f.sizeGen++
+		f.loadedMetrics = nil
 		f.lastSysRenderer = curRenderer
 		f.lastSysRasterizer = curRasterizer
 	}

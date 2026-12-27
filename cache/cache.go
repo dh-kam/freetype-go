@@ -52,7 +52,7 @@ type Size struct {
 
 // Activate applies this Size's pixel dimensions to its underlying Face.
 func (s *Size) Activate() error {
-	if s == nil || s.Face == nil {
+	if s == nil || isNilFace(s.Face) {
 		return ErrNilFace
 	}
 	if s.manager != nil {
@@ -471,18 +471,59 @@ type Manager struct {
 	activeSizesIndex map[api.Face]*list.Element
 }
 
+func isNilInterface(v interface{}) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func isNilOutline(o api.Outline) bool {
+	if o == nil {
+		return true
+	}
+	if co, ok := o.(*core.Outline); ok {
+		return co == nil
+	}
+	return isNilInterface(o)
+}
+
+func isNilBitmap(b api.Bitmap) bool {
+	if b == nil {
+		return true
+	}
+	if cb, ok := b.(*core.Bitmap); ok {
+		return cb == nil
+	}
+	return isNilInterface(b)
+}
+
+func isNilFace(f api.Face) bool {
+	return isNilInterface(f)
+}
+
+func isNilGlyphSlot(s api.GlyphSlot) bool {
+	return isNilInterface(s)
+}
+
 func estimateGlyphBytes(v interface{}) int64 {
 	g, ok := v.(*Glyph)
 	if !ok || g == nil {
 		return 0
 	}
 	var total int64 = 128
-	if g.Outline != nil {
+	if !isNilOutline(g.Outline) {
 		total += int64(len(g.Outline.GetPoints())) * 8
 		total += int64(len(g.Outline.GetTags()))
 		total += int64(len(g.Outline.GetContours())) * 8
 	}
-	if g.Bitmap != nil {
+	if !isNilBitmap(g.Bitmap) {
 		total += int64(len(g.Bitmap.GetBuffer()))
 	}
 	if g.Image != nil {
@@ -503,14 +544,14 @@ func NewManager(faceCap, sizeCap, glyphCap int) *Manager {
 	m.glyphCache.setByteBudget(defaultMaxGlyphCacheBytes, defaultMaxGlyphCacheEntryBytes, estimateGlyphBytes)
 	m.faceCache.SetOnEvict(func(_ interface{}, value interface{}) {
 		face, ok := value.(api.Face)
-		if !ok || face == nil || !isComparableKey(face) {
+		if !ok || isNilFace(face) || !isComparableKey(face) {
 			return
 		}
 		m.deleteActiveSize(face, nil)
 	})
 	m.sizeCache.SetOnEvict(func(_ interface{}, value interface{}) {
 		sz, ok := value.(*Size)
-		if !ok || sz == nil || sz.Face == nil || !isComparableKey(sz.Face) {
+		if !ok || sz == nil || isNilFace(sz.Face) || !isComparableKey(sz.Face) {
 			return
 		}
 		req := sz.Request
@@ -563,7 +604,7 @@ func (m *Manager) maxActiveSizes() int {
 }
 
 func (m *Manager) getActiveSize(face api.Face) (SizeRequest, bool) {
-	if m == nil || face == nil || !isComparableKey(face) {
+	if m == nil || isNilFace(face) || !isComparableKey(face) {
 		return SizeRequest{}, false
 	}
 	m.activeSizesMu.Lock()
@@ -573,7 +614,7 @@ func (m *Manager) getActiveSize(face api.Face) (SizeRequest, bool) {
 }
 
 func (m *Manager) recordActiveSize(face api.Face, req SizeRequest) {
-	if m == nil || face == nil || !isComparableKey(face) {
+	if m == nil || isNilFace(face) || !isComparableKey(face) {
 		return
 	}
 	maxCap := m.maxActiveSizes()
@@ -618,7 +659,7 @@ func (m *Manager) recordActiveSize(face api.Face, req SizeRequest) {
 }
 
 func (m *Manager) deleteActiveSize(face api.Face, matchReq *SizeRequest) {
-	if m == nil || face == nil || !isComparableKey(face) {
+	if m == nil || isNilFace(face) || !isComparableKey(face) {
 		return
 	}
 	m.activeSizesMu.Lock()
@@ -647,14 +688,14 @@ func (m *Manager) LookupFace(id FaceID) (api.Face, bool) {
 		return nil, false
 	}
 	face, ok := val.(api.Face)
-	if !ok || face == nil {
+	if !ok || isNilFace(face) {
 		return nil, false
 	}
 	return face, true
 }
 
 func (m *Manager) AddFace(id FaceID, face api.Face) {
-	if m == nil || face == nil {
+	if m == nil || isNilFace(face) {
 		return
 	}
 	m.faceCache.Add(id, face)
@@ -680,7 +721,7 @@ func (m *Manager) LookupFaceOrLoad(id FaceID, requester FaceRequester) (api.Face
 	if err != nil {
 		return nil, err
 	}
-	if face == nil {
+	if isNilFace(face) {
 		return nil, ErrNilFace
 	}
 	m.AddFace(id, face)
@@ -696,7 +737,7 @@ func (m *Manager) LookupSize(req SizeRequest) (*Size, bool) {
 		return nil, false
 	}
 	sz, ok := val.(*Size)
-	if !ok || sz == nil {
+	if !ok || sz == nil || isNilFace(sz.Face) {
 		return nil, false
 	}
 	cp := *sz
@@ -704,7 +745,7 @@ func (m *Manager) LookupSize(req SizeRequest) (*Size, bool) {
 }
 
 func (m *Manager) AddSize(req SizeRequest, size *Size) {
-	if m == nil || size == nil || size.Face == nil {
+	if m == nil || size == nil || isNilFace(size.Face) {
 		return
 	}
 	cp := *size
@@ -713,7 +754,7 @@ func (m *Manager) AddSize(req SizeRequest, size *Size) {
 }
 
 func (m *Manager) ensureFaceSizeLocked(face api.Face, req SizeRequest) error {
-	if face == nil {
+	if isNilFace(face) {
 		return ErrNilFace
 	}
 	comparableFace := isComparableKey(face)
@@ -743,10 +784,10 @@ func (m *Manager) LookupSizeOrCreate(req SizeRequest, face api.Face) (*Size, err
 
 	if size, ok := m.LookupSize(req); ok {
 		targetFace := size.Face
-		if targetFace == nil {
+		if isNilFace(targetFace) {
 			targetFace = face
 		}
-		if targetFace != nil {
+		if !isNilFace(targetFace) {
 			if err := m.ensureFaceSizeLocked(targetFace, req); err != nil {
 				return nil, err
 			}
@@ -797,20 +838,20 @@ func (m *Manager) resolveSizeForGlyphLocked(sizeID interface{}, fallbackFace api
 	case *Size:
 		if s != nil {
 			f := s.Face
-			if f == nil {
+			if isNilFace(f) {
 				f = fallbackFace
 			}
 			return f, s.Request, true
 		}
 	case Size:
 		f := s.Face
-		if f == nil {
+		if isNilFace(f) {
 			f = fallbackFace
 		}
 		return f, s.Request, true
 	case SizeRequest:
 		f := fallbackFace
-		if cached, ok := m.LookupSize(s); ok && f == nil {
+		if cached, ok := m.LookupSize(s); ok && isNilFace(f) {
 			f = cached.Face
 		}
 		return f, s, true
@@ -818,7 +859,7 @@ func (m *Manager) resolveSizeForGlyphLocked(sizeID interface{}, fallbackFace api
 		if val, ok := m.sizeCache.Get(sizeID); ok {
 			if cached, ok := val.(*Size); ok && cached != nil {
 				f := cached.Face
-				if f == nil {
+				if isNilFace(f) {
 					f = fallbackFace
 				}
 				return f, cached.Request, true
@@ -831,7 +872,7 @@ func (m *Manager) resolveSizeForGlyphLocked(sizeID interface{}, fallbackFace api
 // LookupGlyphForSize loads or returns a cached glyph for a specific cached Size,
 // guaranteeing that the Size's pixel dimensions are active on its Face before loading.
 func (m *Manager) LookupGlyphForSize(size *Size, glyphIndex int, loadFlags int) (*Glyph, error) {
-	if m == nil || size == nil || size.Face == nil {
+	if m == nil || size == nil || isNilFace(size.Face) {
 		return nil, ErrNilSize
 	}
 	return m.LookupGlyphOrLoad(GlyphRequest{
@@ -858,7 +899,7 @@ func (m *Manager) LookupGlyphOrLoad(req GlyphRequest, face api.Face) (*Glyph, er
 	}
 
 	resolvedFace, sizeReq, hasSizeReq := m.resolveSizeForGlyphLocked(req.SizeID, face)
-	if resolvedFace == nil {
+	if isNilFace(resolvedFace) {
 		return nil, ErrNilFace
 	}
 	if hasSizeReq && (sizeReq.Width > 0 || sizeReq.Height > 0) {
@@ -881,13 +922,10 @@ func (m *Manager) LookupGlyphOrLoad(req GlyphRequest, face api.Face) (*Glyph, er
 }
 
 func cloneOutline(outline api.Outline) api.Outline {
-	if outline == nil {
+	if isNilOutline(outline) {
 		return nil
 	}
 	if co, ok := outline.(*core.Outline); ok {
-		if co == nil {
-			return nil
-		}
 		return co.Clone()
 	}
 	return &core.Outline{
@@ -899,13 +937,10 @@ func cloneOutline(outline api.Outline) api.Outline {
 }
 
 func cloneBitmap(bitmap api.Bitmap) api.Bitmap {
-	if bitmap == nil {
+	if isNilBitmap(bitmap) {
 		return nil
 	}
 	if cb, ok := bitmap.(*core.Bitmap); ok {
-		if cb == nil {
-			return nil
-		}
 		return cb.Clone()
 	}
 	cp := &core.Bitmap{
@@ -934,7 +969,7 @@ func cloneImage(img *api.Image) *api.Image {
 
 func glyphFromSlot(face api.Face, glyphIndex int, slot api.GlyphSlot) *Glyph {
 	glyph := &Glyph{}
-	if slot != nil {
+	if !isNilGlyphSlot(slot) {
 		glyph.Outline = cloneOutline(slot.GetOutline())
 		glyph.Bitmap = cloneBitmap(slot.GetBitmap())
 		glyph.Image = cloneImage(slot.GetImage())
@@ -944,7 +979,7 @@ func glyphFromSlot(face api.Face, glyphIndex int, slot api.GlyphSlot) *Glyph {
 			glyph.Advance.X = metrics.HoriAdvance
 		}
 	}
-	if !glyph.HasMetrics && face != nil {
+	if !glyph.HasMetrics && !isNilFace(face) {
 		if advance, _, err := face.GetGlyphMetrics(glyphIndex); err == nil {
 			glyph.Advance.X = advance
 		}

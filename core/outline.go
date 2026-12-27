@@ -20,6 +20,9 @@ const (
 )
 
 func (o *Outline) GetPoints() []api.Vector {
+	if o == nil {
+		return nil
+	}
 	return o.Points
 }
 
@@ -37,14 +40,23 @@ func (o *Outline) Clone() *Outline {
 }
 
 func (o *Outline) GetTags() []byte {
+	if o == nil {
+		return nil
+	}
 	return o.Tags
 }
 
 func (o *Outline) GetContours() []int {
+	if o == nil {
+		return nil
+	}
 	return o.Contours
 }
 
 func (o *Outline) GetFlags() int {
+	if o == nil {
+		return 0
+	}
 	return o.Flags
 }
 

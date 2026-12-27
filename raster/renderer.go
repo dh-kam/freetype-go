@@ -730,14 +730,14 @@ func cloneOutlineWithF26Dot6MidpointsAndShift(outline api.Outline, reqPointCount
 			}
 			iStart = 0
 		}
-		newPts = append(newPts, api.Vector{X: first.X + dx26, Y: first.Y + dy26})
+		newPts = append(newPts, api.Vector{X: satAddInt32(first.X, dx26), Y: satAddInt32(first.Y, dy26)})
 		newTags = append(newTags, tagOnCurve)
 
 		for k := iStart; k < n; k++ {
 			idx := start + k
 			p := pts[idx]
 			if isOn(idx) {
-				newPts = append(newPts, api.Vector{X: p.X + dx26, Y: p.Y + dy26})
+				newPts = append(newPts, api.Vector{X: satAddInt32(p.X, dx26), Y: satAddInt32(p.Y, dy26)})
 				newTags = append(newTags, tags[idx])
 				continue
 			}
@@ -747,9 +747,9 @@ func cloneOutlineWithF26Dot6MidpointsAndShift(outline api.Outline, reqPointCount
 				p2 := pts[idx2]
 				p3 := pts[idx3]
 				newPts = append(newPts,
-					api.Vector{X: p.X + dx26, Y: p.Y + dy26},
-					api.Vector{X: p2.X + dx26, Y: p2.Y + dy26},
-					api.Vector{X: p3.X + dx26, Y: p3.Y + dy26},
+					api.Vector{X: satAddInt32(p.X, dx26), Y: satAddInt32(p.Y, dy26)},
+					api.Vector{X: satAddInt32(p2.X, dx26), Y: satAddInt32(p2.Y, dy26)},
+					api.Vector{X: satAddInt32(p3.X, dx26), Y: satAddInt32(p3.Y, dy26)},
 				)
 				newTags = append(newTags, tags[idx], tags[idx2], tags[idx3])
 				k += 2
@@ -759,8 +759,8 @@ func cloneOutlineWithF26Dot6MidpointsAndShift(outline api.Outline, reqPointCount
 			np := pts[nextIdx]
 			if isOn(nextIdx) {
 				newPts = append(newPts,
-					api.Vector{X: p.X + dx26, Y: p.Y + dy26},
-					api.Vector{X: np.X + dx26, Y: np.Y + dy26},
+					api.Vector{X: satAddInt32(p.X, dx26), Y: satAddInt32(p.Y, dy26)},
+					api.Vector{X: satAddInt32(np.X, dx26), Y: satAddInt32(np.Y, dy26)},
 				)
 				newTags = append(newTags, tags[idx], tags[nextIdx])
 				k++
@@ -770,8 +770,8 @@ func cloneOutlineWithF26Dot6MidpointsAndShift(outline api.Outline, reqPointCount
 					Y: mid(p.Y, np.Y),
 				}
 				newPts = append(newPts,
-					api.Vector{X: p.X + dx26, Y: p.Y + dy26},
-					api.Vector{X: mp.X + dx26, Y: mp.Y + dy26},
+					api.Vector{X: satAddInt32(p.X, dx26), Y: satAddInt32(p.Y, dy26)},
+					api.Vector{X: satAddInt32(mp.X, dx26), Y: satAddInt32(mp.Y, dy26)},
 				)
 				newTags = append(newTags, tags[idx], tagOnCurve)
 			}
@@ -788,6 +788,17 @@ func cloneOutlineWithF26Dot6MidpointsAndShift(outline api.Outline, reqPointCount
 	}
 }
 
+func satAddInt32(a, b int32) int32 {
+	sum := int64(a) + int64(b)
+	if sum > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if sum < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(sum)
+}
+
 func cloneOutlineWithShift(outline api.Outline, dx26, dy26 int32) *core.Outline {
 	pts := outline.GetPoints()
 	shifted := &core.Outline{
@@ -798,8 +809,8 @@ func cloneOutlineWithShift(outline api.Outline, dx26, dy26 int32) *core.Outline 
 	}
 	for i, p := range pts {
 		shifted.Points[i] = api.Vector{
-			X: p.X + dx26,
-			Y: p.Y + dy26,
+			X: satAddInt32(p.X, dx26),
+			Y: satAddInt32(p.Y, dy26),
 		}
 	}
 	return shifted

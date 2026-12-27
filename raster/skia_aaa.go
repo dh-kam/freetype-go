@@ -22,6 +22,22 @@ type skAAABlitter struct {
 	rleMinX  int
 	rleMaxX  int
 	rleAlpha []uint8
+
+	// Reusable scratch buffers for skBlitAAATrapezoidRow when length > 32.
+	blitAlphas     []uint8
+	blitTempAlphas []uint8
+}
+
+func skChargeWorkOps(workOps *int, length int) bool {
+	if workOps == nil {
+		return true
+	}
+	cost := (length + 7) >> 3
+	if cost < 1 {
+		cost = 1
+	}
+	*workOps += cost
+	return *workOps <= maxSkiaWalkOps
 }
 
 func skSnapAlpha(a uint8) uint8 {
@@ -342,9 +358,12 @@ func skBlitTwoAlphas(blitter *skAAABlitter, y, x int, a1, a2, fullAlpha uint8, m
 	}
 }
 
-func skBlitFullAlpha(blitter *skAAABlitter, y, x, length int, fullAlpha uint8, maskRow []byte, noRealBlitter bool) {
+func skBlitFullAlpha(blitter *skAAABlitter, y, x, length int, fullAlpha uint8, maskRow []byte, noRealBlitter bool, workOps *int) bool {
 	if length <= 0 {
-		return
+		return true
+	}
+	if !skChargeWorkOps(workOps, length) {
+		return false
 	}
 	if blitter.isUsingMask {
 		if maskRow != nil {
@@ -360,26 +379,30 @@ func skBlitFullAlpha(blitter *skAAABlitter, y, x, length int, fullAlpha uint8, m
 				skSafelyAddAlpha(&maskRow[i], fullAlpha)
 			}
 		}
-		return
+		return true
 	}
 	if fullAlpha == 0xFF && !noRealBlitter {
 		blitter.realBlitH(x, y, length)
 	} else {
 		blitter.rleAddSpan(x, y, length, fullAlpha)
 	}
+	return true
 }
 
-func skBlitAAATrapezoidRow(blitter *skAAABlitter, y int, ul, ur, ll, lr, lDY, rDY int32, fullAlpha uint8, maskRow []byte, noRealBlitter bool) {
+func skBlitAAATrapezoidRow(blitter *skAAABlitter, y int, ul, ur, ll, lr, lDY, rDY int32, fullAlpha uint8, maskRow []byte, noRealBlitter bool, workOps *int) bool {
 	L := skFixedFloorToInt(ul)
 	R := skFixedCeilToInt(lr)
 	length := R - L
 	if length <= 0 {
-		return
+		return true
+	}
+	if !skChargeWorkOps(workOps, length) {
+		return false
 	}
 	if length == 1 {
 		alpha := skTrapezoidToAlpha(ur-ul, lr-ll)
 		skBlitSingleAlpha(blitter, y, L, alpha, fullAlpha, maskRow, noRealBlitter)
-		return
+		return true
 	}
 
 	var stackAlphas [32]uint8
@@ -389,8 +412,12 @@ func skBlitAAATrapezoidRow(blitter *skAAABlitter, y int, ul, ur, ll, lr, lDY, rD
 		alphas = stackAlphas[:length]
 		tempAlphas = stackTemp[:length]
 	} else {
-		alphas = make([]uint8, length)
-		tempAlphas = make([]uint8, length)
+		if cap(blitter.blitAlphas) < length {
+			blitter.blitAlphas = make([]uint8, length)
+			blitter.blitTempAlphas = make([]uint8, length)
+		}
+		alphas = blitter.blitAlphas[:length]
+		tempAlphas = blitter.blitTempAlphas[:length]
 	}
 	for i := 0; i < length; i++ {
 		alphas[i] = fullAlpha
@@ -463,18 +490,19 @@ func skBlitAAATrapezoidRow(blitter *skAAABlitter, y int, ul, ur, ll, lr, lDY, rD
 				}
 			}
 		}
-		return
+		return true
 	}
 	if fullAlpha == 0xFF && !noRealBlitter {
 		blitter.realBlitAntiH(L, y, alphas)
 	} else {
 		blitter.rleAddSlice(L, y, alphas)
 	}
+	return true
 }
 
-func skBlitTrapezoidRow(blitter *skAAABlitter, y int, ul, ur, ll, lr, lDY, rDY int32, fullAlpha uint8, maskRow []byte, noRealBlitter bool) {
+func skBlitTrapezoidRow(blitter *skAAABlitter, y int, ul, ur, ll, lr, lDY, rDY int32, fullAlpha uint8, maskRow []byte, noRealBlitter bool, workOps *int) bool {
 	if ul > ur {
-		return
+		return true
 	}
 	if ll > lr {
 		mid := skApproxIntersection(ul, ll, ur, lr)
@@ -482,7 +510,7 @@ func skBlitTrapezoidRow(blitter *skAAABlitter, y int, ul, ur, ll, lr, lDY, rDY i
 		lr = mid
 	}
 	if ul == ur && ll == lr {
-		return
+		return true
 	}
 	if ul > ll {
 		ul, ll = ll, ul
@@ -506,11 +534,15 @@ func skBlitTrapezoidRow(blitter *skAAABlitter, y int, ul, ur, ll, lr, lDY, rDY i
 				a2 := fullAlpha - skPartialTriangleToAlpha(second, lDY)
 				skBlitTwoAlphas(blitter, y, skFixedFloorToInt(ul), a1, a2, fullAlpha, maskRow, noRealBlitter)
 			} else {
-				skBlitAAATrapezoidRow(blitter, y, ul, joinLeft, ll, joinLeft, lDY, skMaxS32, fullAlpha, maskRow, noRealBlitter)
+				if !skBlitAAATrapezoidRow(blitter, y, ul, joinLeft, ll, joinLeft, lDY, skMaxS32, fullAlpha, maskRow, noRealBlitter, workOps) {
+					return false
+				}
 			}
 		}
 		if joinLeft < joinRite {
-			skBlitFullAlpha(blitter, y, skFixedFloorToInt(joinLeft), skFixedFloorToInt(joinRite-joinLeft), fullAlpha, maskRow, noRealBlitter)
+			if !skBlitFullAlpha(blitter, y, skFixedFloorToInt(joinLeft), skFixedFloorToInt(joinRite-joinLeft), fullAlpha, maskRow, noRealBlitter, workOps) {
+				return false
+			}
 		}
 		if lr > joinRite {
 			length := skFixedCeilToInt(lr - joinRite)
@@ -524,12 +556,17 @@ func skBlitTrapezoidRow(blitter *skAAABlitter, y int, ul, ur, ll, lr, lDY, rDY i
 				a2 := skPartialTriangleToAlpha(second, rDY)
 				skBlitTwoAlphas(blitter, y, skFixedFloorToInt(joinRite), a1, a2, fullAlpha, maskRow, noRealBlitter)
 			} else {
-				skBlitAAATrapezoidRow(blitter, y, joinRite, ur, joinRite, lr, skMaxS32, rDY, fullAlpha, maskRow, noRealBlitter)
+				if !skBlitAAATrapezoidRow(blitter, y, joinRite, ur, joinRite, lr, skMaxS32, rDY, fullAlpha, maskRow, noRealBlitter, workOps) {
+					return false
+				}
 			}
 		}
 	} else {
-		skBlitAAATrapezoidRow(blitter, y, ul, ur, ll, lr, lDY, rDY, fullAlpha, maskRow, noRealBlitter)
+		if !skBlitAAATrapezoidRow(blitter, y, ul, ur, ll, lr, lDY, rDY, fullAlpha, maskRow, noRealBlitter, workOps) {
+			return false
+		}
 	}
+	return true
 }
 
 func skCompareAnalyticEdges(a, b *skAnalyticEdge) bool {
@@ -801,7 +838,7 @@ func skAAAWalkEdges(
 				noReal := fullAlpha == 0xFF &&
 					(skPrevRiteTooClose(prevRite, left, leftE.fX) ||
 						skEdgesTooClose(currE, currE.fNext, nextY))
-				skBlitTrapezoidRow(
+				if !skBlitTrapezoidRow(
 					blitter,
 					skFixedFloorToInt(y),
 					left,
@@ -813,10 +850,16 @@ func skAAAWalkEdges(
 					fullAlpha,
 					maskRow,
 					noReal,
-				)
+					&workOps,
+				) {
+					return ErrSkiaWorkLimit
+				}
 				maxRite := rite
-				if currE.fX > maxRite {
-					maxRite = currE.fX
+				if nextRite > maxRite {
+					maxRite = nextRite
+				}
+				if maxRite > rightClip {
+					maxRite = rightClip
 				}
 				prevRite = skFixedCeilToInt(maxRite)
 			} else {
@@ -874,7 +917,7 @@ func skAAAWalkEdges(
 				nextLeft = leftClip
 			}
 			noReal := fullAlpha == 0xFF && skEdgesTooClose(leftE.fPrev, leftE, nextY)
-			skBlitTrapezoidRow(
+			if !skBlitTrapezoidRow(
 				blitter,
 				skFixedFloorToInt(y),
 				left,
@@ -886,7 +929,10 @@ func skAAAWalkEdges(
 				fullAlpha,
 				maskRow,
 				noReal,
-			)
+				&workOps,
+			) {
+				return ErrSkiaWorkLimit
+			}
 		}
 
 		y = nextY
@@ -1406,14 +1452,14 @@ func skAAAWalkConvexEdges(
 	startY, stopY int,
 	leftBound, riteBound int32,
 	isUsingMask bool,
-) {
+) error {
 	leftE := prevHead.fNext
 	if leftE == nil || leftE.fUpperY == skMaxS32 {
-		return
+		return nil
 	}
 	riteE := leftE.fNext
 	if riteE == nil || riteE.fUpperY == skMaxS32 {
-		return
+		return nil
 	}
 	currE := riteE.fNext
 
@@ -1422,22 +1468,35 @@ func skAAAWalkConvexEdges(
 		y = riteE.fUpperY
 	}
 	stopYFixed := skIntToFixed(stopY)
+	workOps := 0
 
 	for {
+		workOps++
+		if workOps > maxSkiaWalkOps {
+			return ErrSkiaWorkLimit
+		}
 		for leftE.fLowerY <= y || riteE.fLowerY <= y {
 			for leftE.fLowerY <= y {
+				workOps++
+				if workOps > maxSkiaWalkOps {
+					return ErrSkiaWorkLimit
+				}
 				if !leftE.update(y) {
 					if currE == nil || currE.fUpperY == skMaxS32 || skFixedFloorToInt(currE.fUpperY) >= stopY {
-						return
+						return nil
 					}
 					leftE = currE
 					currE = currE.fNext
 				}
 			}
 			for riteE.fLowerY <= y {
+				workOps++
+				if workOps > maxSkiaWalkOps {
+					return ErrSkiaWorkLimit
+				}
 				if !riteE.update(y) {
 					if currE == nil || currE.fUpperY == skMaxS32 || skFixedFloorToInt(currE.fUpperY) >= stopY {
-						return
+						return nil
 					}
 					riteE = currE
 					currE = currE.fNext
@@ -1496,6 +1555,9 @@ func skAAAWalkConvexEdges(
 
 			if fullRite >= fullLeft {
 				if partialTop > 0 {
+					if !skChargeWorkOps(&workOps, fullRite-fullLeft) {
+						return ErrSkiaWorkLimit
+					}
 					if partialLeft > 0 {
 						blitter.convexBlitAntiHSingle(fullLeft-1, fullTop-1, skFixedToAlpha(skFixedMul(partialTop, partialLeft)))
 					}
@@ -1511,6 +1573,9 @@ func skAAAWalkConvexEdges(
 						skFixedToAlpha(partialLeft), skFixedToAlpha(partialRite))
 				}
 				if partialBot > 0 {
+					if !skChargeWorkOps(&workOps, fullRite-fullLeft) {
+						return ErrSkiaWorkLimit
+					}
 					if partialLeft > 0 {
 						blitter.convexBlitAntiHSingle(fullLeft-1, fullBot, skFixedToAlpha(skFixedMul(partialBot, partialLeft)))
 					}
@@ -1559,9 +1624,11 @@ func skAAAWalkConvexEdges(
 					dY := nextY - y
 					nextLeft := skClampFixed(sk32SatAdd(left, skFixedMul(dLeft, dY)), minX, maxX)
 					nextRite := skClampFixed(sk32SatAdd(rite, skFixedMul(dRite, dY)), minX, maxX)
-					skBlitTrapezoidRow(blitter, skFixedFloorToInt(y),
+					if !skBlitTrapezoidRow(blitter, skFixedFloorToInt(y),
 						left&kSnapMask, rite&kSnapMask, nextLeft&kSnapMask, nextRite&kSnapMask,
-						leftE.fDY, riteE.fDY, skGetPartialAlphaFixed(0xFF, dY), maskRow, false)
+						leftE.fDY, riteE.fDY, skGetPartialAlphaFixed(0xFF, dY), maskRow, false, &workOps) {
+						return ErrSkiaWorkLimit
+					}
 					blitter.flushIfYChanged(y, nextY)
 					left = nextLeft
 					rite = nextRite
@@ -1575,9 +1642,11 @@ func skAAAWalkConvexEdges(
 					nextY := y + skFixed1
 					nextLeft := skClampFixed(sk32SatAdd(left, dLeft), minX, maxX)
 					nextRite := skClampFixed(sk32SatAdd(rite, dRite), minX, maxX)
-					skBlitTrapezoidRow(blitter, skFixedFloorToInt(y),
+					if !skBlitTrapezoidRow(blitter, skFixedFloorToInt(y),
 						left&kSnapMask, rite&kSnapMask, nextLeft&kSnapMask, nextRite&kSnapMask,
-						leftE.fDY, riteE.fDY, 0xFF, maskRow, false)
+						leftE.fDY, riteE.fDY, 0xFF, maskRow, false, &workOps) {
+						return ErrSkiaWorkLimit
+					}
 					blitter.flushIfYChanged(y, nextY)
 					left = nextLeft
 					rite = nextRite
@@ -1591,9 +1660,11 @@ func skAAAWalkConvexEdges(
 			dY := localBotFixed - y
 			nextLeft := skClampFixed(sk32SatAdd(left, skFixedMul(dLeft, dY)), minX, maxX)
 			nextRite := skClampFixed(sk32SatAdd(rite, skFixedMul(dRite, dY)), minX, maxX)
-			skBlitTrapezoidRow(blitter, skFixedFloorToInt(y),
+			if !skBlitTrapezoidRow(blitter, skFixedFloorToInt(y),
 				left&kSnapMask, rite&kSnapMask, nextLeft&kSnapMask, nextRite&kSnapMask,
-				leftE.fDY, riteE.fDY, skGetPartialAlphaFixed(0xFF, dY), maskRow, false)
+				leftE.fDY, riteE.fDY, skGetPartialAlphaFixed(0xFF, dY), maskRow, false, &workOps) {
+				return ErrSkiaWorkLimit
+			}
 			blitter.flushIfYChanged(y, localBotFixed)
 			left = nextLeft - kSnapHalf
 			rite = nextRite - kSnapHalf
@@ -1605,4 +1676,5 @@ func skAAAWalkConvexEdges(
 		leftE.fY = y
 		riteE.fY = y
 	}
+	return nil
 }

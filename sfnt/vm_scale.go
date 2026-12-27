@@ -158,6 +158,19 @@ func cloneTwilightZone(src truetype.Zone) truetype.Zone {
 	return dst
 }
 
+func clearTwilightZone(dst *truetype.Zone) {
+	if dst == nil {
+		return
+	}
+	clear(dst.Points)
+	clear(dst.OriginalPoints)
+	clear(dst.UnscaledOriginalPoints)
+	clear(dst.TouchedX)
+	clear(dst.TouchedY)
+	clear(dst.Tags)
+	dst.Contours = nil
+}
+
 func copyIntoTwilightZone(dst *truetype.Zone, src truetype.Zone) {
 	if dst == nil {
 		return
@@ -434,12 +447,25 @@ func cloneVectors(points []api.Vector) []api.Vector {
 	return append([]api.Vector(nil), points...)
 }
 
+const defaultGlyphInstructionBudget = 1_000_000
+
 func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadFlags int, unscaledOriginalPoints []api.Vector, isComposite bool) error {
+	return f.runGlyphProgramWithContext(outline, instructions, loadFlags, unscaledOriginalPoints, isComposite, nil, nil)
+}
+
+func (f *Face) runGlyphProgramWithBudget(outline *core.Outline, instructions []byte, loadFlags int, unscaledOriginalPoints []api.Vector, isComposite bool, budget *int) error {
+	return f.runGlyphProgramWithContext(outline, instructions, loadFlags, unscaledOriginalPoints, isComposite, budget, nil)
+}
+
+func (f *Face) runGlyphProgramWithContext(outline *core.Outline, instructions []byte, loadFlags int, unscaledOriginalPoints []api.Vector, isComposite bool, budget *int, ctx *glyphLoadContext) error {
 	if outline == nil || len(instructions) == 0 {
 		return nil
 	}
 	if f.hasPrepGS && (f.prepGS.InstructControl&0x01) != 0 {
 		return nil
+	}
+	if budget != nil && *budget <= 0 {
+		return truetype.ErrInstructionBudgetExceeded
 	}
 
 	points := make([]api.Vector, len(outline.Points))
@@ -463,8 +489,20 @@ func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadF
 		copy(originalPoints, points)
 	}
 
-	vm := f.getVM()
-	defer vm.Free()
+	var vm *truetype.ExecutionEnv
+	reused := false
+	if ctx != nil {
+		if ctx.vm == nil {
+			ctx.vm = f.getVM()
+		} else {
+			ctx.vm.ResetRunState()
+			reused = true
+		}
+		vm = ctx.vm
+	} else {
+		vm = f.getVM()
+		defer vm.Free()
+	}
 	if f.hasPrepGS {
 		if f.prepGS.InstructControl&0x02 == 0 {
 			*vm.GS = f.prepGS
@@ -486,7 +524,15 @@ func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadF
 	vm.DisallowFunctionDefs = true
 	copyIntoVMcvt(vm, f.scaledCVT)
 	if len(f.prepStorage) > 0 {
-		copy(vm.Storage, f.prepStorage)
+		n := copy(vm.Storage, f.prepStorage)
+		if reused && n < len(vm.Storage) {
+			clear(vm.Storage[n:])
+		}
+	} else if reused {
+		clear(vm.Storage)
+	}
+	if reused {
+		clearTwilightZone(&vm.Zones[0])
 	}
 	copyIntoTwilightZone(&vm.Zones[0], f.prepTwilight)
 	tags := append([]byte{}, outline.Tags...)
@@ -516,8 +562,11 @@ func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadF
 	vm.RP0 = 0
 	vm.RP1 = 0
 	vm.RP2 = 0
+	if budget == nil {
+		vm.InstructionBudget = 0
+	}
 
-	if err := vm.Run(); err != nil {
+	if err := runVMWithBudget(vm, budget); err != nil {
 		return err
 	}
 
@@ -527,6 +576,24 @@ func (f *Face) runGlyphProgram(outline *core.Outline, instructions []byte, loadF
 		copy(outline.Tags, vm.Zones[1].Tags)
 	}
 	return nil
+}
+
+func runVMWithBudget(vm *truetype.ExecutionEnv, budget *int) error {
+	if budget == nil {
+		return vm.Run()
+	}
+	if *budget <= 0 {
+		return truetype.ErrInstructionBudgetExceeded
+	}
+	vm.InstructionBudget = *budget
+	err := vm.Run()
+	used := vm.StepsExecuted()
+	if used >= *budget || errors.Is(err, truetype.ErrInstructionBudgetExceeded) {
+		*budget = 0
+	} else if used > 0 {
+		*budget -= used
+	}
+	return err
 }
 
 func roundOutlinePhantomPoints(points []api.Vector) {

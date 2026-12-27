@@ -7,6 +7,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/dh-kam/freetype-go/api"
 	"github.com/dh-kam/freetype-go/core"
@@ -39,6 +40,8 @@ const (
 	maxBDFProperties       = 4096
 	maxBDFNameBytes        = 4096
 	maxBDFStringBytes      = 4 << 20
+	minBDFMetricValue      = -32768
+	maxBDFMetricValue      = 32767
 )
 
 // ParseBDF parses a BDF font from the provided reader.
@@ -147,7 +150,10 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 					}
 					fbbx[i] = val
 				}
-				if ok {
+				if ok && fbbx[0] >= 0 && fbbx[0] <= maxBDFBitmapDimension &&
+					fbbx[1] >= 0 && fbbx[1] <= maxBDFBitmapDimension &&
+					fbbx[2] >= minBDFMetricValue && fbbx[2] <= maxBDFMetricValue &&
+					fbbx[3] >= minBDFMetricValue && fbbx[3] <= maxBDFMetricValue {
 					bdf.FontBBX = fbbx
 				}
 			}
@@ -188,21 +194,32 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 			if currentGlyph == nil {
 				return nil, fmt.Errorf("BDF ENCODING outside STARTCHAR")
 			}
-			if len(fields) > 1 {
-				enc, err := strconv.Atoi(fields[1])
-				if err != nil {
-					return nil, fmt.Errorf("invalid BDF ENCODING %q: %w", fields[1], err)
-				}
-				currentGlyph.Encoding = enc
+			if len(fields) < 2 {
+				return nil, fmt.Errorf("invalid BDF ENCODING entry")
 			}
+			enc, err := strconv.Atoi(fields[1])
+			if err != nil {
+				return nil, fmt.Errorf("invalid BDF ENCODING %q: %w", fields[1], err)
+			}
+			if enc < -1 || enc > int(unicode.MaxRune) {
+				return nil, fmt.Errorf("BDF ENCODING %d out of bounds", enc)
+			}
+			currentGlyph.Encoding = enc
 		case "DWIDTH":
-			if currentGlyph != nil && len(fields) >= 3 {
+			if currentGlyph != nil {
+				if len(fields) < 3 {
+					return nil, fmt.Errorf("invalid BDF DWIDTH entry")
+				}
 				dx, errX := strconv.Atoi(fields[1])
 				dy, errY := strconv.Atoi(fields[2])
-				if errX == nil && errY == nil {
-					currentGlyph.DWidth = [2]int{dx, dy}
-					currentGlyph.HasDWidth = true
+				if errX != nil || errY != nil {
+					return nil, fmt.Errorf("invalid BDF DWIDTH values %q %q", fields[1], fields[2])
 				}
+				if dx < minBDFMetricValue || dx > maxBDFMetricValue || dy < minBDFMetricValue || dy > maxBDFMetricValue {
+					return nil, fmt.Errorf("BDF DWIDTH (%d, %d) out of bounds", dx, dy)
+				}
+				currentGlyph.DWidth = [2]int{dx, dy}
+				currentGlyph.HasDWidth = true
 			}
 		case "BBX":
 			if currentGlyph == nil {
@@ -222,8 +239,12 @@ func ParseBDF(r io.Reader) (*BDF, error) {
 				currentGlyph.BBX[i] = val
 			}
 			w, h := currentGlyph.BBX[0], currentGlyph.BBX[1]
+			xOff, yOff := currentGlyph.BBX[2], currentGlyph.BBX[3]
 			if w < 0 || h < 0 || w > maxBDFBitmapDimension || h > maxBDFBitmapDimension {
 				return nil, fmt.Errorf("BDF BBX dimensions %dx%d out of bounds", w, h)
+			}
+			if xOff < minBDFMetricValue || xOff > maxBDFMetricValue || yOff < minBDFMetricValue || yOff > maxBDFMetricValue {
+				return nil, fmt.Errorf("BDF BBX offsets (%d, %d) out of bounds", xOff, yOff)
 			}
 			glyphBytes := uint64(w) * uint64(h)
 			if glyphBytes > maxBDFBitmapPixels {

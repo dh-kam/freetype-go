@@ -13,7 +13,10 @@ import (
 // the maximum allowed profile sample budget.
 var ErrMonoProfileOverflow = errors.New("raster: mono profile sample limit exceeded")
 
-const maxMonoProfileSamples = 4 << 20 // 4,194,304 int64 samples (~32 MiB)
+const (
+	maxMonoProfileSamples = 4 << 20 // 4,194,304 int64 samples (~32 MiB)
+	monoProfileOverhead   = 12      // fixed per-profile budget overhead (~96 bytes)
+)
 
 // FreeType-compatible outline flags used by the monochrome B&W scan converter.
 const (
@@ -42,10 +45,13 @@ type monoProfile struct {
 
 	// start is the lowest scanline index (inclusive) after finalization.
 	// During recording of a descending profile, start holds the highest scanline
-	// index and xs is stored top-to-bottom; finalizeProfile reverses xs so
-	// xs[y-start] always gives the intersection X at scanline y.
-	start int
-	xs    []int64
+	// index and samples are stored top-to-bottom in monoWorker.sampleSlab[offset:offset+count];
+	// finishContour reverses them and renderPass binds xs so xs[y-start] always
+	// gives the intersection X at scanline y.
+	start  int
+	offset int
+	count  int
+	xs     []int64
 
 	// nextLink points to the next profile in contour order (at the top of a
 	// Flow_Up profile, or at the bottom of a Flow_Down profile).
@@ -95,9 +101,23 @@ type monoWorker struct {
 	curProfile      *monoProfile
 	contourProfiles []*monoProfile
 	profiles        []*monoProfile
+	sampleSlab      []int64
+	profileChunk    []monoProfile
+	profileChunkPos int
 	totalSamples    int
 	maxSamples      int
 	overflow        bool
+}
+
+func (w *monoWorker) allocProfile() *monoProfile {
+	const chunkSize = 256
+	if w.profileChunkPos >= len(w.profileChunk) {
+		w.profileChunk = make([]monoProfile, chunkSize)
+		w.profileChunkPos = 0
+	}
+	p := &w.profileChunk[w.profileChunkPos]
+	w.profileChunkPos++
+	return p
 }
 
 func (w *monoWorker) sampleLimit() int {
@@ -250,6 +270,9 @@ func (w *monoWorker) outlinePoint(pt api.Vector, flipped bool) monoPoint {
 
 func (w *monoWorker) renderPass(outline api.Outline, flipped bool) error {
 	w.profiles = w.profiles[:0]
+	w.sampleSlab = w.sampleSlab[:0]
+	w.profileChunk = nil
+	w.profileChunkPos = 0
 	w.totalSamples = 0
 	w.overflow = false
 	var maxScanline int
@@ -270,6 +293,9 @@ func (w *monoWorker) renderPass(outline api.Outline, flipped bool) error {
 	}
 	if len(w.profiles) == 0 {
 		return nil
+	}
+	for _, p := range w.profiles {
+		p.xs = w.sampleSlab[p.offset : p.offset+p.count]
 	}
 	w.sweep(maxScanline, flipped)
 	return nil
@@ -370,6 +396,9 @@ func (w *monoWorker) decompose(outline api.Outline, flipped bool) {
 			return
 		}
 		w.finishContour()
+		if w.overflow {
+			return
+		}
 		first = last + 1
 	}
 }
@@ -382,8 +411,21 @@ func monoMidpoint(a, b monoPoint) monoPoint {
 }
 
 func (w *monoWorker) newProfile(state monoFlowState, overshoot bool) {
-	p := &monoProfile{
+	if w.overflow {
+		return
+	}
+	limit := w.sampleLimit()
+	if monoProfileOverhead > limit-w.totalSamples {
+		w.overflow = true
+		w.curProfile = nil
+		return
+	}
+	w.totalSamples += monoProfileOverhead
+
+	p := w.allocProfile()
+	*p = monoProfile{
 		flowUp: state == monoStateAscending,
+		offset: len(w.sampleSlab),
 	}
 	if p.flowUp {
 		p.overshootBottom = overshoot
@@ -401,7 +443,7 @@ func (w *monoWorker) endProfile(overshoot bool) {
 	if p == nil {
 		return
 	}
-	if len(p.xs) > 0 {
+	if p.count > 0 {
 		if p.flowUp {
 			p.overshootTop = overshoot
 		} else {
@@ -438,23 +480,35 @@ func (w *monoWorker) finishContour() {
 	if len(cp) >= 2 && cp[len(cp)-1].flowUp == cp[0].flowUp {
 		last := cp[len(cp)-1]
 		first := cp[0]
+		fStart := first.offset
+		fCount := first.count
 		if last.flowUp {
-			// last runs from last.start up to last.start+len-1; first continues upward.
-			if last.start+len(last.xs)-1 == first.start {
-				first.xs = first.xs[1:]
+			// last runs from last.start up to last.start+count-1; first continues upward.
+			if last.start+last.count-1 == first.start {
+				fStart++
+				fCount--
 			}
-			last.xs = append(last.xs, first.xs...)
 			last.overshootTop = first.overshootTop
-			cp[0] = last
 		} else {
 			// Descending profiles are still top-to-bottom: last is above first.
-			if last.start-(len(last.xs)-1) == first.start {
-				first.xs = first.xs[1:]
+			if last.start-(last.count-1) == first.start {
+				fStart++
+				fCount--
 			}
-			last.xs = append(last.xs, first.xs...)
 			last.overshootBottom = first.overshootBottom
-			cp[0] = last
 		}
+		if fCount > 0 {
+			limit := w.sampleLimit()
+			if fCount > limit-w.totalSamples {
+				w.overflow = true
+				return
+			}
+			w.totalSamples += fCount
+			// last is always at the tail of w.sampleSlab (last.offset+last.count == len(w.sampleSlab)).
+			w.sampleSlab = append(w.sampleSlab, w.sampleSlab[fStart:fStart+fCount]...)
+			last.count += fCount
+		}
+		cp[0] = last
 		cp = cp[:len(cp)-1]
 	}
 
@@ -465,9 +519,10 @@ func (w *monoWorker) finishContour() {
 		p := cp[i]
 		p.nextLink = cp[(i+1)%n]
 		if !p.flowUp {
-			p.start = p.start - len(p.xs) + 1
-			for l, r := 0, len(p.xs)-1; l < r; l, r = l+1, r-1 {
-				p.xs[l], p.xs[r] = p.xs[r], p.xs[l]
+			p.start = p.start - p.count + 1
+			xs := w.sampleSlab[p.offset : p.offset+p.count]
+			for l, r := 0, len(xs)-1; l < r; l, r = l+1, r-1 {
+				xs[l], xs[r] = xs[r], xs[l]
 			}
 		}
 		w.profiles = append(w.profiles, p)
@@ -475,6 +530,9 @@ func (w *monoWorker) finishContour() {
 }
 
 func (w *monoWorker) lineTo(x, y int64, flipped bool) {
+	if w.overflow {
+		return
+	}
 	if y == w.lastY {
 		if !flipped && y >= w.minY && y <= w.maxY && y == w.floorCoord(y) && x != w.lastX {
 			x1, x2 := w.lastX, x
@@ -484,7 +542,26 @@ func (w *monoWorker) lineTo(x, y int64, flipped bool) {
 			e1 := w.ceilingCoord(x1)
 			e2 := w.floorCoord(x2)
 			if e1 <= e2 {
-				w.fillHorizSpan(w.truncCoord(y), w.truncCoord(e1), w.truncCoord(e2))
+				p1 := w.truncCoord(e1)
+				p2 := w.truncCoord(e2)
+				if p1 < 0 {
+					p1 = 0
+				}
+				if p2 >= w.width {
+					p2 = w.width - 1
+				}
+				if p1 <= p2 {
+					cost := (p2 - p1 + 1 + 15) >> 4
+					if cost < 1 {
+						cost = 1
+					}
+					if cost > w.sampleLimit()-w.totalSamples {
+						w.overflow = true
+						return
+					}
+					w.totalSamples += cost
+					w.fillHorizSpan(w.truncCoord(y), p1, p2)
+				}
 			}
 		}
 		w.lastX = x
@@ -579,7 +656,8 @@ func (w *monoWorker) lineUp(x1, y1, x2, y2, minY, maxY int64) {
 	dx := x2 - x1
 	if dx == 0 {
 		for y := e1; y <= e2; y += w.precision {
-			p.xs = append(p.xs, x1)
+			w.sampleSlab = append(w.sampleSlab, x1)
+			p.count++
 		}
 		return
 	}
@@ -592,7 +670,8 @@ func (w *monoWorker) lineUp(x1, y1, x2, y2, minY, maxY int64) {
 		x := x1 + num/dy
 		rem := num % dy
 		for y := e1; y <= e2; y += w.precision {
-			p.xs = append(p.xs, x)
+			w.sampleSlab = append(w.sampleSlab, x)
+			p.count++
 			x += ix
 			rem += rx
 			if rem >= dy {
@@ -608,7 +687,8 @@ func (w *monoWorker) lineUp(x1, y1, x2, y2, minY, maxY int64) {
 		x := x1 - num/dy
 		rem := num % dy
 		for y := e1; y <= e2; y += w.precision {
-			p.xs = append(p.xs, x)
+			w.sampleSlab = append(w.sampleSlab, x)
+			p.count++
 			x -= ix
 			rem += rx
 			if rem >= dy {
@@ -936,7 +1016,8 @@ func (w *monoWorker) bezierUp(degree int, initial []monoPoint, minY, maxY int64)
 			} else {
 				x = xs - ((y-ys)*(-dx)+dy-1)/dy
 			}
-			p.xs = append(p.xs, x)
+			w.sampleSlab = append(w.sampleSlab, x)
+			p.count++
 			y += w.precision
 		}
 
@@ -948,26 +1029,74 @@ func (w *monoWorker) bezierUp(degree int, initial []monoPoint, minY, maxY int64)
 }
 
 func (w *monoWorker) sweep(numScanlines int, flipped bool) {
-	// Active lists for each scanline.
-	left := make([]*monoProfile, 0, len(w.profiles))
-	right := make([]*monoProfile, 0, len(w.profiles))
+	// Sort profiles once by starting scanline so sweep maintains an active
+	// sweep-line set in O(P log P + totalSamples) instead of O(numScanlines * P).
+	slices.SortStableFunc(w.profiles, func(a, b *monoProfile) int {
+		return cmp.Compare(a.start, b.start)
+	})
+
+	left := make([]*monoProfile, 0, min(len(w.profiles), 64))
+	right := make([]*monoProfile, 0, min(len(w.profiles), 64))
 	type dropItem struct {
 		x1, x2, e1, e2 int64
 		left, right    *monoProfile
 	}
 	drops := make([]dropItem, 0, 8)
+	cursor := 0
 
 	for y := 0; y < numScanlines; y++ {
-		left = left[:0]
-		right = right[:0]
-		drops = drops[:0]
+		// Expire profiles that ended before scanline y.
+		dstL := 0
+		for _, p := range left {
+			if y < p.start+len(p.xs) {
+				left[dstL] = p
+				dstL++
+			}
+		}
+		left = left[:dstL]
 
-		if w.evenOdd {
-			for _, p := range w.profiles {
-				if y >= p.start && y < p.start+len(p.xs) {
-					left = append(left, p)
+		if !w.evenOdd {
+			dstR := 0
+			for _, p := range right {
+				if y < p.start+len(p.xs) {
+					right[dstR] = p
+					dstR++
 				}
 			}
+			right = right[:dstR]
+		}
+
+		// Activate profiles starting at or before scanline y.
+		for cursor < len(w.profiles) && w.profiles[cursor].start <= y {
+			p := w.profiles[cursor]
+			cursor++
+			if y < p.start+len(p.xs) {
+				if w.evenOdd || p.flowUp {
+					left = append(left, p)
+				} else {
+					right = append(right, p)
+				}
+			}
+		}
+
+		if len(left) == 0 && len(right) == 0 {
+			if cursor >= len(w.profiles) {
+				break
+			}
+			nextY := w.profiles[cursor].start
+			if nextY >= numScanlines {
+				break
+			}
+			if nextY > y {
+				y = nextY - 1
+			}
+			continue
+		}
+
+		drops = drops[:0]
+		lastFilledX := -1
+
+		if w.evenOdd {
 			if len(left) < 2 {
 				continue
 			}
@@ -977,7 +1106,7 @@ func (w *monoWorker) sweep(numScanlines int, flipped bool) {
 				pR := left[i+1]
 				x1 := pL.xs[y-pL.start]
 				x2 := pR.xs[y-pR.start]
-				if e1, e2, isDrop := w.drawSpan(y, x1, x2, flipped); isDrop {
+				if e1, e2, isDrop := w.drawSpan(y, x1, x2, flipped, &lastFilledX); isDrop {
 					drops = append(drops, dropItem{x1: x1, x2: x2, e1: e1, e2: e2, left: pL, right: pR})
 				}
 			}
@@ -987,15 +1116,6 @@ func (w *monoWorker) sweep(numScanlines int, flipped bool) {
 			continue
 		}
 
-		for _, p := range w.profiles {
-			if y >= p.start && y < p.start+len(p.xs) {
-				if p.flowUp {
-					left = append(left, p)
-				} else {
-					right = append(right, p)
-				}
-			}
-		}
 		n := len(left)
 		if len(right) < n {
 			n = len(right)
@@ -1007,6 +1127,10 @@ func (w *monoWorker) sweep(numScanlines int, flipped bool) {
 		sortMonoProfiles(left, y)
 		sortMonoProfiles(right, y)
 
+		// Because left and right are both sorted ascending, both min(left[i], right[i])
+		// and max(left[i], right[i]) are monotonically non-decreasing in i, so
+		// tracking lastFilledX coalesces overlapping spans in O(width) per scanline
+		// while preserving exact pixel coverage and dropout detection.
 		for i := 0; i < n; i++ {
 			pL := left[i]
 			pR := right[i]
@@ -1016,7 +1140,7 @@ func (w *monoWorker) sweep(numScanlines int, flipped bool) {
 				x1, x2 = x2, x1
 				pL, pR = pR, pL
 			}
-			if e1, e2, isDrop := w.drawSpan(y, x1, x2, flipped); isDrop {
+			if e1, e2, isDrop := w.drawSpan(y, x1, x2, flipped, &lastFilledX); isDrop {
 				drops = append(drops, dropItem{x1: x1, x2: x2, e1: e1, e2: e2, left: pL, right: pR})
 			}
 		}
@@ -1045,15 +1169,26 @@ func sortMonoProfiles(list []*monoProfile, y int) {
 	})
 }
 
-func (w *monoWorker) drawSpan(scanY int, x1, x2 int64, flipped bool) (int64, int64, bool) {
+func (w *monoWorker) drawSpan(scanY int, x1, x2 int64, flipped bool, lastFilledX *int) (int64, int64, bool) {
 	e1 := w.ceilingCoord(x1)
 	e2 := w.floorCoord(x2)
 	if e1 <= e2 {
 		if !flipped {
-			// Pass 1 (horizontal): draw filled span [p1, p2] inclusive.
+			// Pass 1 (horizontal): draw filled span [p1, p2] inclusive, coalescing
+			// against pixels already filled on this scanline.
 			p1 := w.truncCoord(e1)
 			p2 := w.truncCoord(e2)
-			w.fillHorizSpan(scanY, p1, p2)
+			if p1 <= *lastFilledX {
+				p1 = *lastFilledX + 1
+			}
+			if p1 <= p2 {
+				w.fillHorizSpan(scanY, p1, p2)
+				if p2 < w.width {
+					*lastFilledX = p2
+				} else {
+					*lastFilledX = w.width - 1
+				}
+			}
 		} else {
 			// Pass 2 (Horizontal_Sweep_Span in ftraster.c): set boundary pixels
 			// when the vertical span endpoints land exactly on a pixel center.

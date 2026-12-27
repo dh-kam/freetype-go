@@ -129,28 +129,31 @@ func (l *loader) LoadFaceIndex(stream api.Stream, faceIndex int) (api.Face, erro
 	}
 
 	// Variation tables are needed before CVT scaling/prep so cvar deltas and
-	// VM variation state are visible during size setup.
+	// VM variation state are visible during size setup. Only parse companion
+	// variation tables when a valid fvar table is present.
 	var fvar *ftvar.FvarTable
-	var gvar *ftvar.GvarTable
-	var hvar *ftvar.HVARTable
-	var vvar *ftvar.VVARTable
-	var avar *ftvar.AvarTable
-	var cvar *ftvar.CvarTable
-	var mvar *ftvar.MVARTable
-
 	if s, err := f.GetTable("fvar"); err == nil {
 		fvar, _ = ftvar.ParseFvar(s)
 	}
-	if s, err := f.GetTable("gvar"); err == nil {
-		gvar, _ = ftvar.ParseGvar(s)
-	}
-	if s, err := f.GetTable("HVAR"); err == nil {
-		hvar, _ = ftvar.ParseHVAR(s)
-	}
-	if s, err := f.GetTable("VVAR"); err == nil {
-		vvar, _ = ftvar.ParseVVAR(s)
-	}
 	if fvar != nil {
+		var gvar *ftvar.GvarTable
+		var hvar *ftvar.HVARTable
+		var vvar *ftvar.VVARTable
+		var avar *ftvar.AvarTable
+		var cvar *ftvar.CvarTable
+		var mvar *ftvar.MVARTable
+
+		if s, err := f.GetTable("gvar"); err == nil {
+			if parsed, err := ftvar.ParseGvar(s); err == nil && parsed.AxisCount == len(fvar.Axes) {
+				gvar = parsed
+			}
+		}
+		if s, err := f.GetTable("HVAR"); err == nil {
+			hvar, _ = ftvar.ParseHVAR(s)
+		}
+		if s, err := f.GetTable("VVAR"); err == nil {
+			vvar, _ = ftvar.ParseVVAR(s)
+		}
 		if s, err := f.GetTable("avar"); err == nil {
 			avar, _ = ftvar.ParseAvar(s)
 		}
@@ -780,6 +783,7 @@ func (f *Face) getGlyphMetricsLocked(glyphIndex int) (advance int32, lsb int32, 
 	if glyphIndex < 0 || glyphIndex >= f.GetNumGlyphs() {
 		return 0, 0, fmt.Errorf("glyph index %d out of range", glyphIndex)
 	}
+	f.syncSystemGenerationsLocked()
 	if metrics, ok := f.loadedMetrics[glyphIndex]; ok {
 		return metrics.advance, metrics.lsb, nil
 	}
@@ -795,7 +799,8 @@ func (f *Face) getGlyphMetricsFUnits(glyphIndex int) (advance int32, lsb int32, 
 		return 0, 0, fmt.Errorf("glyph index %d out of range", glyphIndex)
 	}
 	var active activeGlyphSet
-	if metricsGlyphIndex, ok := f.compositeMetricsGlyphIndex(glyphIndex, &active, 0); ok {
+	var componentCount int
+	if metricsGlyphIndex, ok := f.compositeMetricsGlyphIndex(glyphIndex, &active, 0, &componentCount); ok {
 		glyphIndex = metricsGlyphIndex
 	}
 	return f.getGlyphMetricsFUnitsDirect(glyphIndex)
